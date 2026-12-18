@@ -1,0 +1,32 @@
+{
+  "name": "@wikiwiz/core",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/core"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./*.js": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b && tsc -p ./tsconfig.test.json",
+    "typecheck": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test": "tsc -p ./tsconfig.test.json && node --test \"dist/**/*.test.js\""
+  }
+}

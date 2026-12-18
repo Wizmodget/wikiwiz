@@ -1,0 +1,87 @@
+{
+  "name": "wikiwiz-dsh-plugin",
+  "version": "1.0.0",
+  "private": false,
+  "license": "Apache-2.0",
+  "author": "Wizmodget <hello@wizmodget.com>",
+  "description": "Compiled organizational context graph, Turn-1 skills, and left-sidebar WikiWiz UI for DeepSeek Harness (DSH). Zero cloud sync. Zero telemetry.",
+  "homepage": "https://wizmodget.com/wikiwiz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/dsh-plugin"
+  },
+  "bugs": {
+    "url": "https://github.com/Wizmodget/wikiwiz/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=22.16.0",
+    "dsh": ">=0.2.2-rc.1 <1.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts/index.d.ts",
+      "default": "./dist/contracts/index.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./assets/*": "./dist/assets/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "skills/**/*.md",
+    "dist/**/*",
+    "!dist/.tsbuildinfo",
+    "!dist/**/*.tsbuildinfo",
+    "!dist/__tests__/**",
+    "!dist/**/*.test.*"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "devDependencies": {
+    "@wikiwiz/core": "workspace:*",
+    "@wikiwiz/runtime": "workspace:*",
+    "@wikiwiz/ui": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b && node ./scripts/build-host.mjs && node ./scripts/build-client.mjs",
+    "build:host": "node ./scripts/build-host.mjs",
+    "build:client": "node ./scripts/build-client.mjs",
+    "typecheck": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test": "node ./scripts/build-host.mjs && node ./scripts/build-client.mjs && node -e \"require('node:fs').rmSync('dist/__tests__', { recursive: true, force: true })\" && tsc -p ./tsconfig.test.json && node --import ./scripts/test-runtime.mjs --test \"dist/**/*.test.js\""
+  }
+}

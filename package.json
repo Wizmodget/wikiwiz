@@ -1,0 +1,29 @@
+{
+  "name": "@wikiwiz/workspace",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "Wizmodget <hello@wizmodget.com>",
+  "homepage": "https://wizmodget.com/wikiwiz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Wizmodget/wikiwiz/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "build": "tsc -b packages/core packages/runtime packages/ui packages/mcp packages/cli packages/vscode packages/dsh-plugin && node packages/mcp/scripts/build-mcp-app.mjs && node packages/cli/scripts/build-cli.mjs && node packages/dsh-plugin/scripts/build-host.mjs && node packages/dsh-plugin/scripts/build-client.mjs",
+    "typecheck": "tsc -b --pretty false packages/core packages/runtime packages/ui packages/mcp packages/cli packages/vscode packages/dsh-plugin",
+    "clean": "tsc -b --clean packages/core packages/runtime packages/ui packages/mcp packages/cli packages/vscode packages/dsh-plugin",
+    "test": "node \"$npm_execpath\" -r --workspace-concurrency=1 --if-present test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3"
+  }
+}

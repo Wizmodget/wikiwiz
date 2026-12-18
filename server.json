@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.wizmodget/wikiwiz",
+  "title": "WikiWiz by Wizmodget",
+  "description": "Local-first Git-backed organizational memory and pull-first AI guardrails. Zero cloud sync.",
+  "version": "1.0.0",
+  "websiteUrl": "https://wizmodget.com/wikiwiz",
+  "repository": {
+    "url": "https://github.com/Wizmodget/wikiwiz",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "wikiwiz",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isRequired": true,
+          "description": "Start the zero-network stdio MCP JSON-RPC 2.0 server"
+        }
+      ]
+    }
+  ]
+}

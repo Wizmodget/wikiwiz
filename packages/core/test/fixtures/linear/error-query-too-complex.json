@@ -1,0 +1,13 @@
+{
+  "errors": [
+    {
+      "message": "Query is too complex: 12505 > 10000.",
+      "path": ["projects"],
+      "extensions": {
+        "code": "BAD_USER_INPUT",
+        "userPresentableMessage": "Query is too complex: 12505 > 10000.",
+        "type": "graphql error"
+      }
+    }
+  ]
+}

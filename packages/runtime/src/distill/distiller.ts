@@ -1,0 +1,551 @@
+/**
+ * Host-neutral incremental session distiller (`D015`, `WOS-100`).
+ *
+ * Extracted from `wikiwiz-dsh-plugin/src/host/session-distiller.ts` so every harness
+ * (DSH, Antigravity, Claude Code, Codex, Cursor) distils into canonical WikiWiz knowledge through
+ * one engine. Nothing here knows about a host session handle, a Cordis context, or a transcript
+ * format: the caller hands over a canonical {@link IncrementalSessionSlice} produced by a
+ * `SessionTranscriptAdapter`, plus a host-supplied {@link WikiWizLlmAdapter}.
+ *
+ * The pipeline is unchanged from the DSH implementation (`D007` / `D008`):
+ *
+ * 1. **Watermark** — `telemetry_meta` per `(workspaceId, sessionId)` via
+ *    `TelemetryStoreContract.getSessionWatermark`; only `seq > watermark` turns are read.
+ * 2. **Auto-capture gate** — `D010` `Auto-capture from chats` is consulted *before* opening a
+ *    runtime or touching the model. Off means off: the watermark advances and nothing else runs.
+ * 3. **Batch & distil** — human prose up to `4,000` chars and conclusions up to `1,600` chars are
+ *    chunked into `<= 12,000`-char prompts (`chunkSessionTurnsForDistillation`).
+ * 4. **Capture** — parsed items flow through `captureKnowledge`, which is `D003`-safe: autonomous
+ *    types become `exploratory` notes, human-governed types become staged proposals.
+ * 5. **Advance once** — the watermark only moves after *every* batch settles cleanly, so a partial
+ *    distillation is retried in full instead of silently dropping a batch.
+ */
+
+import {
+  stripSystemReminderBlocks,
+} from "@wikiwiz/core";
+import type {
+  CanonicalVaultRootResolver,
+  CanonicalSessionTurn,
+  DshHumanMessageExcerpt,
+  IncrementalSessionSlice,
+  NodeType,
+  ProposalProducerTier,
+  ScopeSelector,
+} from "@wikiwiz/core";
+
+import type { WikiWizAiModelSelection, WikiWizLlmAdapter } from "../contracts.js";
+import {
+  chunkSessionTurnsForDistillation,
+  clipSessionDistillationText,
+  extractAtPathReferences,
+  parseSessionDistillationOutput,
+  SESSION_DISTILLATION_ASSISTANT_CONCLUSION_MAX_CHARS,
+  SESSION_DISTILLATION_HUMAN_TURN_MAX_CHARS,
+} from "../prompts.js";
+import type { ExploratoryCaptureCandidateNode, ParsedSessionDistillationOutput } from "../prompts.js";
+import type { CaptureKnowledgeInput } from "../capture.js";
+import { captureKnowledge } from "../capture.js";
+import { resolveCanonicalWorkspaceRoot } from "../runtime.js";
+import type { WorkspaceRuntime } from "../runtime.js";
+import { withWorkspaceTelemetry } from "../telemetry.js";
+
+/** Maximum distilled items captured per LLM batch. */
+const DEFAULT_MAX_DISTILLED_ITEMS = 3 as const;
+
+/** Maximum IDs handed to the prompt so it stays inside a small, deterministic window. */
+const MAX_EXISTING_NODE_IDS = 200 as const;
+
+/** Maximum referenced paths forwarded to the prompt (`D008` batching keeps the prompt bounded). */
+const MAX_REFERENCED_PATHS = 20 as const;
+
+/** One captured item receipt returned to callers and tests. */
+export interface SessionDistilledCaptureReceipt {
+  readonly title: string;
+  readonly kind: WikiWizCaptureInputKind;
+  readonly outcome: "saved-exploratory-note" | "staged-proposal";
+  readonly nodeId: string;
+  readonly relativePath: string;
+  readonly proposalId?: string;
+}
+
+/** Capture kind aliased so this module never imports the browser-safety-sensitive union twice. */
+type WikiWizCaptureInputKind = CaptureKnowledgeInput["kind"];
+
+/** Why one checkpoint finished without capturing (mirrors the DSH distiller's reasons). */
+export type HostNeutralDistillationReason =
+  | "no-workspace"
+  | "no-llm"
+  | "no-new-events"
+  | "routine"
+  | "unparseable"
+  | "captured"
+  /** `D010` `Auto-capture from chats` is off: watermark advanced, zero LLM calls. */
+  | "disabled";
+
+/** Outcome of one incremental distillation checkpoint. */
+export interface HostNeutralDistillationResult {
+  readonly sessionId: string;
+  readonly workspacePath: string;
+  readonly distilled: boolean;
+  readonly reason?: HostNeutralDistillationReason;
+  /** Inclusive highest turn `seq` now covered by the watermark. */
+  readonly watermarkSeq: number;
+  readonly captured: readonly SessionDistilledCaptureReceipt[];
+}
+
+/** The `ai.settings` slice the distiller needs (`D010`). */
+export interface HostNeutralDistillerAiSettings {
+  isAutoCaptureEnabled(workspacePath: string): boolean;
+  resolveEffectiveSelection?(workspacePath: string): Promise<WikiWizAiModelSelection | null>;
+}
+
+/** One canonical slice to distil. Every field is host-neutral plain data. */
+export interface DistillSessionSliceInput {
+  readonly sessionId: string;
+  /** Session working directory or vault root; canonicalized through `D008` here. */
+  readonly workspaceRoot: string;
+  readonly slice: IncrementalSessionSlice;
+  readonly sessionTitle?: string | null;
+  /** `false` for subagent sessions, whose turns are never human steering (`D007`). */
+  readonly includeHumanTurns?: boolean;
+}
+
+/** Options for {@link createHostNeutralSessionDistiller}. */
+export interface HostNeutralDistillerOptions {
+  /** Opens a canonical `git-ref` (`refs/heads/main`) runtime for one workspace path. */
+  readonly openRuntime: (workspacePath: string) => WorkspaceRuntime;
+  /** Host-selected model adapter; `isAvailable() === false` disables distillation. */
+  readonly llm: WikiWizLlmAdapter;
+  /** Producer identity recorded on staged proposals. */
+  readonly producerId?: string;
+  /** Producer cognitive posture recorded on staged proposals. */
+  readonly modelTier?: ProposalProducerTier;
+  /** Maximum items distilled per LLM batch (default 3, clamped to `1..5`). */
+  readonly maxItems?: number;
+  /** Optional canonical primary-vault resolver (`D008`). */
+  readonly resolveCanonicalVaultRoot?: CanonicalVaultRootResolver;
+  /** Optional `ai.settings` gate (`D010` `Auto-capture from chats`). */
+  readonly aiSettings?: HostNeutralDistillerAiSettings;
+  /** Optional diagnostic sink; never throws. */
+  readonly warn?: (message: string, error?: unknown) => void;
+}
+
+/** The host-neutral distiller handle. */
+export interface HostNeutralSessionDistiller {
+  /** Distils one canonical slice; never throws. */
+  distillSlice(input: DistillSessionSliceInput): Promise<HostNeutralDistillationResult>;
+}
+
+function safeWarn(
+  options: HostNeutralDistillerOptions,
+  message: string,
+  error?: unknown,
+): void {
+  if (options.warn === undefined) {
+    return;
+  }
+  try {
+    options.warn(message, error);
+  } catch {
+    // Diagnostics must never break the caller.
+  }
+}
+
+/**
+ * Converts canonical turns into the clipped human excerpts the distillation prompt expects.
+ *
+ * Host adapters already strip injected instruction frames; `stripSystemReminderBlocks` runs again
+ * as a cheap guard so a harness that forwards raw transcript text cannot leak its own scaffolding
+ * into a canonical note.
+ */
+export function canonicalTurnsToHumanExcerpts(
+  turns: readonly CanonicalSessionTurn[],
+): readonly DshHumanMessageExcerpt[] {
+  const excerpts: DshHumanMessageExcerpt[] = [];
+  for (const turn of turns) {
+    if (turn.role !== "human") {
+      continue;
+    }
+    const cleaned = stripSystemReminderBlocks(turn.text ?? "");
+    if (cleaned.trim().length === 0) {
+      continue;
+    }
+    excerpts.push({
+      seq: turn.seq,
+      timestampIso: turn.timestampIso,
+      text: clipSessionDistillationText(cleaned, SESSION_DISTILLATION_HUMAN_TURN_MAX_CHARS),
+    });
+  }
+  return excerpts;
+}
+
+/** Converts canonical assistant turns into clipped conclusion strings (`D008`). */
+export function canonicalTurnsToAssistantConclusions(
+  turns: readonly CanonicalSessionTurn[],
+): readonly string[] {
+  const conclusions: string[] = [];
+  for (const turn of turns) {
+    if (turn.role !== "assistant") {
+      continue;
+    }
+    const text = (turn.text ?? "").trim();
+    if (text.length === 0) {
+      continue;
+    }
+    conclusions.push(
+      clipSessionDistillationText(text, SESSION_DISTILLATION_ASSISTANT_CONCLUSION_MAX_CHARS),
+    );
+  }
+  return conclusions;
+}
+
+/** Highest monotonic turn `seq` in one slice (`-1` when empty). */
+function highestTurnSeq(turns: readonly CanonicalSessionTurn[], fallback: number): number {
+  let highest = fallback;
+  for (const turn of turns) {
+    if (typeof turn.seq === "number" && Number.isFinite(turn.seq) && turn.seq > highest) {
+      highest = Math.trunc(turn.seq);
+    }
+  }
+  return highest;
+}
+
+/** Maps one distilled item onto a `D003`-safe capture request. */
+export function toCaptureInput(
+  item: {
+    readonly title: string;
+    readonly summary: string;
+    readonly kind: WikiWizCaptureInputKind;
+    readonly scopes: readonly ScopeSelector[];
+    readonly targetNodeId?: string;
+    readonly candidateNodeType: NodeType;
+    readonly rationale: string;
+  },
+  options: { readonly producerId: string; readonly modelTier: ProposalProducerTier },
+): CaptureKnowledgeInput {
+  return {
+    title: item.title,
+    summary: item.summary,
+    kind: item.kind,
+    ...(item.scopes.length > 0 ? { scopes: item.scopes } : {}),
+    ...(item.targetNodeId !== undefined ? { targetNodeId: item.targetNodeId } : {}),
+    candidateNodeType: item.candidateNodeType,
+    ...(item.rationale.length > 0 ? { rationale: item.rationale } : {}),
+    producerId: options.producerId,
+    modelTier: options.modelTier,
+  };
+}
+
+/**
+ * Advances one session watermark **without** opening a `WorkspaceRuntime` or calling the model
+ * (`D010` `auto_capture_disabled`, `D015`).
+ *
+ * Only the declared `.wikiwiz/telemetry.sqlite` sidecar is opened, so switching auto-capture off
+ * costs zero tokens. Advancing rather than freezing means re-enabling later never replays the turns
+ * that accrued while it was off.
+ */
+function advanceWatermarkWithoutRuntime(
+  workspacePath: string,
+  sessionId: string,
+  nextWatermark: number,
+  currentWatermark: number,
+): number {
+  if (nextWatermark <= currentWatermark) {
+    return currentWatermark;
+  }
+  const advanced = withWorkspaceTelemetry(workspacePath, (handle) =>
+    handle.telemetryStore.upsertSessionWatermark({
+      workspaceId: handle.workspaceId,
+      sessionId,
+      sessionWatermarkSeq: nextWatermark,
+    }),
+  );
+  return advanced === null ? currentWatermark : nextWatermark;
+}
+
+/**
+ * Creates the host-neutral incremental distiller.
+ *
+ * Callers own transcript discovery: they pass exactly the canonical slice for one session, and the
+ * engine owns watermarking, batching, model calls, `D003`-safe capture, and retry semantics.
+ */
+export function createHostNeutralSessionDistiller(
+  options: HostNeutralDistillerOptions,
+): HostNeutralSessionDistiller {
+  const maxItems = Math.min(
+    5,
+    Math.max(1, Math.trunc(options.maxItems ?? DEFAULT_MAX_DISTILLED_ITEMS)),
+  );
+  const producerId = options.producerId?.trim() || "host-session-distiller";
+  const modelTier: ProposalProducerTier = options.modelTier ?? "economy";
+
+  const distillSlice = async (
+    input: DistillSessionSliceInput,
+  ): Promise<HostNeutralDistillationResult> => {
+    const sessionId = input.sessionId.trim() || "unknown-session";
+    const workspacePath = resolveCanonicalWorkspaceRoot(input.workspaceRoot, {
+      ...(options.resolveCanonicalVaultRoot !== undefined
+        ? { resolveCanonicalVaultRoot: options.resolveCanonicalVaultRoot }
+        : {}),
+    });
+    if (workspacePath === null) {
+      return {
+        sessionId,
+        workspacePath: "",
+        distilled: false,
+        reason: "no-workspace",
+        watermarkSeq: -1,
+        captured: [],
+      };
+    }
+
+    const cursorSeq = input.slice.watermarkSeq >= 0 ? input.slice.watermarkSeq : -1;
+    const pendingTurns = input.slice.turns.filter(
+      (turn) => typeof turn.seq === "number" && Number.isFinite(turn.seq) && turn.seq > cursorSeq,
+    );
+    const sliceWatermark = Math.max(
+      cursorSeq,
+      highestTurnSeq(pendingTurns, cursorSeq),
+      typeof input.slice.watermarkSeq === "number" ? Math.trunc(input.slice.watermarkSeq) : cursorSeq,
+    );
+
+    // `D010` gate: read the setting before opening a runtime or touching the model.
+    let autoCaptureEnabled = true;
+    if (options.aiSettings !== undefined) {
+      try {
+        autoCaptureEnabled = options.aiSettings.isAutoCaptureEnabled(workspacePath);
+      } catch (error) {
+        safeWarn(options, "WikiWiz auto-capture setting could not be read.", error);
+      }
+    }
+
+    if (!autoCaptureEnabled) {
+      const watermarkSeq = withWorkspaceTelemetry(workspacePath, (handle) => {
+        const existing = handle.telemetryStore.getSessionWatermark(handle.workspaceId, sessionId);
+        return {
+          current: existing?.sessionWatermarkSeq ?? -1,
+          workspaceId: handle.workspaceId,
+        };
+      });
+      const current = watermarkSeq?.current ?? -1;
+      return {
+        sessionId,
+        workspacePath,
+        distilled: false,
+        reason: "disabled",
+        watermarkSeq: advanceWatermarkWithoutRuntime(workspacePath, sessionId, sliceWatermark, current),
+        captured: [],
+      };
+    }
+
+    if (!options.llm.isAvailable()) {
+      return {
+        sessionId,
+        workspacePath,
+        distilled: false,
+        reason: "no-llm",
+        watermarkSeq: -1,
+        captured: [],
+      };
+    }
+
+    const runtime = options.openRuntime(workspacePath);
+    try {
+      const prepared = runtime.prepare();
+      const workspaceId = prepared.snapshot.manifest.workspace.id;
+      const cursor = prepared.telemetryStore.getSessionWatermark(workspaceId, sessionId);
+      const afterSeq = cursor?.sessionWatermarkSeq ?? -1;
+      const turns = input.slice.turns.filter(
+        (turn) => typeof turn.seq === "number" && Number.isFinite(turn.seq) && turn.seq > afterSeq,
+      );
+      const nextWatermark = Math.max(afterSeq, highestTurnSeq(turns, afterSeq), sliceWatermark);
+      if (turns.length === 0 && nextWatermark <= afterSeq) {
+        return {
+          sessionId,
+          workspacePath,
+          distilled: false,
+          reason: "no-new-events",
+          watermarkSeq: afterSeq,
+          captured: [],
+        };
+      }
+
+      const humanTurns =
+        input.includeHumanTurns === false ? [] : canonicalTurnsToHumanExcerpts(turns);
+      if (humanTurns.length === 0) {
+        try {
+          prepared.telemetryStore.upsertSessionWatermark({
+            workspaceId,
+            sessionId,
+            sessionWatermarkSeq: nextWatermark,
+          });
+        } catch (error) {
+          safeWarn(options, "WikiWiz session watermark write failed.", error);
+        }
+        return {
+          sessionId,
+          workspacePath,
+          distilled: false,
+          reason: "routine",
+          watermarkSeq: nextWatermark,
+          captured: [],
+        };
+      }
+
+      const assistantConclusions = canonicalTurnsToAssistantConclusions(turns);
+      const referencedPaths = [
+        ...new Set([
+          ...input.slice.referencedPaths,
+          ...humanTurns.flatMap((turn) => extractAtPathReferences(turn.text)),
+          ...turns.flatMap((turn) => turn.touchedPaths ?? []),
+        ]),
+      ]
+        .filter((value) => typeof value === "string" && value.length > 0)
+        .slice(0, MAX_REFERENCED_PATHS);
+      const existingNodeIds = prepared.snapshot.nodes
+        .map((node) => node.id)
+        .slice(0, MAX_EXISTING_NODE_IDS);
+
+      const chunks = chunkSessionTurnsForDistillation({
+        workspaceId,
+        sessionId,
+        sessionTitle: input.sessionTitle ?? input.slice.title ?? null,
+        humanTurns,
+        assistantConclusions,
+        referencedPaths,
+        existingNodeIds,
+        maxItems,
+      });
+
+      const captured: SessionDistilledCaptureReceipt[] = [];
+      // `D011`: notes written earlier in this checkpoint are invisible to the single prepared
+      // snapshot, so remember them and let a later near-duplicate item coalesce into them.
+      const capturePassMemory: ExploratoryCaptureCandidateNode[] = [];
+      if (chunks.length > 0) {
+        let effectiveRoute: WikiWizAiModelSelection | null = null;
+        if (typeof options.aiSettings?.resolveEffectiveSelection === "function") {
+          try {
+            effectiveRoute = await options.aiSettings.resolveEffectiveSelection(workspacePath);
+          } catch (error) {
+            safeWarn(options, "WikiWiz background AI model route could not be resolved.", error);
+          }
+        }
+        for (const chunk of chunks) {
+          let raw: string | null;
+          try {
+            raw = await options.llm.complete(
+              chunk.prompt,
+              effectiveRoute !== null ? { route: effectiveRoute } : undefined,
+            );
+          } catch (error) {
+            safeWarn(options, "WikiWiz session distillation model call failed.", error);
+            raw = null;
+          }
+          if (raw === null) {
+            // Watermark untouched: the whole checkpoint retries next turn (no partial advance).
+            return {
+              sessionId,
+              workspacePath,
+              distilled: false,
+              reason: "no-llm",
+              watermarkSeq: afterSeq,
+              captured: [],
+            };
+          }
+
+          const parsed: ParsedSessionDistillationOutput | null = parseSessionDistillationOutput(
+            raw,
+            maxItems,
+          );
+          if (parsed === null) {
+            return {
+              sessionId,
+              workspacePath,
+              distilled: false,
+              reason: "unparseable",
+              watermarkSeq: afterSeq,
+              captured: [],
+            };
+          }
+          if (parsed.skippedAsRoutine) {
+            continue;
+          }
+
+          for (const item of parsed.items) {
+            try {
+              const output = captureKnowledge(
+                runtime,
+                toCaptureInput(item, { producerId, modelTier }),
+                undefined,
+                prepared,
+                capturePassMemory,
+              );
+              captured.push({
+                title: item.title,
+                kind: output.kind,
+                outcome: output.outcome,
+                nodeId: output.nodeId,
+                relativePath: output.relativePath,
+                ...(output.proposalId !== undefined ? { proposalId: output.proposalId } : {}),
+              });
+            } catch (error) {
+              safeWarn(options, `WikiWiz session capture failed for "${item.title}".`, error);
+            }
+          }
+        }
+      }
+
+      // Every batch settled cleanly (or the checkpoint carried nothing to distil): advance once.
+      try {
+        prepared.telemetryStore.upsertSessionWatermark({
+          workspaceId,
+          sessionId,
+          sessionWatermarkSeq: nextWatermark,
+        });
+      } catch (error) {
+        safeWarn(options, "WikiWiz session watermark write failed.", error);
+      }
+
+      if (captured.length === 0) {
+        return {
+          sessionId,
+          workspacePath,
+          distilled: false,
+          reason: "routine",
+          watermarkSeq: nextWatermark,
+          captured: [],
+        };
+      }
+
+      return {
+        sessionId,
+        workspacePath,
+        distilled: true,
+        reason: "captured",
+        watermarkSeq: nextWatermark,
+        captured,
+      };
+    } finally {
+      runtime.close();
+    }
+  };
+
+  return {
+    async distillSlice(input: DistillSessionSliceInput): Promise<HostNeutralDistillationResult> {
+      try {
+        return await distillSlice(input);
+      } catch (error) {
+        safeWarn(options, "WikiWiz session distillation failed.", error);
+        return {
+          sessionId: input.sessionId.trim() || "unknown-session",
+          workspacePath: "",
+          distilled: false,
+          reason: "unparseable",
+          watermarkSeq: -1,
+          captured: [],
+        };
+      }
+    },
+  };
+}

@@ -1,0 +1,13 @@
+{
+  "errors": [
+    {
+      "message": "Field \"team\" is not defined by type \"ProjectFilter\".",
+      "path": ["projects"],
+      "extensions": {
+        "code": "BAD_USER_INPUT",
+        "userPresentableMessage": "Field \"team\" is not defined by type \"ProjectFilter\".",
+        "type": "graphql error"
+      }
+    }
+  ]
+}

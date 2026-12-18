@@ -1,0 +1,77 @@
+{
+  "name": "@wikiwiz/ui",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/ui"
+  },
+  "description": "Portable host-independent WikiWebShell UI, dual fetch/postMessage RPC client contracts, responsive viewport breakpoints, and standalone DOM mount contracts (D013)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./contracts.js": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./*.js": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    },
+    "./react-surface": {
+      "types": "./dist/react-surface.d.ts",
+      "default": "./dist/react-surface.js"
+    },
+    "./standalone-dom": {
+      "types": "./dist/standalone-dom.d.ts",
+      "default": "./dist/standalone-dom.js"
+    },
+    "./shell": {
+      "types": "./dist/shell/index.d.ts",
+      "default": "./dist/shell/index.js"
+    },
+    "./design-system": {
+      "types": "./dist/design-system/index.d.ts",
+      "default": "./dist/design-system/index.js"
+    },
+    "./standalone/react": {
+      "types": "./dist/standalone/react.d.ts",
+      "default": "./dist/standalone/react.js"
+    },
+    "./standalone/jsx-runtime": {
+      "types": "./dist/standalone/jsx-runtime.d.ts",
+      "default": "./dist/standalone/jsx-runtime.js"
+    },
+    "./views/*.js": {
+      "types": "./dist/views/*.d.ts",
+      "default": "./dist/views/*.js"
+    },
+    "./views/*": {
+      "types": "./dist/views/*/index.d.ts",
+      "default": "./dist/views/*/index.js"
+    }
+  },
+  "dependencies": {
+    "@wikiwiz/core": "workspace:*",
+    "@wikiwiz/runtime": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test": "node -e \"require('node:fs').rmSync('dist/__tests__', { recursive: true, force: true })\" && tsc -p ./tsconfig.test.json && node --import ./scripts/test-runtime.mjs --test \"dist/__tests__/**/*.test.js\""
+  }
+}

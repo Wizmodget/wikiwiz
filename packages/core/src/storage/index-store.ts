@@ -1,0 +1,819 @@
+/**
+ * Disposable Derived Index Store (`index.sqlite`).
+ *
+ * Implements `wiki/specs/spec-sqlite-ddl-v1.md` §2 design invariants:
+ * - **Content-addressed digest persistence:** `node_digests` is keyed by `(node_id,
+ *   content_sha256)` with no cascading foreign key, so a transactional graph rebuild can reuse
+ *   warm `L0`/`L1` rows (from either generator) whenever a node's raw UTF-8 SHA-256 is unchanged,
+ *   and garbage-collect rows whose `(node_id, content_sha256)` pair is no longer current.
+ * - **Typed causal edges vs. prose navigation:** `node_edges` stores directional typed links
+ *   (including external `work-ref` URIs flagged via `is_external_uri`), while inline
+ *   `[[target-id]]` prose references live in `node_wikilinks`.
+ * - **Derived FTSE index:** `nodes_fts` row values are derived from the node row, its digest, and
+ *   FTS-specific projections (`scopes_text`, deterministic key-sorted `invariants_text`).
+ *
+ * All SQL string literals are single-quoted: `node:sqlite` ships SQLite compiled with `DQS=0`.
+ * All caller-supplied data is bound via `?` parameters — never interpolated.
+ */
+
+import type { DatabaseSync } from "node:sqlite";
+
+import { getSidecarBootstrapSql } from "../contracts/ddl.js";
+import { LINK_VERBS, isExternalWorkRefUri, parseScopeSelector } from "../contracts/ontology.js";
+import type {
+  DeliveryState,
+  EpistemicStatus,
+  InvariantScalar,
+  InvariantValue,
+  LinkVerb,
+  NodeInvariants,
+  NodeLinks,
+  NodeOriginKind,
+  NodeType,
+  ScopeNamespace,
+  ScopeSelector,
+  VaultRole,
+  WikiNode,
+} from "../contracts/ontology.js";
+import type {
+  FtsSearchHit,
+  FtsSearchQuery,
+  GraphEdgeRecord,
+  IndexRebuildOptions,
+  IndexRebuildSummary,
+  IndexStoreContract,
+  NodeDigestRecord,
+  NodeScopeRecord,
+} from "../contracts/storage.js";
+import { computeVaultSnapshotDigest } from "../contracts/validation.js";
+import type { VaultSnapshot } from "../contracts/validation.js";
+import { createNodeDigestRecord } from "./digest.js";
+import { buildFts5MatchQuery, escapeFts5Query, quoteFts5Token, tokenizeFts5Query } from "./fts-query.js";
+import {
+  openIndexSidecar,
+  openSidecarInMemory,
+  withTransaction,
+  type SidecarHandle,
+} from "./sidecar.js";
+
+/** Maximum `searchFts` result limit accepted from callers. */
+const FTS_LIMIT_MAX = 100;
+/** Default `searchFts` result limit. */
+const FTS_LIMIT_DEFAULT = 10;
+
+const NODE_COLUMNS = [
+  "id",
+  "workspace_id",
+  "vault_role",
+  "inherited",
+  // `D012` / `WOS-85`: persisted multi-workspace origin provenance, kept NULL for pre-`D012`
+  // local nodes so `getNode` can restore them as `undefined` without a heuristic fallback.
+  "origin_kind",
+  "origin_workspace_id",
+  "origin_workspace_name",
+  "relative_path",
+  "source_ref",
+  "commit_sha",
+  "blob_sha",
+  "content_sha256",
+  "type",
+  "status",
+  "delivery",
+  "needs_review",
+  "title",
+  "nav_title",
+  "topic",
+  "owners_json",
+  "invariants_json",
+  "body_markdown",
+  "raw_markdown",
+  "indexed_at",
+].join(", ");
+
+const DIGEST_COLUMNS = [
+  "node_id",
+  "content_sha256",
+  "l0_signature",
+  "l1_digest",
+  "l0_tokens",
+  "l1_tokens",
+  "l2_tokens",
+  "generator",
+  "created_at",
+].join(", ");
+
+/**
+ * A disposable derived index store. Extends the locked `IndexStoreContract` with the raw
+ * `node:sqlite` connection so callers (e.g. diagnostics) can run read-only inspection queries.
+ */
+export interface IndexStore extends IndexStoreContract {
+  readonly database: DatabaseSync;
+}
+
+type SqlRow = Record<string, unknown>;
+
+function asString(value: unknown): string {
+  return typeof value === "string" ? value : String(value);
+}
+
+function asNullableString(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return typeof value === "string" ? value : String(value);
+}
+
+function asNumber(value: unknown): number {
+  return typeof value === "number" ? value : Number(value);
+}
+
+/** Composite cache key for the `(node_id, content_sha256)` digest primary key. */
+function digestKey(nodeId: string, contentSha256: string): string {
+  return `${nodeId}\u0000${contentSha256}`;
+}
+
+function formatInvariantScalar(value: InvariantScalar): string {
+  if (value === null) {
+    return "null";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  return String(value);
+}
+
+function formatInvariantValue(value: InvariantValue): string {
+  if (Array.isArray(value)) {
+    return value.map((item) => formatInvariantScalar(item)).join(", ");
+  }
+  return formatInvariantScalar(value as InvariantScalar);
+}
+
+/**
+ * Renders `nodes_fts.invariants_text` as deterministic lexicographically key-sorted `key=value`
+ * pairs (space-separated so the FTS5 `porter unicode61` tokenizer indexes each token).
+ */
+function renderInvariantsText(invariants: NodeInvariants): string {
+  return Object.keys(invariants)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    .map((key) => `${key}=${formatInvariantValue(invariants[key])}`)
+    .join(" ");
+}
+
+function toDigestRecord(row: SqlRow): NodeDigestRecord {
+  return {
+    nodeId: asString(row.node_id),
+    contentSha256: asString(row.content_sha256),
+    l0Signature: asString(row.l0_signature),
+    l1Digest: asString(row.l1_digest),
+    l0Tokens: asNumber(row.l0_tokens),
+    l1Tokens: asNumber(row.l1_tokens),
+    l2Tokens: asNumber(row.l2_tokens),
+    generator: asString(row.generator) as NodeDigestRecord["generator"],
+    createdAt: asString(row.created_at),
+  };
+}
+
+function toEdgeRecord(row: SqlRow): GraphEdgeRecord {
+  return {
+    sourceId: asString(row.source_id),
+    verb: asString(row.verb) as LinkVerb,
+    targetId: asString(row.target_id),
+    isExternalUri: asNumber(row.is_external_uri) !== 0,
+    ordinal: asNumber(row.ordinal),
+  };
+}
+
+function loadNodeScopes(database: DatabaseSync, nodeId: string): readonly ScopeSelector[] {
+  const rows = database
+    .prepare("SELECT selector FROM node_scopes WHERE node_id = ? ORDER BY selector ASC")
+    .all(nodeId) as ReadonlyArray<SqlRow>;
+  return rows.map((row) => asString(row.selector) as ScopeSelector);
+}
+
+/** Groups typed edges by verb; per-verb target arrays follow insertion (`ordinal`) order. */
+function loadNodeLinks(database: DatabaseSync, nodeId: string): NodeLinks {
+  const rows = database
+    .prepare(
+      "SELECT verb, target_id FROM node_edges WHERE source_id = ? ORDER BY verb ASC, ordinal ASC, target_id ASC",
+    )
+    .all(nodeId) as ReadonlyArray<SqlRow>;
+  const grouped: Partial<Record<LinkVerb, string[]>> = {};
+  for (const row of rows) {
+    const verb = asString(row.verb) as LinkVerb;
+    const targetId = asString(row.target_id);
+    const targets = grouped[verb] ?? (grouped[verb] = []);
+    targets.push(targetId);
+  }
+  return grouped;
+}
+
+function loadNodeWikilinks(database: DatabaseSync, nodeId: string): readonly string[] {
+  const rows = database
+    .prepare("SELECT target_id FROM node_wikilinks WHERE source_id = ? ORDER BY ordinal ASC")
+    .all(nodeId) as ReadonlyArray<SqlRow>;
+  return rows.map((row) => asString(row.target_id));
+}
+
+/** Reconstructs a complete canonical `WikiNode` from its `nodes` row plus child tables. */
+function buildNode(database: DatabaseSync, row: SqlRow): WikiNode {
+  const nodeId = asString(row.id);
+  const delivery = asNullableString(row.delivery);
+  const navTitle = asNullableString(row.nav_title);
+  const topic = asNullableString(row.topic);
+  const needsReview = asNumber(row.needs_review) !== 0;
+  // `D012` / `WOS-85`: origin provenance round-trips exactly as stored. A `NULL` column is a
+  // pre-`D012` local node and must stay *absent* (not `undefined`) so deep equality against
+  // `WikiNode` fixtures holds and no heuristic origin is invented on read.
+  const originKind = asNullableString(row.origin_kind);
+  const originWorkspaceId = asNullableString(row.origin_workspace_id);
+  const originWorkspaceName = asNullableString(row.origin_workspace_name);
+  return {
+    id: nodeId,
+    type: asString(row.type) as NodeType,
+    status: asString(row.status) as EpistemicStatus,
+    ...(delivery !== null ? { delivery: delivery as DeliveryState } : {}),
+    ...(navTitle !== null ? { navTitle } : {}),
+    ...(topic !== null ? { topic } : {}),
+    owners: JSON.parse(asString(row.owners_json)) as readonly string[],
+    scopes: loadNodeScopes(database, nodeId),
+    invariants: JSON.parse(asString(row.invariants_json)) as NodeInvariants,
+    links: loadNodeLinks(database, nodeId),
+    ...(needsReview ? { needsReview: true } : {}),
+    title: asString(row.title),
+    body: asString(row.body_markdown),
+    rawMarkdown: asString(row.raw_markdown),
+    wikilinks: loadNodeWikilinks(database, nodeId),
+    provenance: {
+      workspaceId: asString(row.workspace_id),
+      vaultRole: asString(row.vault_role) as VaultRole,
+      inherited: asNumber(row.inherited) !== 0,
+      ...(originKind !== null ? { originKind: originKind as NodeOriginKind } : {}),
+      ...(originWorkspaceId !== null ? { originWorkspaceId } : {}),
+      ...(originWorkspaceName !== null ? { originWorkspaceName } : {}),
+      sourceRef: asString(row.source_ref),
+      commitSha: asNullableString(row.commit_sha),
+      blobSha: asNullableString(row.blob_sha),
+      contentSha256: asString(row.content_sha256),
+      relativePath: asString(row.relative_path),
+    },
+  };
+}
+
+/** Clamps a caller-supplied FTS limit to `1..100`, defaulting to `10`. */
+function clampFtsLimit(limit: number | undefined): number {
+  const raw = limit === undefined ? FTS_LIMIT_DEFAULT : Number(limit);
+  if (!Number.isFinite(raw)) {
+    return FTS_LIMIT_DEFAULT;
+  }
+  return Math.min(FTS_LIMIT_MAX, Math.max(1, Math.trunc(raw)));
+}
+
+const FTS_FALLBACK_STOPWORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "for",
+  "from",
+  "in",
+  "into",
+  "is",
+  "of",
+  "on",
+  "or",
+  "the",
+  "to",
+  "with",
+]);
+
+function placeholders(count: number): string {
+  return Array.from({ length: count }, () => "?").join(", ");
+}
+
+/**
+ * Executes one FTS5 `MATCH` query with optional allowlist/exclusion filters.
+ *
+ * `nodes_fts.node_id` is `UNINDEXED`, so status/delivery/type allowlists are applied by
+ * membership in the derived `nodes` table rather than by joining it into the FTS5 query.
+ */
+function executeFtsMatch(
+  database: DatabaseSync,
+  matchQuery: string,
+  query: FtsSearchQuery,
+  limit: number,
+): readonly FtsSearchHit[] {
+  const conditions: string[] = ["nodes_fts MATCH ?"];
+  const parameters: Array<string | number> = [matchQuery];
+
+  const allowlistConditions: string[] = [];
+  if (query.allowedStatuses !== undefined) {
+    if (query.allowedStatuses.length === 0) {
+      return [];
+    }
+    allowlistConditions.push(`status IN (${placeholders(query.allowedStatuses.length)})`);
+    parameters.push(...query.allowedStatuses);
+  }
+  if (query.allowedDeliveries !== undefined) {
+    if (query.allowedDeliveries.length === 0) {
+      return [];
+    }
+    allowlistConditions.push(`delivery IN (${placeholders(query.allowedDeliveries.length)})`);
+    parameters.push(...query.allowedDeliveries);
+  }
+  if (query.allowedTypes !== undefined) {
+    if (query.allowedTypes.length === 0) {
+      return [];
+    }
+    allowlistConditions.push(`type IN (${placeholders(query.allowedTypes.length)})`);
+    parameters.push(...query.allowedTypes);
+  }
+  if (allowlistConditions.length > 0) {
+    conditions.push(
+      `node_id IN (SELECT id FROM nodes WHERE ${allowlistConditions.join(" AND ")})`,
+    );
+  }
+
+  const excluded = query.excludeNodeIds ?? [];
+  if (excluded.length > 0) {
+    conditions.push(`node_id NOT IN (${placeholders(excluded.length)})`);
+    parameters.push(...excluded);
+  }
+
+  parameters.push(limit);
+  const sql = [
+    "SELECT",
+    "node_id,",
+    "bm25(nodes_fts) AS rank_value,",
+    "snippet(nodes_fts, 5, '', '', ' … ', 12) AS snippet_text",
+    "FROM nodes_fts",
+    `WHERE ${conditions.join(" AND ")}`,
+    "ORDER BY bm25(nodes_fts) ASC",
+    "LIMIT ?",
+  ].join(" ");
+
+  const rows = database.prepare(sql).all(...parameters) as ReadonlyArray<SqlRow>;
+  return rows.map((row) => {
+    const nodeId = asString(row.node_id);
+    const rank = asNumber(row.rank_value);
+    // SQLite FTS5 `bm25()` is negative for matching rows; normalize to a positive score.
+    // Rank 0 (zero idf) can occur for degenerate corpora; collapse to the smallest positive
+    // number so the contract's "positive lexicalScore" invariant always holds.
+    const lexicalScore = rank < 0 ? -rank : Number.MIN_VALUE;
+    const snippet = asNullableString(row.snippet_text);
+    return snippet !== null && snippet.length > 0
+      ? { nodeId, lexicalScore, snippet }
+      : { nodeId, lexicalScore };
+  });
+}
+
+/** Reads one `index_meta.value`, treating a missing key as `null`. */
+function readIndexMetaValue(database: DatabaseSync, key: string): string | null {
+  const row = database
+    .prepare("SELECT value FROM index_meta WHERE key = ?")
+    .get(key) as { readonly value?: unknown } | undefined;
+  return typeof row?.value === "string" ? row.value : null;
+}
+
+/**
+ * `true` when `index_meta` already describes exactly this snapshot (`D012`, `WOS-81`).
+ *
+ * Both the locked `computeVaultSnapshotDigest` value **and** the node count must match, so an
+ * index written by an older `WOS-78`-era store (digest present, count absent) or a digest that
+ * drifted from a partially applied snapshot can never be mistaken for a current one.
+ */
+function isIndexSnapshotCurrent(
+  database: DatabaseSync,
+  snapshot: VaultSnapshot,
+  snapshotDigest: string,
+): boolean {
+  if (readIndexMetaValue(database, "snapshot_digest") !== snapshotDigest) {
+    return false;
+  }
+  const storedNodeCount = readIndexMetaValue(database, "node_count");
+  if (storedNodeCount === null) {
+    return false;
+  }
+  const parsedNodeCount = Number(storedNodeCount);
+  return Number.isInteger(parsedNodeCount) && parsedNodeCount === snapshot.nodes.length;
+}
+
+/**
+ * Builds the summary for a skipped rebuild without writing anything (`WOS-81`).
+ *
+ * Every digest is already warm, so `reusedDigests` is the full node count; the edge and wikilink
+ * totals are read back from the untouched tables so a caller's log stays truthful on this path.
+ */
+function summarizeUnchangedIndex(
+  database: DatabaseSync,
+  snapshot: VaultSnapshot,
+  snapshotDigest: string,
+): Omit<IndexRebuildSummary, "durationMs"> {
+  const edgeRow = database
+    .prepare("SELECT count(*) AS row_count FROM node_edges")
+    .get() as { readonly row_count?: unknown } | undefined;
+  const wikilinkRow = database
+    .prepare("SELECT count(*) AS row_count FROM node_wikilinks")
+    .get() as { readonly row_count?: unknown } | undefined;
+
+  return {
+    workspaceId: snapshot.manifest.workspace.id,
+    sourceRef: snapshot.sourceRef,
+    commitSha: snapshot.commitSha,
+    totalNodes: snapshot.nodes.length,
+    inheritedNodes: snapshot.nodes.filter((node) => node.provenance.inherited).length,
+    reusedDigests: snapshot.nodes.length,
+    computedDigests: 0,
+    edgeCount: Number(edgeRow?.row_count ?? 0),
+    wikilinkCount: Number(wikilinkRow?.row_count ?? 0),
+    skippedUnchanged: true,
+    snapshotDigest,
+  };
+}
+
+function createIndexStoreWithClose(
+  database: DatabaseSync,
+  closeBacking: () => void,
+): IndexStore {
+  // Derived index files are self-healing: re-applying the locked v1 DDL is idempotent and keeps
+  // a raw `DatabaseSync` handed to `createIndexStore` usable without a separate bootstrap step.
+  database.exec(getSidecarBootstrapSql("index.sqlite"));
+
+  let closed = false;
+
+  return {
+    database,
+
+    rebuildFromSnapshot(
+      snapshot: VaultSnapshot,
+      options?: IndexRebuildOptions,
+    ): IndexRebuildSummary {
+      const startedAt = Date.now();
+      const rebuiltAt = new Date().toISOString();
+      const snapshotDigest = computeVaultSnapshotDigest(snapshot);
+
+      // `D012` / `WOS-81`: an unchanged snapshot means the on-disk index is already byte-identical
+      // to what a full rebuild would produce, so skip every destructive DELETE/INSERT + FTS5 write.
+      if (
+        options?.forceRebuild !== true &&
+        isIndexSnapshotCurrent(database, snapshot, snapshotDigest)
+      ) {
+        return {
+          ...summarizeUnchangedIndex(database, snapshot, snapshotDigest),
+          durationMs: Math.max(0, Date.now() - startedAt),
+        };
+      }
+
+      const partial = withTransaction(
+        database,
+        (): Omit<IndexRebuildSummary, "durationMs"> => {
+          // 1. Read the content-addressed digest cache before touching graph tables.
+          const warmRows = database
+            .prepare(`SELECT ${DIGEST_COLUMNS} FROM node_digests`)
+            .all() as ReadonlyArray<SqlRow>;
+          const warmDigests = new Map<string, NodeDigestRecord>();
+          for (const row of warmRows) {
+            const record = toDigestRecord(row);
+            warmDigests.set(digestKey(record.nodeId, record.contentSha256), record);
+          }
+
+          // 2. Plan digests: reuse warm `(node_id, content_sha256)` rows unchanged (any
+          //    generator), compute the rest deterministically with one rebuild timestamp.
+          const currentKeys = new Set<string>();
+          const plannedDigests: NodeDigestRecord[] = [];
+          const computedRows: NodeDigestRecord[] = [];
+          let reusedDigests = 0;
+          let computedDigests = 0;
+          for (const node of snapshot.nodes) {
+            const contentSha256 = node.provenance.contentSha256;
+            const key = digestKey(node.id, contentSha256);
+            currentKeys.add(key);
+            const warm = warmDigests.get(key);
+            if (warm !== undefined) {
+              reusedDigests += 1;
+              plannedDigests.push(warm);
+              continue;
+            }
+            const computed = createNodeDigestRecord(node, rebuiltAt);
+            computedRows.push(computed);
+            plannedDigests.push(computed);
+            computedDigests += 1;
+          }
+
+          // 3. Garbage-collect digest rows whose `(node_id, content_sha256)` pair is no longer
+          //    current; warm rows stay byte-identical (created_at/generator preserved).
+          const deleteDigest = database.prepare(
+            "DELETE FROM node_digests WHERE node_id = ? AND content_sha256 = ?",
+          );
+          for (const row of warmRows) {
+            const nodeId = asString(row.node_id);
+            const contentSha256 = asString(row.content_sha256);
+            if (!currentKeys.has(digestKey(nodeId, contentSha256))) {
+              deleteDigest.run(nodeId, contentSha256);
+            }
+          }
+
+          const insertDigest = database.prepare(
+            `INSERT INTO node_digests (${DIGEST_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          );
+          for (const record of computedRows) {
+            insertDigest.run(
+              record.nodeId,
+              record.contentSha256,
+              record.l0Signature,
+              record.l1Digest,
+              record.l0Tokens,
+              record.l1Tokens,
+              record.l2Tokens,
+              record.generator,
+              record.createdAt,
+            );
+          }
+
+          // 4. Clear the derived graph in foreign-key-safe order (children before parents).
+          database.exec("DELETE FROM node_wikilinks");
+          database.exec("DELETE FROM node_edges");
+          database.exec("DELETE FROM node_scopes");
+          database.exec("DELETE FROM nodes_fts");
+          database.exec("DELETE FROM nodes");
+
+          const insertNode = database.prepare(
+            `INSERT INTO nodes (${NODE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          );
+          const insertScope = database.prepare(
+            "INSERT OR IGNORE INTO node_scopes (node_id, selector, namespace, pattern) VALUES (?, ?, ?, ?)",
+          );
+          const insertEdge = database.prepare(
+            "INSERT OR IGNORE INTO node_edges (source_id, verb, target_id, is_external_uri, ordinal) VALUES (?, ?, ?, ?, ?)",
+          );
+          const insertWikilink = database.prepare(
+            "INSERT OR IGNORE INTO node_wikilinks (source_id, target_id, ordinal) VALUES (?, ?, ?)",
+          );
+          const insertFts = database.prepare(
+            "INSERT INTO nodes_fts (node_id, title, scopes_text, invariants_text, l1_digest, body_markdown) VALUES (?, ?, ?, ?, ?, ?)",
+          );
+
+          let edgeCount = 0;
+          let wikilinkCount = 0;
+
+          for (let index = 0; index < snapshot.nodes.length; index += 1) {
+            const node = snapshot.nodes[index];
+            const digest = plannedDigests[index];
+
+            insertNode.run(
+              node.id,
+              node.provenance.workspaceId,
+              node.provenance.vaultRole,
+              node.provenance.inherited ? 1 : 0,
+              node.provenance.originKind ?? null,
+              node.provenance.originWorkspaceId ?? null,
+              node.provenance.originWorkspaceName ?? null,
+              node.provenance.relativePath,
+              node.provenance.sourceRef,
+              node.provenance.commitSha,
+              node.provenance.blobSha,
+              node.provenance.contentSha256,
+              node.type,
+              node.status,
+              node.delivery ?? null,
+              node.needsReview === true ? 1 : 0,
+              node.title,
+              node.navTitle ?? null,
+              node.topic ?? null,
+              JSON.stringify(node.owners),
+              JSON.stringify(node.invariants),
+              node.body,
+              node.rawMarkdown,
+              rebuiltAt,
+            );
+
+            for (const selector of node.scopes) {
+              const parsed = parseScopeSelector(selector);
+              if (parsed === null) {
+                continue;
+              }
+              insertScope.run(node.id, parsed.raw, parsed.namespace, parsed.pattern);
+            }
+
+            for (const verb of LINK_VERBS) {
+              const targets = node.links[verb] ?? [];
+              for (let ordinal = 0; ordinal < targets.length; ordinal += 1) {
+                const targetId = targets[ordinal];
+                const result = insertEdge.run(
+                  node.id,
+                  verb,
+                  targetId,
+                  isExternalWorkRefUri(targetId) ? 1 : 0,
+                  ordinal,
+                );
+                edgeCount += Number(result.changes);
+              }
+            }
+
+            for (let ordinal = 0; ordinal < node.wikilinks.length; ordinal += 1) {
+              const result = insertWikilink.run(node.id, node.wikilinks[ordinal], ordinal);
+              wikilinkCount += Number(result.changes);
+            }
+
+            insertFts.run(
+              node.id,
+              [node.title, node.navTitle, node.topic].filter(Boolean).join(" "),
+              node.scopes.join(" "),
+              renderInvariantsText(node.invariants),
+              digest.l1Digest,
+              node.body,
+            );
+          }
+
+          // 5. Record the rebuild provenance in `index_meta`.
+          const upsertMeta = database.prepare(
+            "INSERT INTO index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          );
+          upsertMeta.run("workspace_id", snapshot.manifest.workspace.id);
+          upsertMeta.run("source_ref", snapshot.sourceRef);
+          upsertMeta.run("commit_sha", snapshot.commitSha ?? "");
+          upsertMeta.run("rebuilt_at", rebuiltAt);
+          // `D012` / `WOS-81`: the digest + node count are the skip gate for the next rebuild.
+          upsertMeta.run("snapshot_digest", snapshotDigest);
+          upsertMeta.run("node_count", String(snapshot.nodes.length));
+
+          return {
+            workspaceId: snapshot.manifest.workspace.id,
+            sourceRef: snapshot.sourceRef,
+            commitSha: snapshot.commitSha,
+            totalNodes: snapshot.nodes.length,
+            inheritedNodes: snapshot.nodes.filter((node) => node.provenance.inherited).length,
+            reusedDigests,
+            computedDigests,
+            edgeCount,
+            wikilinkCount,
+            skippedUnchanged: false,
+            snapshotDigest,
+          };
+        },
+      );
+
+      return {
+        ...partial,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    },
+
+    getNode(nodeId: string): WikiNode | null {
+      const row = database
+        .prepare(`SELECT ${NODE_COLUMNS} FROM nodes WHERE id = ?`)
+        .get(nodeId) as SqlRow | undefined;
+      return row === undefined ? null : buildNode(database, row);
+    },
+
+    listNodes(): readonly WikiNode[] {
+      const rows = database
+        .prepare(`SELECT ${NODE_COLUMNS} FROM nodes ORDER BY id ASC`)
+        .all() as ReadonlyArray<SqlRow>;
+      return rows.map((row) => buildNode(database, row));
+    },
+
+    getDigest(nodeId: string, contentSha256?: string): NodeDigestRecord | null {
+      const row =
+        contentSha256 === undefined
+          ? (database
+              .prepare(
+                `SELECT ${DIGEST_COLUMNS} FROM node_digests WHERE node_id = ? ORDER BY created_at DESC, content_sha256 DESC LIMIT 1`,
+              )
+              .get(nodeId) as SqlRow | undefined)
+          : (database
+              .prepare(
+                `SELECT ${DIGEST_COLUMNS} FROM node_digests WHERE node_id = ? AND content_sha256 = ? LIMIT 1`,
+              )
+              .get(nodeId, contentSha256) as SqlRow | undefined);
+      return row === undefined ? null : toDigestRecord(row);
+    },
+
+    getOutboundEdges(sourceId: string, verbs?: readonly LinkVerb[]): readonly GraphEdgeRecord[] {
+      if (verbs !== undefined && verbs.length === 0) {
+        return [];
+      }
+      const conditions = ["source_id = ?"];
+      const parameters: string[] = [sourceId];
+      if (verbs !== undefined) {
+        conditions.push(`verb IN (${placeholders(verbs.length)})`);
+        parameters.push(...verbs);
+      }
+      const rows = database
+        .prepare(
+          `SELECT source_id, verb, target_id, is_external_uri, ordinal FROM node_edges WHERE ${conditions.join(
+            " AND ",
+          )} ORDER BY verb ASC, ordinal ASC, target_id ASC`,
+        )
+        .all(...parameters) as ReadonlyArray<SqlRow>;
+      return rows.map(toEdgeRecord);
+    },
+
+    getInboundEdges(targetId: string, verbs?: readonly LinkVerb[]): readonly GraphEdgeRecord[] {
+      if (verbs !== undefined && verbs.length === 0) {
+        return [];
+      }
+      const conditions = ["target_id = ?"];
+      const parameters: string[] = [targetId];
+      if (verbs !== undefined) {
+        conditions.push(`verb IN (${placeholders(verbs.length)})`);
+        parameters.push(...verbs);
+      }
+      const rows = database
+        .prepare(
+          `SELECT source_id, verb, target_id, is_external_uri, ordinal FROM node_edges WHERE ${conditions.join(
+            " AND ",
+          )} ORDER BY verb ASC, ordinal ASC, source_id ASC`,
+        )
+        .all(...parameters) as ReadonlyArray<SqlRow>;
+      return rows.map(toEdgeRecord);
+    },
+
+    getScopesForNamespace(namespace: ScopeNamespace): readonly NodeScopeRecord[] {
+      const rows = database
+        .prepare(
+          "SELECT node_id, selector, namespace, pattern FROM node_scopes WHERE namespace = ? ORDER BY pattern ASC, node_id ASC",
+        )
+        .all(namespace) as ReadonlyArray<SqlRow>;
+      return rows.map((row) => ({
+        nodeId: asString(row.node_id),
+        selector: asString(row.selector) as ScopeSelector,
+        namespace: asString(row.namespace) as ScopeNamespace,
+        pattern: asString(row.pattern),
+      }));
+    },
+
+    searchFts(query: FtsSearchQuery): readonly FtsSearchHit[] {
+      const limit = clampFtsLimit(query.limit);
+      const rawTokens = tokenizeFts5Query(query.queryText);
+      if (rawTokens.length === 0) {
+        return [];
+      }
+      const contentTokens = rawTokens.filter(
+        (tok) => tok.length >= 2 && !FTS_FALLBACK_STOPWORDS.has(tok.toLowerCase()),
+      );
+      const effectiveTokens = contentTokens.length > 0 ? contentTokens : rawTokens;
+
+      const andMatch =
+        effectiveTokens.length === rawTokens.length
+          ? escapeFts5Query(query.queryText)
+          : effectiveTokens.map((tok) => quoteFts5Token(tok)).join(" AND ");
+      if (andMatch === null || andMatch.length === 0) {
+        return [];
+      }
+      const andHits = executeFtsMatch(database, andMatch, query, limit);
+      if (andHits.length > 0) {
+        return andHits;
+      }
+      // Precision-first: retry content tokens with OR so partially-overlapping documents are
+      // still discoverable without matching English stopwords like `and` or `the` everywhere.
+      const orMatch =
+        effectiveTokens.length === rawTokens.length
+          ? buildFts5MatchQuery(query.queryText, "OR")
+          : effectiveTokens.map((tok) => quoteFts5Token(tok)).join(" OR ");
+      if (orMatch === null || orMatch.length === 0 || orMatch === andMatch) {
+        return [];
+      }
+      return executeFtsMatch(database, orMatch, query, limit);
+    },
+
+    close(): void {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      closeBacking();
+    },
+  };
+}
+
+/**
+ * Wraps an already-open `node:sqlite` connection in an `IndexStore`, ensuring the locked v1
+ * `index.sqlite` schema is present. `close()` is idempotent and closes the wrapped connection.
+ */
+export function createIndexStore(database: DatabaseSync): IndexStore {
+  return createIndexStoreWithClose(database, () => database.close());
+}
+
+function openStoreFromHandle(handle: SidecarHandle): IndexStore {
+  try {
+    return createIndexStoreWithClose(handle.database, () => handle.close());
+  } catch (error) {
+    handle.close();
+    throw error;
+  }
+}
+
+/** Opens (bootstraps) a file-backed `.wikiwiz/index.sqlite` derived index store. */
+export function openIndexStore(filePath: string): IndexStore {
+  return openStoreFromHandle(openIndexSidecar(filePath));
+}
+
+/** Opens a disposable in-memory `index.sqlite` derived index store. */
+export function openIndexStoreInMemory(): IndexStore {
+  return openStoreFromHandle(openSidecarInMemory("index.sqlite"));
+}

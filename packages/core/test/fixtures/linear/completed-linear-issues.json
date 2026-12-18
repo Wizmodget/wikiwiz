@@ -1,0 +1,105 @@
+{
+  "data": {
+    "issues": {
+      "nodes": [
+        {
+          "id": "uuid-fixture-issue-201",
+          "identifier": "ENG-201",
+          "title": "Stage actionable cleanup proposals for promoted exploratory notes",
+          "description": "Detect promoted exploratory notes and stage archive-node drafts idempotently.",
+          "url": "https://linear.app/example/issue/ENG-201",
+          "updatedAt": "2026-12-09T19:20:00.000Z",
+          "completedAt": "2026-12-09T19:20:00.000Z",
+          "state": {
+            "id": "fixture-state-done",
+            "name": "Done",
+            "type": "completed"
+          },
+          "labels": {
+            "nodes": [
+              { "id": "label-economy", "name": "tier:economy" },
+              { "id": "label-sweeper", "name": "sweeper" }
+            ]
+          },
+          "project": {
+            "id": "uuid-fixture-project-201",
+            "identifier": "P-ENG-201",
+            "name": "Sweeper v1.0 offline guardrails"
+          },
+          "comments": {
+            "nodes": [
+              {
+                "id": "comment-issue-201-1",
+                "body": "Claimed in `.worktrees/eng-201`.",
+                "createdAt": "2026-12-09T18:30:00.000Z",
+                "updatedAt": "2026-12-09T18:30:00.000Z",
+                "url": "https://linear.app/example/issue/ENG-201#comment-1",
+                "user": { "name": "Fixture Engineer" },
+                "botActor": null
+              },
+              {
+                "id": "comment-issue-201-2",
+                "body": "Merged @ `beef42a` on `eng/eng-201-cleanup`; verify OK.",
+                "createdAt": "2026-12-09T19:15:00.000Z",
+                "updatedAt": "2026-12-09T19:15:00.000Z",
+                "url": "https://linear.app/example/issue/ENG-201#comment-2",
+                "user": { "name": "Fixture Engineer" },
+                "botActor": null
+              },
+              {
+                "id": "comment-issue-201-3",
+                "body": "Thanks!",
+                "createdAt": "2026-12-09T19:19:00.000Z",
+                "updatedAt": "2026-12-09T19:19:00.000Z",
+                "url": "https://linear.app/example/issue/ENG-201#comment-3",
+                "user": { "name": "Fixture Reviewer" },
+                "botActor": null
+              }
+            ]
+          }
+        },
+        {
+          "id": "uuid-fixture-issue-202",
+          "identifier": "ENG-202",
+          "title": "Retire source exploratory note on Inbox ratification",
+          "description": "Archive source exploratory note when promoted in Inbox.",
+          "url": "https://linear.app/example/issue/ENG-202",
+          "updatedAt": "2026-12-09T20:00:00.000Z",
+          "completedAt": "2026-12-09T20:00:00.000Z",
+          "state": {
+            "id": "fixture-state-done",
+            "name": "Done",
+            "type": "completed"
+          },
+          "labels": {
+            "nodes": [
+              { "id": "label-frontier", "name": "tier:frontier" }
+            ]
+          },
+          "project": {
+            "id": "uuid-fixture-project-202",
+            "identifier": "P-ENG-202",
+            "name": "Vault hygiene pass"
+          },
+          "comments": {
+            "nodes": [
+              {
+                "id": "comment-issue-202-1",
+                "body": "Confirmed locally.",
+                "createdAt": "2026-12-09T19:50:00.000Z",
+                "updatedAt": "2026-12-09T19:50:00.000Z",
+                "url": null,
+                "user": { "name": "Fixture Engineer" },
+                "botActor": null
+              }
+            ]
+          }
+        }
+      ],
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": null
+      }
+    }
+  }
+}

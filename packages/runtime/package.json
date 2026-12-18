@@ -1,0 +1,52 @@
+{
+  "name": "@wikiwiz/runtime",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/runtime"
+  },
+  "description": "Host-neutral WikiWiz workspace runtime, RPC service, 7 pull-first tools, cross-harness PreToolUse guardrail evaluator, and LLM adapter contracts (D013)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./contracts.js": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./proposal-brief": {
+      "types": "./dist/proposal-brief.d.ts",
+      "default": "./dist/proposal-brief.js"
+    },
+    "./proposal-brief.js": {
+      "types": "./dist/proposal-brief.d.ts",
+      "default": "./dist/proposal-brief.js"
+    },
+    "./*.js": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "dependencies": {
+    "@wikiwiz/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test": "node -e \"require('node:fs').rmSync('dist/__tests__', { recursive: true, force: true })\" && tsc -p ./tsconfig.test.json && node --test \"dist/**/*.test.js\""
+  }
+}

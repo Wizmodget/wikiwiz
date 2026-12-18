@@ -1,0 +1,95 @@
+{
+  "data": {
+    "projects": {
+      "nodes": [
+        {
+          "id": "uuid-fixture-project-201",
+          "identifier": "P-ENG-201",
+          "name": "Sweeper v1.0 offline guardrails",
+          "description": "Sanitized real-shape CompletedLinearProjects response fixture for offline Sweeper replay.",
+          "url": "https://linear.app/example/project/p-eng-201",
+          "updatedAt": "2026-12-09T18:10:00.000Z",
+          "completedAt": "2026-12-09T18:10:00.000Z",
+          "status": {
+            "id": "fixture-status-completed",
+            "name": "Completed",
+            "type": "completed"
+          },
+          "labels": {
+            "nodes": [
+              { "id": "label-sweeper", "name": "sweeper" },
+              { "id": "label-metabolism", "name": "metabolism" }
+            ]
+          },
+          "comments": {
+            "nodes": [
+              {
+                "id": "comment-proj-201-1",
+                "body": "Kickoff: implementing offline fixture replay and complexity budget.",
+                "createdAt": "2026-12-09T15:00:00.000Z",
+                "updatedAt": "2026-12-09T15:00:00.000Z",
+                "url": "https://linear.app/example/project/p-eng-201#comment-1",
+                "user": { "name": "Fixture Engineer" },
+                "botActor": null
+              },
+              {
+                "id": "comment-proj-201-2",
+                "body": "Landed @ `c0ffee1` on `eng/p-eng-201-sweeper`; `./Scripts/verify.sh` green.",
+                "createdAt": "2026-12-09T18:05:00.000Z",
+                "updatedAt": "2026-12-09T18:05:00.000Z",
+                "url": "https://linear.app/example/project/p-eng-201#comment-2",
+                "user": null,
+                "botActor": { "name": "WikiWiz" }
+              },
+              {
+                "id": "comment-proj-201-3",
+                "body": "Looks good, closing out.",
+                "createdAt": "2026-12-09T18:09:00.000Z",
+                "updatedAt": "2026-12-09T18:09:00.000Z",
+                "url": "https://linear.app/example/project/p-eng-201#comment-3",
+                "user": { "name": "Fixture Reviewer" },
+                "botActor": null
+              }
+            ]
+          }
+        },
+        {
+          "id": "uuid-fixture-project-202",
+          "identifier": "P-ENG-202",
+          "name": "Vault hygiene pass",
+          "description": "Retire promoted notes and duplicate exploratory clusters.",
+          "url": "https://linear.app/example/project/p-eng-202",
+          "updatedAt": "2026-12-09T14:00:00.000Z",
+          "completedAt": "2026-12-09T14:00:00.000Z",
+          "status": {
+            "id": "fixture-status-completed",
+            "name": "Completed",
+            "type": "completed"
+          },
+          "labels": {
+            "nodes": [
+              { "id": "label-wikiwiz", "name": "wikiwiz" }
+            ]
+          },
+          "comments": {
+            "nodes": [
+              {
+                "id": "comment-proj-202-1",
+                "body": "All notes reviewed.",
+                "createdAt": "2026-12-09T13:45:00.000Z",
+                "updatedAt": "2026-12-09T13:45:00.000Z",
+                "url": null,
+                "user": { "name": "Fixture Engineer" },
+                "botActor": null
+              }
+            ]
+          }
+        }
+      ],
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": null
+      }
+    }
+  }
+}

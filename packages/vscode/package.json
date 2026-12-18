@@ -1,0 +1,158 @@
+{
+  "name": "@wikiwiz/vscode",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "Wizmodget <hello@wizmodget.com>",
+  "publisher": "wizmodget",
+  "displayName": "WikiWiz by Wizmodget",
+  "description": "Shared organizational context graph, Inbox proposal review, and pull-first AI guardrails for Code-OSS editors. Zero cloud sync. Zero telemetry.",
+  "homepage": "https://wizmodget.com/wikiwiz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/Wizmodget/wikiwiz/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0",
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "wikiwiz",
+    "context",
+    "organizational-memory",
+    "agents",
+    "copilot"
+  ],
+  "icon": "icon.png",
+  "main": "./dist/extension.cjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./contracts.js": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./*.js": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "wikiwiz-explorer",
+          "title": "WikiWiz",
+          "icon": "icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "wikiwiz-explorer": [
+        {
+          "id": "wikiwiz.sidebarView",
+          "name": "Workspace",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "wikiwiz.openWorkspace",
+        "title": "Open Workspace",
+        "category": "WikiWiz",
+        "icon": "$(book)"
+      },
+      {
+        "command": "wikiwiz.openInbox",
+        "title": "Open Inbox",
+        "category": "WikiWiz",
+        "icon": "$(inbox)"
+      },
+      {
+        "command": "wikiwiz.search",
+        "title": "Search Knowledge",
+        "category": "WikiWiz",
+        "icon": "$(search)"
+      },
+      {
+        "command": "wikiwiz.runSweeper",
+        "title": "Run Sweeper",
+        "category": "WikiWiz",
+        "icon": "$(sync)"
+      }
+    ],
+    "configuration": {
+      "title": "WikiWiz",
+      "properties": {
+        "wikiwiz.nodePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a Node.js >=22.16.0 executable (with built-in node:sqlite and FTS5) used when the editor's embedded Electron runtime does not support it."
+        }
+      }
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "wikiwiz.search",
+          "when": "view == wikiwiz.sidebarView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "wikiwiz.openInbox",
+          "when": "view == wikiwiz.sidebarView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "wikiwiz.openWorkspace",
+          "when": "view == wikiwiz.sidebarView",
+          "group": "navigation@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "wikiwiz.openWorkspace"
+        },
+        {
+          "command": "wikiwiz.openInbox"
+        },
+        {
+          "command": "wikiwiz.search"
+        },
+        {
+          "command": "wikiwiz.runSweeper"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "@wikiwiz/core": "workspace:*",
+    "@wikiwiz/runtime": "workspace:*",
+    "@wikiwiz/ui": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b && node ./scripts/build-extension.mjs && node ./scripts/build-webview.mjs && node ./scripts/package-vsix.mjs",
+    "build:extension": "node ./scripts/build-extension.mjs",
+    "build:webview": "node ./scripts/build-webview.mjs",
+    "package:vsix": "node ./scripts/package-vsix.mjs",
+    "typecheck": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test": "node ./scripts/build-extension.mjs && node ./scripts/build-webview.mjs && node ./scripts/package-vsix.mjs && node -e \"require('node:fs').rmSync('dist/__tests__', { recursive: true, force: true })\" && tsc -p ./tsconfig.test.json && node --import ./scripts/test-runtime.mjs --test \"dist/__tests__/**/*.test.js\""
+  }
+}

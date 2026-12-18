@@ -1,0 +1,13 @@
+# Disposable WikiWiz operational stores & derived indices (rebuilt from wiki/ files)
+.wikiwiz/*.sqlite
+.wikiwiz/*.sqlite-shm
+.wikiwiz/*.sqlite-wal
+.wikiwiz/*.sqlite-journal
+.wikiwiz/cache/
+.wikiwiz/staging/
+
+# Local git worktrees & OS cruft
+.worktrees/
+.DS_Store
+node_modules/
+dist/

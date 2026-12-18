@@ -1,0 +1,73 @@
+{
+  "name": "wikiwiz",
+  "version": "1.0.0",
+  "private": false,
+  "license": "Apache-2.0",
+  "author": "Wizmodget <hello@wizmodget.com>",
+  "mcpName": "com.wizmodget/wikiwiz",
+  "description": "Local-first Git-backed context graph, MCP server, MCP Apps UI, and multi-harness lifecycle hooks for AI coding agents. Zero cloud sync. Zero telemetry.",
+  "homepage": "https://wizmodget.com/wikiwiz",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/Wizmodget/wikiwiz/issues"
+  },
+  "keywords": [
+    "wikiwiz",
+    "mcp",
+    "mcp-apps",
+    "ai-agents",
+    "context-graph",
+    "claude-code",
+    "cursor",
+    "codex",
+    "antigravity",
+    "vscode",
+    "kiro",
+    "grok-build",
+    "local-first"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "bin": {
+    "wikiwiz": "./dist/index.js"
+  },
+  "main": "./dist/cli-bundle.mjs",
+  "types": "./dist/cli.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli-bundle.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/index.js",
+    "dist/cli-bundle.mjs",
+    "dist/cli.d.ts",
+    "dist/mcp-app.js",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@wikiwiz/core": "workspace:*",
+    "@wikiwiz/mcp": "workspace:*",
+    "@wikiwiz/runtime": "workspace:*",
+    "@wikiwiz/ui": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b && node ./scripts/build-cli.mjs",
+    "build:bundle": "node ./scripts/build-cli.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node ./scripts/build-cli.mjs && node --test --test-concurrency=2 \"dist/**/*.test.js\""
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "@wikiwiz/mcp",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Wizmodget/wikiwiz.git",
+    "directory": "packages/mcp"
+  },
+  "description": "Zero-external-dependency JSON-RPC 2.0 stdio Model Context Protocol server contracts and runtime binding for WikiWiz (D013)",
+  "type": "module",
+  "bin": {
+    "wikiwiz-mcp": "./dist/bin.js"
+  },
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./contracts.js": {
+      "types": "./dist/contracts.d.ts",
+      "default": "./dist/contracts.js"
+    },
+    "./*.js": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "dependencies": {
+    "@wikiwiz/core": "workspace:*",
+    "@wikiwiz/runtime": "workspace:*",
+    "@wikiwiz/ui": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b && node ./scripts/build-mcp-app.mjs",
+    "build:app": "node ./scripts/build-mcp-app.mjs",
+    "typecheck": "tsc --noEmit && tsc -p ./tsconfig.test.json --noEmit",
+    "test": "node ./scripts/build-mcp-app.mjs && node -e \"require('node:fs').rmSync('dist/__tests__', { recursive: true, force: true })\" && tsc -p ./tsconfig.test.json && node --test \"dist/__tests__/**/*.test.js\""
+  }
+}
