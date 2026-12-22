@@ -26,7 +26,7 @@ import {
   openRecentChangesStore,
   readVaultSnapshot,
 } from "@wikiwiz/core";
-import { submitProposal } from "./proposals.js";
+import { evaluateProposalRebase, submitProposal } from "./proposals.js";
 import type {
   CompletedWorkReceipt,
   DailyHarvestReport,
@@ -1191,7 +1191,22 @@ export async function metabolismRunNow(
       ? hooks.createLinearAdapter(envApiKey)
       : new LinearExecutionAdapter({ apiKey: envApiKey });
 
-  const harvester = hooks.dailyHarvester ?? createDailyHarvester();
+  const harvestNodesById = new Map<string, WikiNode>();
+  for (const node of harvestSnapshot.nodes) {
+    harvestNodesById.set(node.id, node);
+  }
+  const harvester =
+    hooks.dailyHarvester ??
+    createDailyHarvester({
+      canAutoRebase: (record) => {
+        const currentTarget = harvestNodesById.get(record.targetNodeId) ?? null;
+        return (
+          evaluateProposalRebase(record, currentTarget, {
+            workspacePath: runtime.workspacePath,
+          }).rebaseStatus === "auto-rebased"
+        );
+      },
+    });
 
   const canonicalHomeNode = harvestSnapshot.nodes.find((node) => node.id === HOME_NODE_ID) ?? null;
   const homeStoryAdapter = hooks.llm;

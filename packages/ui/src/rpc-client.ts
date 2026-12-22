@@ -73,6 +73,7 @@ import type {
   OnboardingPreviewResult,
   OnboardingRunParams,
   OnboardingRunResult,
+  ProposalsGetRevisionParams,
   ProposalsListParams,
   ProposalsListResult,
   ProposalReviewParams,
@@ -284,6 +285,9 @@ function createClientFromSender(
     },
     listProposals(params: ProposalsListParams = {}, callOptions) {
       return call("proposals.list", params, callOptions);
+    },
+    getProposalsRevision(params: ProposalsGetRevisionParams = {}, callOptions) {
+      return call("proposals.getRevision", params, callOptions);
     },
     submitProposal(params: ProposalSubmitParams, callOptions) {
       return call("proposals.submit", params, callOptions);

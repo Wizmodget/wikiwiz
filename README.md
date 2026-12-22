@@ -96,7 +96,7 @@ WikiWiz separates harnesses into two clear modes reported verbatim by `wikiwiz d
 
 #### Unsupported & Deprecated Targets
 
-- **Unsupported in `v1.0.0`:** **Claude Desktop** and **`claude.ai`** web/cloud sessions *(planned for a future release)*, **ChatGPT** web/app *(use **Codex** CLI/Desktop for Headless)*, and cloud-only agents that cannot spawn local stdio MCP servers. Any unlisted local MCP client can still connect manually via `wikiwiz mcp` (unsupported — no installer, hooks, or UI).
+- **Unsupported in `v1.0.x`:** **Claude Desktop** and **`claude.ai`** web/cloud sessions *(planned for a future release)*, **ChatGPT** web/app *(use **Codex** CLI/Desktop for Headless)*, and cloud-only agents that cannot spawn local stdio MCP servers. Any unlisted local MCP client can still connect manually via `wikiwiz mcp` (unsupported — no installer, hooks, or UI).
 - **Deprecated legacy CLI targets** *(kept for backwards compatibility with a deprecation warning; unsupported)*:
   - `windsurf` — **Devin** *(formerly Windsurf)*: writes legacy `~/.codeium/windsurf/` config; not verified against Devin Desktop's native local agent.
   - `cline` — **Replit / Cline** *(formerly Cline, acquired by Replit in Dec 2026)*: writes legacy Cline BYOK config only; does not configure Replit's hosted Agent.
@@ -131,12 +131,13 @@ wikiwiz update --check                                   # Manual zero-identifie
 | --- | --- |
 | `packages/cli/` | Standalone zero-dependency **`wikiwiz`** npm CLI (bundles core, runtime, UI, MCP, and `mcp-app.js`) |
 | `packages/dsh-plugin/` | Standalone zero-dependency **`wikiwiz-dsh-plugin`** package for DeepSeek Harness |
-| `packages/vscode/` | Universal Code-OSS extension packaged offline into **`wikiwiz-vscode-1.0.0.vsix`** |
+| `packages/vscode/` | Universal Code-OSS extension packaged offline into **`wikiwiz-vscode-1.0.1.vsix`** |
 | `packages/core/` | Headless graph parser, compiler, Git object reader, SQLite sidecars, Harvester & Gardener (`private`) |
 | `packages/runtime/` | Host-neutral workspace runtime, RPC service, 7 pull-first tools, and cross-harness guardrails (`private`) |
 | `packages/ui/` | Portable `WikiWebShell` UI shared by DSH, VS Code webview, and `SEP-1865` MCP Apps (`private`) |
 | `packages/mcp/` | Zero-dependency JSON-RPC 2.0 stdio MCP server and `SEP-1865` MCP App bundler (`private`) |
 | `PRIVACY.md` | Full zero-telemetry, offline, and passive-update-check policy |
+| `CHANGELOG.md` | User-facing release history and patch notes |
 
 ---
 

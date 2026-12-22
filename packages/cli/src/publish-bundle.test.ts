@@ -118,11 +118,22 @@ function seedTinyVault(t: TestContext): string {
   return dir;
 }
 
-describe("v1.0.0 npm publishing & D014 privacy invariants", () => {
-  it("enforces v1.0.0 version alignment, Apache-2.0 metadata, zero runtime dependencies, zero install beacons, and synced LICENSE/NOTICE", () => {
+describe("npm publishing, version alignment & D014 privacy invariants", () => {
+  it("enforces cross-package version alignment, CHANGELOG.md, Apache-2.0 metadata, zero runtime dependencies, zero install beacons, and synced LICENSE/NOTICE", () => {
     const rootManifest = readJson<PackageManifest>(path.join(REPO_ROOT, "package.json"));
-    assert.equal(rootManifest.version, "1.0.0", "root package.json must be bumped to 1.0.0 (D016)");
+    const expectedVersion = rootManifest.version ?? "";
+    assert.match(
+      expectedVersion,
+      /^[1-9]\d*\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u,
+      `root package.json version must be a valid >= 1.0.0 semver (got ${expectedVersion})`,
+    );
     assert.equal(rootManifest.author, "Wizmodget <hello@wizmodget.com>");
+    const changelog = fs.readFileSync(path.join(REPO_ROOT, "CHANGELOG.md"), "utf8");
+    assert.match(changelog, /^# Changelog\b/mu, "root CHANGELOG.md must begin with # Changelog");
+    assert.ok(
+      new RegExp(`^## \\[${expectedVersion.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\\]`, "mu").test(changelog),
+      `root CHANGELOG.md must document current version [${expectedVersion}]`,
+    );
     const rootLicense = fs.readFileSync(path.join(REPO_ROOT, "LICENSE"), "utf8");
     const rootNotice = fs.readFileSync(path.join(REPO_ROOT, "NOTICE"), "utf8");
     assert.ok(rootLicense.includes("Apache License"), "root LICENSE must be Apache-2.0");
@@ -142,7 +153,12 @@ describe("v1.0.0 npm publishing & D014 privacy invariants", () => {
     }>(path.join(REPO_ROOT, "server.json"));
     assert.equal(serverJson.name, "com.wizmodget/wikiwiz");
     assert.equal(serverJson.title, "WikiWiz by Wizmodget");
-    assert.equal(serverJson.version, "1.0.0");
+    assert.equal(serverJson.version, expectedVersion, "server.json version must match root package.json");
+    assert.equal(
+      serverJson.packages?.[0]?.version,
+      expectedVersion,
+      "server.json packages[0].version must match root package.json",
+    );
     assert.equal(serverJson.websiteUrl, "https://wizmodget.com/wikiwiz");
     assert.equal(serverJson.repository?.url, "https://github.com/Wizmodget/wikiwiz");
     assert.equal(serverJson.packages?.[0]?.registryType, "npm");
@@ -161,7 +177,7 @@ describe("v1.0.0 npm publishing & D014 privacy invariants", () => {
       const pkgDir = path.join(REPO_ROOT, dir);
       const manifest = readJson<PackageManifest>(path.join(pkgDir, "package.json"));
       assert.equal(manifest.name, expectedName);
-      assert.equal(manifest.version, "1.0.0", `${expectedName} must be bumped to 1.0.0 (D016)`);
+      assert.equal(manifest.version, expectedVersion, `${expectedName} version must match root package.json`);
       assert.equal(manifest.private, false, `${expectedName} must be publishable (private: false)`);
       assert.equal(manifest.license, "Apache-2.0");
       assert.equal(manifest.author, "Wizmodget <hello@wizmodget.com>");
@@ -212,12 +228,37 @@ describe("v1.0.0 npm publishing & D014 privacy invariants", () => {
     ] as const;
     for (const dir of privatePackages) {
       const manifest = readJson<PackageManifest>(path.join(REPO_ROOT, dir, "package.json"));
-      assert.equal(manifest.version, "1.0.0", `${dir} must be bumped to 1.0.0 (D016)`);
+      assert.equal(manifest.version, expectedVersion, `${dir} version must match root package.json`);
       assert.equal(manifest.private, true, `${dir} must stay private: true on npm`);
       assert.equal(manifest.license, "Apache-2.0", `${dir} must carry Apache-2.0 license metadata`);
       for (const hook of forbiddenLifecycleScripts) {
         assert.equal(manifest.scripts?.[hook], undefined, `${dir} must not declare ${hook} script (D014)`);
       }
+    }
+
+    // Verify all runtime, CLI, MCP, and UI version constants stay aligned with root package.json.
+    const constantChecks: ReadonlyArray<{ readonly relPath: string; readonly pattern: RegExp }> = [
+      {
+        relPath: "packages/cli/src/cli.ts",
+        pattern: /Fall back to the release version[^\n]*\n\s*\}\s*\n\s*return "([^"]+)";/u,
+      },
+      {
+        relPath: "packages/cli/src/commands/install.ts",
+        pattern: /displayName:\s*"WikiWiz",\s*\n\s*version:\s*"([^"]+)",/u,
+      },
+      { relPath: "packages/mcp/src/contracts.ts", pattern: /WIKIWIZ_MCP_SERVER_VERSION\s*=\s*"([^"]+)"/u },
+      { relPath: "packages/runtime/src/update-check.ts", pattern: /FALLBACK_WIKIWIZ_VERSION\s*=\s*"([^"]+)"/u },
+      { relPath: "packages/ui/src/design-system/help-menu.tsx", pattern: /WIKIWIZ_UI_VERSION\s*=\s*"([^"]+)"/u },
+    ];
+    for (const check of constantChecks) {
+      const src = fs.readFileSync(path.join(REPO_ROOT, check.relPath), "utf8");
+      const match = check.pattern.exec(src);
+      assert.ok(match, `expected version constant in ${check.relPath}`);
+      assert.equal(
+        match[1],
+        expectedVersion,
+        `${check.relPath} version constant (${match[1]}) must match root package.json (${expectedVersion})`,
+      );
     }
   });
 

@@ -19,7 +19,9 @@ import test from "node:test";
 
 import type {
   HarvesterScheduleHint,
+  NodeCatalogItem,
   TelemetryCatchUpResult,
+  WikiNode,
   WikiWizRpcRequest,
   WikiWizRpcResponse,
   WikiWizRpcTransport,
@@ -87,8 +89,13 @@ const CATCH_UP: TelemetryCatchUpResult = {
  * A typed RPC client backed by an in-memory transport, so the shell exercises the real
  * `WikiWizRpcClient` surface rather than a hand-rolled object with missing methods.
  */
-function createMockRpc(): { client: ReturnType<typeof createWikiWizRpcClient>; methods: string[] } {
+function createMockRpc(options: {
+  readonly catalogItems?: readonly NodeCatalogItem[];
+  readonly nodesById?: Readonly<Record<string, WikiNode>>;
+} = {}): { client: ReturnType<typeof createWikiWizRpcClient>; methods: string[] } {
   const methods: string[] = [];
+  const catalogItems = options.catalogItems ?? [];
+  const nodesById = options.nodesById ?? {};
   const transport: WikiWizRpcTransport = {
     async send(request: WikiWizRpcRequest): Promise<WikiWizRpcResponse> {
       methods.push(request.method);
@@ -97,15 +104,32 @@ function createMockRpc(): { client: ReturnType<typeof createWikiWizRpcClient>; m
         ({ ok: true, id, result }) as WikiWizRpcResponse;
       switch (request.method) {
         case "workspace.status":
-          return respond(STATUS);
+          return respond({
+            ...STATUS,
+            currentWorkspace: { ...WORKSPACE, nodeCount: catalogItems.length },
+            availableWorkspaces: [{ ...WORKSPACE, nodeCount: catalogItems.length }],
+          });
         case "nodes.list":
           return respond({
             workspaceId: "ws-1",
             sourceRef: "refs/heads/main",
             commitSha: "b5f07e7",
-            totalCount: 0,
-            items: [],
+            totalCount: catalogItems.length,
+            items: catalogItems,
           });
+        case "nodes.get": {
+          const nodeId = String((request.params as { nodeId?: string } | undefined)?.nodeId ?? "");
+          const node = nodesById[nodeId];
+          return respond({
+            workspaceId: "ws-1",
+            sourceRef: "refs/heads/main",
+            commitSha: "b5f07e7",
+            node: node ?? null,
+            outboundLinks: [],
+            inboundLinks: [],
+            pendingProposals: [],
+          });
+        }
         case "telemetry.catchUp":
           return respond(CATCH_UP);
         case "proposals.list":
@@ -131,11 +155,18 @@ function createMockRpc(): { client: ReturnType<typeof createWikiWizRpcClient>; m
   return { client: createWikiWizRpcClient({ transport }), methods };
 }
 
-function mountShell(options: { width: number }) {
+function mountShell(options: {
+  width: number;
+  catalogItems?: readonly NodeCatalogItem[];
+  nodesById?: Readonly<Record<string, WikiNode>>;
+}) {
   const globals = installFakeGlobals({ width: options.width });
   const container = new FakeElement("div");
   container.clientWidth = options.width;
-  const { client, methods } = createMockRpc();
+  const { client, methods } = createMockRpc({
+    ...(options.catalogItems !== undefined ? { catalogItems: options.catalogItems } : {}),
+    ...(options.nodesById !== undefined ? { nodesById: options.nodesById } : {}),
+  });
   const handle = mountStandaloneWikiWeb(asNode(container), {
     rpc: client,
     host: { surface: "full-page", locale: "en" },
@@ -276,6 +307,160 @@ test("mount requires a container node and an rpc client", () => {
     );
     assert.ok(asDocument(globals.document));
   } finally {
+    globals.restore();
+  }
+});
+
+test("live WikiWebShell graduates shipped strategic bets into Foundations, updates breadcrumbs, hides empty Future direction, and folds singleton topics (WOS-193)", async () => {
+  const makeItem = (
+    overrides: Partial<NodeCatalogItem> & Pick<NodeCatalogItem, "id" | "title" | "type">,
+  ): NodeCatalogItem => ({
+    layer: "what-and-how",
+    status: "active-truth",
+    owners: ["john"],
+    scopes: ["domain:ui-architecture"],
+    invariants: {},
+    needsReview: false,
+    inherited: false,
+    isLocal: true,
+    originKind: "local",
+    workspaceId: "ws-1",
+    relativePath: `wiki/${overrides.id}.md`,
+    contentSha256: "a".repeat(64),
+    governanceZone: "human-ratified",
+    l0Signature: `[${overrides.id}] Summary.`,
+    l0Tokens: 16,
+    l1Tokens: 60,
+    l2Tokens: 200,
+    outboundEdgeCount: 0,
+    inboundEdgeCount: 0,
+    ...overrides,
+  });
+
+  const shippedBetItem = makeItem({
+    id: "bet-shipped-onboarding",
+    title: "Strategic Bet: Existing-project onboarding",
+    navTitle: "Existing-project onboarding",
+    type: "strategic-bet",
+    layer: "choices",
+    delivery: "shipped",
+    topic: "Strategy & mission",
+    relativePath: "wiki/strategic-bets/bet-shipped-onboarding.md",
+  });
+  const shippedBetNode: WikiNode = {
+    id: shippedBetItem.id,
+    title: shippedBetItem.title,
+    type: "strategic-bet",
+    status: "active-truth",
+    delivery: "shipped",
+    navTitle: shippedBetItem.navTitle,
+    topic: shippedBetItem.topic,
+    owners: ["john"],
+    scopes: ["domain:ui-architecture"],
+    invariants: {},
+    links: {},
+    body: "# Existing-project onboarding\n\nShipped strategic bet.\n",
+    rawMarkdown: "---\nid: bet-shipped-onboarding\ntype: strategic-bet\nstatus: active-truth\ndelivery: shipped\n---\n\n# Existing-project onboarding\n\nShipped strategic bet.\n",
+    wikilinks: [],
+    provenance: {
+      workspaceId: "ws-1",
+      vaultRole: "product-workspace",
+      inherited: false,
+      sourceRef: "refs/heads/main",
+      commitSha: "b5f07e7",
+      blobSha: null,
+      contentSha256: shippedBetItem.contentSha256,
+      relativePath: shippedBetItem.relativePath,
+    },
+  };
+
+  const catalogItems: readonly NodeCatalogItem[] = [
+    makeItem({
+      id: "vision-demo",
+      title: "Vision: Demo Mission",
+      navTitle: "Vision & goals",
+      type: "vision",
+      layer: "why",
+      topic: "Strategy & mission",
+    }),
+    shippedBetItem,
+    makeItem({
+      id: "D001-storage",
+      title: "D001: Storage",
+      navTitle: "D001 · Storage",
+      type: "decision",
+      layer: "choices",
+      status: "ratified-decision",
+      topic: "Core engine",
+    }),
+    makeItem({
+      id: "D002-ontology",
+      title: "D002: Ontology",
+      navTitle: "D002 · Ontology",
+      type: "decision",
+      layer: "choices",
+      status: "ratified-decision",
+      topic: "Core engine",
+    }),
+    makeItem({
+      id: "D099-singleton",
+      title: "D099: Singleton governance ruling",
+      navTitle: "D099 · Singleton ruling",
+      type: "decision",
+      layer: "choices",
+      status: "ratified-decision",
+      scopes: ["domain:governance"],
+    }),
+  ];
+
+  const { globals, container, handle } = mountShell({
+    width: 1440,
+    catalogItems,
+    nodesById: { [shippedBetNode.id]: shippedBetNode },
+  });
+  try {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      flushPendingWork();
+    }
+
+    // 1. Future direction hides when only shipped strategic bets exist; shipped bet is in Foundations
+    assert.equal(container.querySelector('[data-spine-chapter="future-direction"]'), null);
+    const shippedRow = container.querySelector('[data-spine-doc="bet-shipped-onboarding"]');
+    assert.ok(shippedRow, "shipped strategic bet must render inside default-open Foundations");
+    assert.equal(shippedRow.getAttribute("data-settled-baseline"), "true");
+
+    // 2. Clicking the shipped strategic bet sets top stage breadcrumb chapter to "Foundations"
+    shippedRow.click();
+    for (let i = 0; i < 4; i += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      flushPendingWork();
+    }
+    const breadcrumbChapter = container
+      .querySelectorAll("span")
+      .find((el) => (el.getAttribute("class") ?? "").includes("ww-breadcrumb-chapter"));
+    assert.ok(breadcrumbChapter, "expected breadcrumb chapter element for opened document");
+    assert.equal(
+      breadcrumbChapter.textContent,
+      "Foundations",
+      "top breadcrumb chapter must match Foundations for a shipped strategic bet",
+    );
+
+    // 3. Expanding Decisions keeps Core engine (2) collapsed and folds D099 directly with zero 1-item folder
+    const decisionsToggle = container.querySelector('[data-spine-chapter-toggle="decisions"]');
+    assert.ok(decisionsToggle);
+    decisionsToggle.click();
+    flushPendingWork();
+    assert.ok(
+      container.querySelector('[data-spine-topic-toggle-key="decisions/topic:core-engine"]'),
+    );
+    assert.equal(
+      container.querySelector('[data-spine-topic-toggle-key="decisions/topic:governance"]'),
+      null,
+    );
+    assert.ok(container.querySelector('[data-spine-doc="D099-singleton"]'));
+  } finally {
+    handle.unmount();
     globals.restore();
   }
 });

@@ -318,10 +318,10 @@ describe("Proposal card — stale-base guard (`WOS-47`)", () => {
     assert.ok(banner, "stale banner renders");
     assert.match(
       mounted.textContent(banner),
-      /This draft was written against an older version of this document/,
+      /This document changed since this draft was created/,
     );
-    assert.match(mounted.textContent(banner), /Dismiss outdated draft/);
-    assert.match(mounted.textContent(banner), /Edit against current doc/);
+    assert.match(mounted.textContent(banner), /Dismiss/);
+    assert.match(mounted.textContent(banner), /Edit & combine/);
 
     const certify = mounted.findByAttr("data-action", "inline-certify");
     assert.ok(certify);
@@ -361,7 +361,7 @@ describe("Proposal card — stale-base guard (`WOS-47`)", () => {
     assert.equal(mock.reviewCalls.length, 0, "no accept review from a stale draft");
     const error = mounted.findByAttr("data-inline-error", "true");
     assert.ok(error, "a blocking notice explains why certification is refused");
-    assert.match(mounted.textContent(error), /Outdated draft/);
+    assert.match(mounted.textContent(error), /This document changed since this draft was created/);
   });
 
   it("dismisses an outdated draft immediately in one click without prompting for a reason", async () => {
@@ -456,19 +456,24 @@ describe("Review queue — stale-base guard (`WOS-47`)", () => {
     assert.ok(notice, "queue surfaces the stale banner notice");
     assert.match(
       mounted.textContent(notice),
-      /This draft was written against an older version of this document/,
+      /This document changed since this draft was created/,
     );
 
+    // WOS-192 / WOS-196: direct Approve is replaced by explicit overlap resolution actions
+    // (`Edit & combine` / `Open` + `Dismiss`) — never a blind direct accept.
     const accept = mounted.findByAttr("data-action", "direct-approve-proposal");
-    assert.ok(accept);
-    assert.equal(accept.props.disabled, true);
-    assert.equal(accept.props["aria-disabled"], true);
+    assert.equal(accept, null, "stale-base overlap card replaces blind Approve with overlap actions");
+    assert.ok(
+      mounted.findByAttr("data-action", "edit-combine-proposal") ??
+        mounted.findByAttr("data-action", "open-in-doc"),
+      "overlap card offers Edit & combine or Open in doc",
+    );
+    assert.ok(
+      mounted.findByAttr("data-action", "quick-dismiss-proposal"),
+      "overlap card offers neutral Dismiss",
+    );
 
-    accept.props.onClick?.();
-    await settle(mounted);
-    assert.equal(mock.reviewCalls.length, 0, "no review is sent from a stale draft");
-
-    // The `a` shortcut is refused the same way.
+    // The `a` shortcut is still refused while the base is diverged.
     pressInboxKey(mounted, "a");
     await settle(mounted);
     assert.equal(mock.reviewCalls.length, 0);

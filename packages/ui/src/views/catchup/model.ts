@@ -54,9 +54,10 @@ import {
   formatNodeTypeLabel,
   groupChapterItemsByTopic,
   isSettledDarkCockpitBaseline,
+  partitionChapterItemsByTopic,
   resolveNodeTitle,
   resolveSpineNavTitle,
-  spineChapterForNodeType,
+  spineChapterForNode,
   WIKIWIZ_SPINE_CHAPTERS,
   type TopicGroupableItem,
   type WikiWizSpineChapterId,
@@ -408,16 +409,17 @@ export interface SpineTopicFolderModel {
   readonly items: readonly SpineDocumentRowModel[];
 }
 
-/**
- * Groups a chapter's rows into nested topic folders via `groupChapterItemsByTopic` (`WOS-33`),
- * preserving the folder ordering and intra-folder row ordering that helper already guarantees.
- */
-export function groupSpineRowsByTopic(
-  rows: readonly SpineDocumentRowModel[],
-): readonly SpineTopicFolderModel[] {
-  if (rows.length === 0) {
-    return [];
-  }
+/** Partitioned topic layout for one spine chapter (`WOS-193` Theme 11). */
+export interface SpineChapterTopicLayout {
+  readonly folders: readonly SpineTopicFolderModel[];
+  /** Singleton rows folded out of 1-document topics to render directly under the chapter. */
+  readonly unfolderedItems: readonly SpineDocumentRowModel[];
+}
+
+function buildRowTopicAdapters(rows: readonly SpineDocumentRowModel[]): {
+  readonly rowByNodeId: ReadonlyMap<string, SpineDocumentRowModel>;
+  readonly adapters: readonly TopicGroupableItem[];
+} {
   const rowByNodeId = new Map<string, SpineDocumentRowModel>();
   const adapters: TopicGroupableItem[] = rows.map((row) => {
     rowByNodeId.set(row.nodeId, row);
@@ -430,15 +432,91 @@ export function groupSpineRowsByTopic(
       relativePath: row.relativePath,
     };
   });
+  return { rowByNodeId, adapters };
+}
 
-  const groups = groupChapterItemsByTopic(adapters);
-  return groups.map((group) => ({
+/**
+ * Partitions a chapter's rows into collapsible topic folders plus unfoldered direct chapter rows
+ * (`WOS-193` Theme 11, `WOS-199`). Any chapter with zero multi-doc topic folders (`count >= 2`)
+ * flattens every row directly onto `unfolderedItems` with `folders: []` so zero 1-item folders
+ * are ever rendered.
+ */
+export function partitionSpineRowsByTopic(
+  rows: readonly SpineDocumentRowModel[],
+): SpineChapterTopicLayout {
+  if (rows.length === 0) {
+    return { folders: [], unfolderedItems: [] };
+  }
+  const { rowByNodeId, adapters } = buildRowTopicAdapters(rows);
+  const partition = partitionChapterItemsByTopic(adapters);
+  const mappedFolders: SpineTopicFolderModel[] = partition.folders.map((group) => ({
     topicId: group.topicId,
     label: group.label,
     items: group.items
       .map((item) => rowByNodeId.get(item.id))
       .filter((row): row is SpineDocumentRowModel => row !== undefined),
   }));
+  const mappedUnfoldered: SpineDocumentRowModel[] = partition.unfolderedItems
+    .map((item) => rowByNodeId.get(item.id))
+    .filter((row): row is SpineDocumentRowModel => row !== undefined);
+  const multiDocFolders = mappedFolders.filter((folder) => folder.items.length >= 2);
+  if (multiDocFolders.length === 0) {
+    return {
+      folders: [],
+      unfolderedItems: [
+        ...mappedFolders.flatMap((folder) => folder.items),
+        ...mappedUnfoldered,
+      ],
+    };
+  }
+  const singletonItems = mappedFolders
+    .filter((folder) => folder.items.length < 2)
+    .flatMap((folder) => folder.items);
+  return {
+    folders: multiDocFolders,
+    unfolderedItems: [...singletonItems, ...mappedUnfoldered],
+  };
+}
+
+/**
+ * Groups a chapter's rows into nested topic folders via `groupChapterItemsByTopic` (`WOS-33`),
+ * folding isolated 1-document topics (`WOS-193` Theme 11, `WOS-199`) while preserving
+ * deterministic ordering.
+ */
+export function groupSpineRowsByTopic(
+  rows: readonly SpineDocumentRowModel[],
+): readonly SpineTopicFolderModel[] {
+  if (rows.length === 0) {
+    return [];
+  }
+  const { rowByNodeId, adapters } = buildRowTopicAdapters(rows);
+  const groups = groupChapterItemsByTopic(adapters, { foldSingletons: true });
+  const mapped: SpineTopicFolderModel[] = groups.map((group) => ({
+    topicId: group.topicId,
+    label: group.label,
+    items: group.items
+      .map((item) => rowByNodeId.get(item.id))
+      .filter((row): row is SpineDocumentRowModel => row !== undefined),
+  }));
+  const multiDocFolders = mapped.filter((folder) => folder.items.length >= 2);
+  const singletonItems = mapped
+    .filter((folder) => folder.items.length < 2)
+    .flatMap((folder) => folder.items);
+  if (singletonItems.length === 0) {
+    return multiDocFolders;
+  }
+  const existingGeneral = multiDocFolders.find((folder) => folder.topicId === "topic:general");
+  if (existingGeneral) {
+    return multiDocFolders.map((folder) =>
+      folder.topicId === "topic:general"
+        ? { ...folder, items: [...folder.items, ...singletonItems] }
+        : folder,
+    );
+  }
+  return [
+    ...multiDocFolders,
+    { topicId: "topic:general", label: "General", items: singletonItems },
+  ];
 }
 
 /**
@@ -537,11 +615,7 @@ export function groupCatalogIntoSpineChapters(
     if (item.status === "archived" && item.id !== activeDocNodeId) {
       continue;
     }
-    const normalizedRelPath = item.relativePath.replace(/\\/gu, "/");
-    const chapterId: WikiWizSpineChapterId =
-      item.status === "exploratory" && normalizedRelPath.startsWith("wiki/notes/")
-        ? "working-notes"
-        : spineChapterForNodeType(item.type);
+    const chapterId: WikiWizSpineChapterId = spineChapterForNode(item);
     const list = buckets.get(chapterId);
     if (!list) {
       continue;

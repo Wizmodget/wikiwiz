@@ -94,6 +94,8 @@ export const ATLAS_TEXT = {
   editorTargetPath: "Project file path",
   editorRaw: "Document Markdown",
   editorRationale: "Change summary or rationale",
+  editorRationalePlaceholder: "Short summary of why this changed (optional)…",
+  editorBackToArticle: "← Back to article",
   editorScopes: "Applicable scopes (one per line)",
   editorStagingTitle: "Human review required before updating official guidance",
   editorStagingWarning:

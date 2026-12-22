@@ -305,6 +305,7 @@ export function buildThemeTokenCss(colorScheme: WikiWebColorScheme): string {
     "  margin: 0;",
     "  padding: 0;",
     "  height: 100%;",
+    "  background: var(--dsw-alias-bg-base);",
     "}",
     "",
     "body {",

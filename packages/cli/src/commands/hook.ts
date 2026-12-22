@@ -45,8 +45,10 @@ import {
   WorkspaceGuardrailIndex,
   evaluatePreToolGuardrail,
   normalizeExternalPreToolPayload,
+  resolveWorktreeCommitGateScope,
   sessionKeyForSessionId,
 } from "@wikiwiz/runtime/guardrail.js";
+import type { WorktreeCommitGateScope } from "@wikiwiz/runtime/guardrail.js";
 import {
   findNearestVaultRoot,
   openWorkspaceRuntime,
@@ -395,6 +397,238 @@ function isLinkedWorktreeRoot(vaultRoot: string): boolean {
 }
 
 /**
+ * Reads the resolved Git common-dir for `projectRoot` using pure filesystem reads (zero subprocess
+ * spawns). Returns `null` when `projectRoot` has no `.git` entry or it cannot be parsed.
+ */
+function readGitCommonDir(projectRoot: string): string | null {
+  const gitEntry = path.join(projectRoot, ".git");
+  try {
+    const stat = fs.statSync(gitEntry);
+    if (stat.isDirectory()) {
+      return safeRealpath(gitEntry);
+    }
+    if (!stat.isFile()) {
+      return null;
+    }
+    const content = fs.readFileSync(gitEntry, "utf8");
+    const match = /^gitdir:\s*(.+)$/mu.exec(content);
+    const rawGitDir = match?.[1]?.trim();
+    if (rawGitDir === undefined || rawGitDir.length === 0) {
+      return null;
+    }
+    const resolvedGitDir = path.resolve(projectRoot, rawGitDir);
+    const commonDirFile = path.join(resolvedGitDir, "commondir");
+    if (fs.existsSync(commonDirFile)) {
+      const rawCommonDir = fs.readFileSync(commonDirFile, "utf8").trim();
+      if (rawCommonDir.length > 0) {
+        return safeRealpath(path.resolve(resolvedGitDir, rawCommonDir));
+      }
+    }
+    return safeRealpath(resolvedGitDir);
+  } catch {
+    return null;
+  }
+}
+
+/** `true` when two Git checkout roots share the same repository (`commondir`). */
+function isSameGitRepository(rootA: string, rootB: string): boolean {
+  const commonA = readGitCommonDir(rootA);
+  const commonB = readGitCommonDir(rootB);
+  return commonA !== null && commonB !== null && commonA === commonB;
+}
+
+/**
+ * Splits a shell command into top-level chained segments (`&&`, `||`, `;`, `|`, `\n`) without
+ * splitting inside single or double quotes.
+ */
+function splitShellSegments(command: string): readonly string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote !== null) {
+      current += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        current += command[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      if (current.trim().length > 0) {
+        segments.push(current.trim());
+      }
+      current = "";
+      continue;
+    }
+    if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+      if (current.trim().length > 0) {
+        segments.push(current.trim());
+      }
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      if (current.trim().length > 0) {
+        segments.push(current.trim());
+      }
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) {
+    segments.push(current.trim());
+  }
+  return segments;
+}
+
+/** Tokenizes one shell segment preserving basic single/double-quoted tokens and backslash escapes. */
+function tokenizeShellSegment(segment: string): readonly string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      current += segment[i + 1]!;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function stripLeadingShellWrappers(tokens: readonly string[]): readonly string[] {
+  let index = 0;
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(tokens[index]!)) {
+    index += 1;
+  }
+  while (
+    index < tokens.length &&
+    (tokens[index] === "env" || tokens[index] === "command" || tokens[index] === "sudo")
+  ) {
+    index += 1;
+  }
+  return tokens.slice(index);
+}
+
+/**
+ * Resolves the effective working directory targeted by a guarded Git shell command
+ * (`git -C <dir> commit`, `git --work-tree=<dir> push`, `cd <dir> && git commit`, `gh pr create`),
+ * relative to `baseCwd`. Pure string parsing with zero subprocess spawns (`WOS-174`).
+ */
+function extractGitCommandTargetDir(command: string, baseCwd: string): string | null {
+  let currentDir = baseCwd;
+  for (const segment of splitShellSegments(command)) {
+    const tokens = stripLeadingShellWrappers(tokenizeShellSegment(segment));
+    if (tokens.length === 0) {
+      continue;
+    }
+    const cmd = tokens[0]!;
+    if (cmd.startsWith("#")) {
+      continue;
+    }
+    if (cmd === "cd" && tokens.length >= 2) {
+      const target = tokens[1]!;
+      if (target !== "-" && target !== "--") {
+        currentDir = safeResolvePath(currentDir, target);
+      } else if (target === "--" && tokens.length >= 3 && tokens[2] !== "-") {
+        currentDir = safeResolvePath(currentDir, tokens[2]!);
+      }
+      continue;
+    }
+    if (cmd === "gh" && tokens[1] === "pr" && tokens[2] === "create") {
+      return currentDir;
+    }
+    if (cmd === "git") {
+      let gitTargetDir = currentDir;
+      let i = 1;
+      while (i < tokens.length) {
+        const tok = tokens[i]!;
+        if (tok === "-C" && i + 1 < tokens.length) {
+          gitTargetDir = safeResolvePath(gitTargetDir, tokens[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (tok.startsWith("-C") && tok.length > 2) {
+          gitTargetDir = safeResolvePath(gitTargetDir, tok.slice(2));
+          i += 1;
+          continue;
+        }
+        if (tok === "--work-tree" && i + 1 < tokens.length) {
+          gitTargetDir = safeResolvePath(gitTargetDir, tokens[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (tok.startsWith("--work-tree=")) {
+          const val = tok.slice("--work-tree=".length);
+          if (val.length > 0) {
+            gitTargetDir = safeResolvePath(gitTargetDir, val);
+          }
+          i += 1;
+          continue;
+        }
+        if (tok === "-c" && i + 1 < tokens.length) {
+          i += 2;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          i += 1;
+          continue;
+        }
+        if (tok === "commit" || tok === "merge" || tok === "push") {
+          return gitTargetDir;
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Maps one harness-reported target path onto the canonical vault's filesystem view.
  *
  * The runtime relativizes `targetPaths` against the vault root, so a path the harness reported
@@ -408,13 +642,28 @@ function toVaultTargetPath(
   requestedWorkspace?: string,
 ): string {
   const absolute = safeResolvePath(cwd, rawTarget);
-  if (!path.isAbsolute(absolute) || !escapesRoot(vaultRoot, absolute)) {
+  if (!path.isAbsolute(absolute)) {
     return absolute;
   }
   const realCandidate = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
-  if (!escapesRoot(vaultRoot, realCandidate)) {
-    return realCandidate;
+  const realVaultRoot = safeRealpath(vaultRoot);
+  // Check the edited file's own owning linked Git worktree root first so an absolute edit inside
+  // `<vault>/.worktrees/wt-a/src/app.ts` from primary `cwd` rebases to `src/app.ts` rather than
+  // `.worktrees/wt-a/src/app.ts` (`D008`, `WOS-174`).
+  const targetProjectRoot = findProjectRoot(path.dirname(realCandidate));
+  if (targetProjectRoot !== null) {
+    const realTargetProjectRoot = safeRealpath(targetProjectRoot);
+    if (
+      realTargetProjectRoot !== realVaultRoot &&
+      !escapesRoot(realTargetProjectRoot, realCandidate) &&
+      isSameGitRepository(realTargetProjectRoot, realVaultRoot)
+    ) {
+      return safeResolvePath(vaultRoot, path.relative(realTargetProjectRoot, realCandidate));
+    }
   }
+  // Check linked worktree / managed-separate project roots BEFORE `!escapesRoot(vaultRoot, ...)`
+  // because in-repo linked worktrees (e.g. `<vault>/.worktrees/wos-*`) are physically nested
+  // inside `vaultRoot` yet carry their own `.git` checkout root (`D008`, `WOS-174`).
   for (const rootHint of [requestedWorkspace, cwd]) {
     if (rootHint === undefined) {
       continue;
@@ -424,9 +673,15 @@ function toVaultTargetPath(
       continue;
     }
     const realProjectRoot = safeRealpath(projectRoot);
-    if (!escapesRoot(realProjectRoot, realCandidate)) {
+    if (realProjectRoot !== realVaultRoot && !escapesRoot(realProjectRoot, realCandidate)) {
       return safeResolvePath(vaultRoot, path.relative(realProjectRoot, realCandidate));
     }
+  }
+  if (!escapesRoot(vaultRoot, absolute)) {
+    return absolute;
+  }
+  if (!escapesRoot(realVaultRoot, realCandidate)) {
+    return realCandidate;
   }
   return absolute;
 }
@@ -519,6 +774,7 @@ function resolveRequestedWorkspace(
 interface PreparedHookCall {
   readonly call: NormalizedPreToolCall;
   readonly vaultRoot: string;
+  readonly worktreeScope: WorktreeCommitGateScope;
   readonly payload: Readonly<Record<string, unknown>>;
 }
 
@@ -558,8 +814,50 @@ function prepareHookCall(
   const payloadCwd = firstString(payload, PAYLOAD_CWD_KEYS);
   const effectiveCwd =
     payloadCwd !== undefined ? safeResolvePath(requestedWorkspace, payloadCwd) : requestedWorkspace;
+  const canonicalVaultRoot = safeRealpath(vaultRoot);
+  const defaultProjectRoot = findProjectRoot(effectiveCwd) ?? findProjectRoot(requestedWorkspace);
+  const realDefaultProjectRoot =
+    defaultProjectRoot !== null ? safeRealpath(defaultProjectRoot) : null;
+  let activeProjectRoot = realDefaultProjectRoot;
+  if (
+    preNormalized.category === "shell-command" &&
+    preNormalized.gitAction !== null &&
+    preNormalized.command !== undefined
+  ) {
+    const gitTargetDir = extractGitCommandTargetDir(preNormalized.command, effectiveCwd);
+    if (gitTargetDir !== null) {
+      const gitTargetRoot = findProjectRoot(gitTargetDir);
+      if (gitTargetRoot !== null) {
+        activeProjectRoot = safeRealpath(gitTargetRoot);
+      }
+    }
+  } else if (preNormalized.category === "file-mutation") {
+    for (const rawTarget of preNormalized.targetPaths) {
+      if (!path.isAbsolute(rawTarget)) {
+        continue;
+      }
+      const targetProjectRoot = findProjectRoot(path.dirname(safeRealpath(rawTarget)));
+      if (targetProjectRoot === null) {
+        continue;
+      }
+      const realTargetRoot = safeRealpath(targetProjectRoot);
+      if (
+        (realDefaultProjectRoot !== null && realTargetRoot === realDefaultProjectRoot) ||
+        isSameGitRepository(realTargetRoot, canonicalVaultRoot)
+      ) {
+        activeProjectRoot = realTargetRoot;
+        break;
+      }
+    }
+  }
+  const worktreeScope = resolveWorktreeCommitGateScope({
+    workspacePath: canonicalVaultRoot,
+    worktreeRoot: activeProjectRoot ?? canonicalVaultRoot,
+    sessionId,
+  });
   return {
     vaultRoot,
+    worktreeScope,
     payload,
     call: {
       ...preNormalized,
@@ -661,6 +959,7 @@ async function runPreToolUse(
       decision = evaluatePreToolGuardrail(prepared.call, {
         ledger,
         index,
+        worktreeScope: prepared.worktreeScope,
         warn: (message, error) => {
           warn(error === undefined ? message : `${message} (${String(error)})`);
         },
@@ -815,11 +1114,12 @@ async function runSessionStart(
   const harness = resolveHookOutputHarness({ explicit: args.harness, payload });
 
   const requestedWorkspace = resolveRequestedWorkspace(payload, args, env, io.cwd);
+  const resolvedVaultRoot = resolveHookVaultRoot(requestedWorkspace);
   let decision: ReturnType<typeof evaluateSessionStartTripwire>;
   try {
     decision = evaluateSessionStartTripwire({
       cwd: io.cwd,
-      workspacePath: requestedWorkspace,
+      workspacePath: resolvedVaultRoot ?? requestedWorkspace,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

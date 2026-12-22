@@ -94,7 +94,8 @@ import {
 } from "../onboarding.js";
 import { assertNotAborted } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
-import { hasWikiWizManifest, resolveVaultLocation } from "../vault.js";
+import { hasWikiWizManifest, readStorageBindings, resolveCanonicalProjectRoot, resolveVaultLocation } from "../vault.js";
+import type { StorageBindingRecord } from "../vault.js";
 import {
   DEFAULT_SILO_ID,
   DEFAULT_SILO_NAME,
@@ -114,7 +115,11 @@ import {
   upsertRegistryWorkspace,
   writeWorkspaceRegistry,
 } from "../workspace-registry.js";
-import type { WorkspaceRegistry, WorkspaceRegistryReadResult } from "../workspace-registry.js";
+import type {
+  WorkspaceRegistry,
+  WorkspaceRegistryReadResult,
+  WorkspaceRegistryWorkspace,
+} from "../workspace-registry.js";
 
 /** Default WikiWeb scope switcher mode (`unified-wizos` = local nodes + inherited org-root). */
 const DEFAULT_SCOPE_MODE: WikiWebScopeMode = "unified-wizos";
@@ -155,6 +160,7 @@ interface BoundaryContext {
   readonly registry: WorkspaceRegistry;
   readonly corruptRegistry: boolean;
   readonly dshSiloHint: string | null;
+  readonly storageBindings: readonly StorageBindingRecord[];
 }
 
 /** Validates the optional scope-mode parameter against the locked `WIKIWEB_SCOPE_MODES`. */
@@ -178,13 +184,17 @@ function readCount(database: DatabaseSync, sql: string): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
-function trimmedInheritsFrom(snapshot: VaultSnapshot): string | undefined {
-  const raw = snapshot.manifest.workspace.inheritsFrom;
+function trimmedInheritsFromManifest(manifest: WorkspaceManifest): string | undefined {
+  const raw = manifest.workspace.inheritsFrom;
   if (typeof raw !== "string") {
     return undefined;
   }
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function trimmedInheritsFrom(snapshot: VaultSnapshot): string | undefined {
+  return trimmedInheritsFromManifest(snapshot.manifest);
 }
 
 function trimmedString(value: unknown): string | undefined {
@@ -216,11 +226,18 @@ export function resolveVaultPathReference(workspacePath: string, reference: stri
 /** Resolves the `D012` membership context once per `workspace.status` / `configureBoundary` call. */
 function resolveBoundaryContext(options: WorkspaceStatusOptions | undefined): BoundaryContext {
   const read: WorkspaceRegistryReadResult = readWorkspaceRegistry(options?.registryPath);
+  let storageBindings: readonly StorageBindingRecord[] = [];
+  try {
+    storageBindings = readStorageBindings({ registryPath: read.registryPath }).document.bindings;
+  } catch {
+    storageBindings = [];
+  }
   return {
     registryPath: read.registryPath,
     registry: read.registry,
     corruptRegistry: read.corrupt,
     dshSiloHint: options?.dshSiloHint?.trim() ?? null,
+    storageBindings,
   };
 }
 
@@ -246,13 +263,12 @@ interface SummaryBoundary {
   readonly peerNodeCount: number;
 }
 
-function resolveSummaryBoundary(
-  snapshot: VaultSnapshot,
+function resolveSummaryBoundaryFromManifest(
+  manifest: WorkspaceManifest,
   workspacePath: string,
   context: BoundaryContext,
   peerNodeCount: number,
 ): SummaryBoundary {
-  const manifest = snapshot.manifest;
   const boundaryMode = resolveManifestBoundaryMode(manifest);
   const registered = findRegisteredWorkspace(context.registry, workspacePath);
   const siloId = resolveActiveSiloId({
@@ -288,6 +304,15 @@ function resolveSummaryBoundary(
     ...(peerPaths.length > 0 ? { peerPaths } : {}),
     peerNodeCount,
   };
+}
+
+function resolveSummaryBoundary(
+  snapshot: VaultSnapshot,
+  workspacePath: string,
+  context: BoundaryContext,
+  peerNodeCount: number,
+): SummaryBoundary {
+  return resolveSummaryBoundaryFromManifest(snapshot.manifest, workspacePath, context, peerNodeCount);
 }
 
 function extractSummaryStorageConfig(manifest: WorkspaceManifest): WorkspaceStorageConfig | undefined {
@@ -482,6 +507,7 @@ function buildWorkspaceSummary(
   const inheritsFrom = trimmedInheritsFrom(snapshot);
   const storageConfig = extractSummaryStorageConfig(snapshot.manifest);
   const approvals: ApprovalSettingsConfig | undefined = snapshot.manifest.approvals;
+  const planning = snapshot.manifest.planning;
   const connections = resolveSummaryConnections(
     snapshot.manifest,
     workspacePath,
@@ -505,6 +531,77 @@ function buildWorkspaceSummary(
     ...boundary,
     ...(storageConfig !== undefined ? { storageConfig } : {}),
     ...(approvals !== undefined ? { approvals } : {}),
+    ...(planning !== undefined ? { planning } : {}),
+    ...(connections.length > 0 ? { connections } : {}),
+  };
+}
+
+/**
+ * Builds a lightweight `WorkspaceSummary` for inactive sibling vaults using only metadata files
+ * (`.wikiwiz/config.yaml`, `registry.json`, `storage-bindings.json`).
+ *
+ * Avoids running `readVaultSnapshot()` or `git rev-parse` subprocesses on inactive vaults while
+ * keeping `D021` §2 connection edges (`Read them` / `Both read` / `They read`) 100% accurate.
+ */
+function buildLightweightWorkspaceSummary(
+  workspacePath: string,
+  context: BoundaryContext,
+  binding?: StorageBindingRecord,
+): WorkspaceSummary | null {
+  const identity = readWorkspaceManifestIdentity(workspacePath);
+  if (identity === null) {
+    return null;
+  }
+  const manifest = identity.manifest;
+  const boundary = resolveSummaryBoundaryFromManifest(manifest, workspacePath, context, 0);
+  const inheritsFrom = trimmedInheritsFromManifest(manifest);
+  const manifestStorage = extractSummaryStorageConfig(manifest);
+  const storageConfig: WorkspaceStorageConfig | undefined =
+    manifestStorage !== undefined
+      ? manifestStorage
+      : binding !== undefined
+        ? {
+            mode: binding.mode,
+            ...(binding.inRepoHistoryMode !== undefined
+              ? { inRepoHistoryMode: binding.inRepoHistoryMode }
+              : {}),
+            ...(binding.managedVaultPath !== undefined
+              ? { managedVaultPath: binding.managedVaultPath }
+              : {}),
+            ...(binding.backup !== undefined && binding.backup !== null
+              ? { backup: binding.backup }
+              : {}),
+            ...(binding.pendingGitInitChoice !== undefined
+              ? { pendingGitInitChoice: binding.pendingGitInitChoice }
+              : {}),
+          }
+        : undefined;
+  const approvals: ApprovalSettingsConfig | undefined = manifest.approvals;
+  const planning = manifest.planning;
+  const connections = resolveSummaryConnections(
+    manifest,
+    workspacePath,
+    boundary.boundaryMode,
+    context,
+  );
+  return {
+    workspaceId: manifest.workspace.id,
+    name: manifest.workspace.name,
+    role: manifest.workspace.role,
+    workspacePath,
+    canonicalRef: manifest.storage.canonicalRef,
+    commitSha: null,
+    ...(inheritsFrom !== undefined ? { inheritsFrom } : {}),
+    inheritedCommitSha: null,
+    nodeCount: 0,
+    inheritedNodeCount: 0,
+    pendingProposalCount: 0,
+    needsReviewCount: 0,
+    unresolvedMissCount: 0,
+    ...boundary,
+    ...(storageConfig !== undefined ? { storageConfig } : {}),
+    ...(approvals !== undefined ? { approvals } : {}),
+    ...(planning !== undefined ? { planning } : {}),
     ...(connections.length > 0 ? { connections } : {}),
   };
 }
@@ -678,7 +775,7 @@ function appendAdditionalWorkspaceSummaries(
   availableWorkspaces: WorkspaceSummary[],
   seenPaths: Set<string>,
   additionalWorkspacePaths: readonly string[] | (() => readonly string[]) | undefined,
-  runtime: Pick<WorkspaceRuntime, "mode">,
+  _runtime: Pick<WorkspaceRuntime, "mode">,
   signal: AbortSignal | undefined,
   context: BoundaryContext,
   activeSiloId: string,
@@ -692,18 +789,39 @@ function appendAdditionalWorkspaceSummaries(
   if (registeredPaths.length === 0 && discovered.length === 0) {
     return;
   }
+  const bindingByRoot = new Map<string, StorageBindingRecord>();
+  for (const binding of context.storageBindings) {
+    bindingByRoot.set(canonicalSeenWorkspaceKey(binding.projectRoot), binding);
+    if (binding.managedVaultPath !== undefined && binding.managedVaultPath.trim().length > 0) {
+      bindingByRoot.set(canonicalSeenWorkspaceKey(binding.managedVaultPath), binding);
+    }
+  }
   const candidates = [...registeredPaths, ...discovered];
   for (const candidateRaw of candidates) {
     const candidatePath = path.resolve(candidateRaw);
-    const location = resolveVaultLocation(candidatePath, { registryPath: context.registryPath });
-    const effectivePath =
-      location.mode === "managed-separate" &&
-      location.binding !== null &&
-      hasWikiWizManifest(location.vaultRoot)
-        ? location.vaultRoot
-        : candidatePath;
+    const candidateSeenKey = canonicalSeenWorkspaceKey(candidatePath);
+    const preBinding = bindingByRoot.get(candidateSeenKey);
+    let effectivePath = candidatePath;
+    let binding: StorageBindingRecord | undefined = preBinding;
+    if (
+      preBinding?.mode === "managed-separate" &&
+      preBinding.managedVaultPath !== undefined &&
+      hasWikiWizManifest(preBinding.managedVaultPath)
+    ) {
+      effectivePath = preBinding.managedVaultPath;
+    } else if (!hasWikiWizManifest(candidatePath)) {
+      const location = resolveVaultLocation(candidatePath, { registryPath: context.registryPath });
+      binding = location.binding ?? preBinding;
+      if (
+        location.mode === "managed-separate" &&
+        location.binding !== null &&
+        hasWikiWizManifest(location.vaultRoot)
+      ) {
+        effectivePath = location.vaultRoot;
+      }
+    }
     const seenKey = canonicalSeenWorkspaceKey(effectivePath);
-    const rawSeenKey = canonicalSeenWorkspaceKey(candidatePath);
+    const rawSeenKey = candidateSeenKey;
     if (seenPaths.has(seenKey) || seenPaths.has(rawSeenKey)) {
       continue;
     }
@@ -732,19 +850,11 @@ function appendAdditionalWorkspaceSummaries(
       continue;
     }
     try {
-      const siblingSnapshot = readVaultSnapshot({
-        workspaceRoot: effectivePath,
-        mode: runtime.mode,
-        includeInherited: false,
-        includePeers: false,
-      });
+      const summary = buildLightweightWorkspaceSummary(effectivePath, context, binding);
       assertNotAborted(signal);
-      const summary = buildWorkspaceSummary(
-        siblingSnapshot,
-        effectivePath,
-        NO_OPERATIONAL_COUNTS,
-        context,
-      );
+      if (summary === null) {
+        continue;
+      }
       observed.push(summary);
       if (summary.siloId !== activeSiloId) {
         continue;
@@ -1900,6 +2010,57 @@ export interface WorkspacePickFolderHooks {
 }
 
 /**
+ * Finds the best matching registry entry for a canonical project root, preferring:
+ * 1. Exact canonical `workspacePath` match
+ * 2. Matching `managedVaultPath` (either `entry.workspacePath` or `entry.managedVaultPath`)
+ * 3. Legacy/duplicate linked worktree entry whose canonical root matches `canonicalProjectRoot`
+ */
+export function findCanonicalRegisteredWorkspace(
+  registry: WorkspaceRegistry,
+  canonicalProjectRoot: string,
+  managedVaultPath?: string,
+): WorkspaceRegistryWorkspace | null {
+  const canonicalKey = normalizeWorkspaceKey(canonicalProjectRoot);
+  if (canonicalKey.length === 0) {
+    return null;
+  }
+
+  const exactMatch = findRegisteredWorkspace(registry, canonicalKey);
+  if (exactMatch !== null) {
+    return exactMatch;
+  }
+
+  const managedKey =
+    managedVaultPath !== undefined && managedVaultPath.trim().length > 0
+      ? normalizeWorkspaceKey(managedVaultPath)
+      : undefined;
+  if (managedKey !== undefined && managedKey.length > 0) {
+    for (const entry of registry.workspaces) {
+      if (entry.workspacePath === managedKey) {
+        return entry;
+      }
+      if (
+        entry.managedVaultPath !== undefined &&
+        normalizeWorkspaceKey(entry.managedVaultPath) === managedKey
+      ) {
+        return entry;
+      }
+    }
+  }
+
+  for (const entry of registry.workspaces) {
+    const entryCanonical = normalizeWorkspaceKey(
+      resolveCanonicalProjectRoot(entry.workspacePath).projectRoot,
+    );
+    if (entryCanonical === canonicalKey) {
+      return entry;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Discovers open host folders (DSH, VS Code, MCP `roots/list`, recent) for zero-path onboarding (`D022` §3).
  */
 export async function workspaceDiscoverOpenFolders(
@@ -1929,43 +2090,67 @@ export async function workspaceDiscoverOpenFolders(
     if (trimmed === undefined) {
       continue;
     }
-    const normalized = normalizeWorkspaceKey(trimmed);
-    if (normalized.length === 0 || seen.has(normalized)) {
+    const normalizedInput = normalizeWorkspaceKey(trimmed);
+    if (normalizedInput.length === 0) {
       continue;
     }
     let stats: fs.Stats;
     try {
-      stats = fs.statSync(normalized);
+      stats = fs.statSync(normalizedInput);
     } catch {
       continue;
     }
     if (!stats.isDirectory()) {
       continue;
     }
-    seen.add(normalized);
 
-    const registered = findRegisteredWorkspace(registryRead.registry, normalized);
-    const resolvedLocation = resolveVaultLocation(normalized, storageOptions);
+    const resolvedLocation = resolveVaultLocation(normalizedInput, storageOptions);
+    const canonicalProjectRoot = normalizeWorkspaceKey(
+      resolvedLocation.projectRoot || resolveCanonicalProjectRoot(normalizedInput).projectRoot,
+    );
+    const dedupKey =
+      resolvedLocation.canonicalProjectKey.length > 0
+        ? resolvedLocation.canonicalProjectKey
+        : canonicalProjectRoot;
+    if (seen.has(dedupKey) || seen.has(canonicalProjectRoot)) {
+      continue;
+    }
+    seen.add(dedupKey);
+    seen.add(canonicalProjectRoot);
+    seen.add(normalizedInput);
+
+    const resolvedManagedVaultPath =
+      resolvedLocation.mode === "managed-separate"
+        ? normalizeWorkspaceKey(resolvedLocation.vaultRoot)
+        : undefined;
+    const registered = findCanonicalRegisteredWorkspace(
+      registryRead.registry,
+      canonicalProjectRoot,
+      resolvedManagedVaultPath,
+    );
     const hasManagedVault =
       (registered?.storageMode === "managed-separate" &&
         registered.managedVaultPath !== undefined &&
         hasOnboardingWorkspaceManifest(registered.managedVaultPath)) ||
       (resolvedLocation.mode === "managed-separate" &&
         hasOnboardingWorkspaceManifest(resolvedLocation.vaultRoot));
-    const alreadyInitialized = hasOnboardingWorkspaceManifest(normalized) || hasManagedVault;
+    const alreadyInitialized =
+      hasOnboardingWorkspaceManifest(canonicalProjectRoot) || hasManagedVault;
     if (!includeInitialized && alreadyInitialized) {
       continue;
     }
 
-    const matchedBackupVaultSlug = hooks.matchedBackupSlugResolver?.(normalized) ?? null;
+    const matchedBackupVaultSlug = alreadyInitialized
+      ? null
+      : (hooks.matchedBackupSlugResolver?.(canonicalProjectRoot) ?? null);
     folders.push({
-      folderPath: normalized,
-      displayName: deriveOnboardingProjectName(normalized),
+      folderPath: canonicalProjectRoot,
+      displayName: deriveOnboardingProjectName(canonicalProjectRoot),
       source,
       alreadyInitialized,
       alreadyRegistered: registered !== null,
-      isGitRepo: isOnboardingGitRepository(normalized),
-      hasExistingProjectSignals: hasExistingProjectFiles(normalized, signal),
+      isGitRepo: isOnboardingGitRepository(canonicalProjectRoot),
+      hasExistingProjectSignals: hasExistingProjectFiles(canonicalProjectRoot, signal),
       ...(matchedBackupVaultSlug !== null ? { matchedBackupVaultSlug } : {}),
     });
   }

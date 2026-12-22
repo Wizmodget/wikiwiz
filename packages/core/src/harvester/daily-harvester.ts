@@ -94,6 +94,12 @@ export interface DailyHarvesterDependencies {
   };
   /** Default synthesizer; `options.synthesizer` overrides per run. */
   readonly synthesizer?: HarvesterSynthesizerContract;
+  /**
+   * Optional `D007` Sprint 18 predicate (`WOS-191`) returning `true` when a pending proposal
+   * whose `baseContentSha256` differs from current head cleanly auto-rebases against the
+   * current canonical document, preventing Harvester from auto-retiring still-valid drafts.
+   */
+  readonly canAutoRebase?: (record: StagedProposalRecord) => boolean;
 }
 
 /** Receipt/escalation snapshot gathered from an injected execution adapter. */
@@ -182,6 +188,8 @@ export class DailyHarvester implements DailyHarvesterContract {
 
   private readonly defaultSynthesizer: HarvesterSynthesizerContract;
 
+  private readonly canAutoRebase?: ((record: StagedProposalRecord) => boolean) | undefined;
+
   constructor(dependencies: DailyHarvesterDependencies = {}) {
     this.now = () => {
       const value = dependencies.now?.() ?? Date.now();
@@ -192,6 +200,7 @@ export class DailyHarvester implements DailyHarvesterContract {
       dependencies.trajectorySource ?? new CompositeSessionTrajectorySource();
     this.injectedCommitSource = dependencies.commitSource ?? null;
     this.defaultSynthesizer = dependencies.synthesizer ?? new DeterministicRuleSynthesizer();
+    this.canAutoRebase = dependencies.canAutoRebase;
   }
 
   async runDailyHarvest(options: DailyHarvestOptions): Promise<DailyHarvestReport> {
@@ -278,6 +287,7 @@ export class DailyHarvester implements DailyHarvesterContract {
               headSha256ByNodeId,
               producerIds: [DAILY_HARVESTER_PRODUCER_ID],
               operations: ["patch-node"],
+              ...(this.canAutoRebase !== undefined ? { canAutoRebase: this.canAutoRebase } : {}),
             }) ?? []);
 
       const pendingProposals =

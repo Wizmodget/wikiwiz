@@ -31,7 +31,7 @@ async function readCliVersion(): Promise<string> {
   } catch {
     // Fall back to the release version if package.json is unavailable.
   }
-  return "1.0.0";
+  return "1.0.1";
 }
 
 export const USAGE = `WikiWiz by Wizmodget

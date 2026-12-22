@@ -127,6 +127,18 @@ export function verifyWebviewBundle(bundleText) {
   }
 }
 
+function stripModuleComments(code) {
+  const sourceFile = ts.createSourceFile(
+    "module.js",
+    code,
+    ts.ScriptTarget.ES2022,
+    false,
+    ts.ScriptKind.JS,
+  );
+  const printer = ts.createPrinter({ removeComments: true });
+  return printer.printFile(sourceFile);
+}
+
 /** Bundles the Webview browser face and writes `dist/webview.js`. */
 export function buildWebviewBundle() {
   const graph = bundleModuleGraph({
@@ -135,6 +147,10 @@ export function buildWebviewBundle() {
     aliasMap: WEBVIEW_REACT_ALIASES,
     importMetaReplacement: "__BUNDLE_IMPORT_META_URL",
   });
+  const strippedModules = graph.modules.map(([moduleId, code]) => [
+    moduleId,
+    stripModuleComments(code),
+  ]);
 
   const bundleText = `${BANNER}
 (function () {
@@ -144,7 +160,7 @@ function __externalRequire(specifier) {
   throw new Error("WikiWiz webview bundle: no external module may be loaded in a Webview: " + specifier);
 }
 
-${renderBundlerRuntime(graph.modules)}
+${renderBundlerRuntime(strippedModules)}
 __localRequire(${JSON.stringify(graph.entryModuleId)});
 })();
 `;

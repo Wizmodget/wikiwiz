@@ -20,8 +20,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { openRecentChangesStore } from "@wikiwiz/core";
-import type { ContextCompileRequest, ContextPack, RecentChangesStore } from "@wikiwiz/core";
+import { openRecentChangesStore, openStagingStore } from "@wikiwiz/core";
+import type {
+  ContextCompileRequest,
+  ContextPack,
+  RecentChangesStore,
+  StagingStore,
+} from "@wikiwiz/core";
 
 import { openWorkspaceRuntime } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
@@ -57,7 +62,11 @@ import {
   resolveStorageHomeDir,
   resolveVaultLocation,
 } from "../vault.js";
-import { findRegisteredWorkspace, readWorkspaceRegistry } from "../workspace-registry.js";
+import {
+  findRegisteredWorkspace,
+  readWorkspaceManifestIdentity,
+  readWorkspaceRegistry,
+} from "../workspace-registry.js";
 import {
   aiSettingsGet,
   aiSettingsUpdate,
@@ -75,7 +84,12 @@ import { metabolismRunNow, type MetabolismServiceHooks } from "./metabolism.js";
 import { getNode, listNodes } from "./nodes.js";
 import { onboardingInitialize, onboardingPreview, onboardingRun } from "./onboarding.js";
 import { workspaceConfigurePlanning } from "./planning.js";
-import { listProposals, reviewProposal, submitProposal } from "./proposals.js";
+import {
+  getProposalsRevision,
+  listProposals,
+  reviewProposal,
+  submitProposal,
+} from "./proposals.js";
 import { createRecentChangesRpcHandlers } from "./recent-changes.js";
 import { proseSimplify } from "./simplify.js";
 import {
@@ -85,7 +99,7 @@ import {
   matchProjectInAddressBook,
   normalizeGitRemoteUrl,
   readUnifiedAddressBook,
-  storageSyncNow,
+  storageSyncNowAsync,
 } from "./storage.js";
 import { appCheckUpdate, appUpdateSettings } from "./update.js";
 import type { UpdateCheckServiceOptions } from "./update.js";
@@ -286,6 +300,7 @@ export function createWikiWizHostService(
 
   const runtimes = new Map<string, WorkspaceRuntime>();
   const recentChangesStores = new Map<string, RecentChangesStore>();
+  const revisionStagingStores = new Map<string, StagingStore>();
 
   const runtimeFor = (params: { readonly workspacePath?: string }): WorkspaceRuntime => {
     const requestedPath = resolveRpcWorkspacePath(
@@ -312,8 +327,8 @@ export function createWikiWizHostService(
       return existing;
     }
     try {
-      const manifest = runtime.readSnapshot().manifest;
-      const rel = manifest.storage.stagingStore || ".wikiwiz/staging.sqlite";
+      const identity = readWorkspaceManifestIdentity(vaultRoot);
+      const rel = identity?.manifest.storage.stagingStore || ".wikiwiz/staging.sqlite";
       const stagingDbPath = path.resolve(vaultRoot, rel);
       const relativeToRoot = path.relative(vaultRoot, stagingDbPath);
       if (
@@ -329,6 +344,17 @@ export function createWikiWizHostService(
     } catch {
       return undefined;
     }
+  };
+
+  const revisionStagingStoreFor = (stagingDbPath: string): StagingStore => {
+    const key = path.resolve(stagingDbPath);
+    const existing = revisionStagingStores.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const store = openStagingStore(key);
+    revisionStagingStores.set(key, store);
+    return store;
   };
 
   /**
@@ -370,6 +396,16 @@ export function createWikiWizHostService(
           // Disposal must never mask a reopen failure.
         }
         recentChangesStores.delete(target);
+      }
+      for (const [dbPath, revStore] of [...revisionStagingStores.entries()]) {
+        if (dbPath === target || dbPath.startsWith(`${target}${path.sep}`)) {
+          try {
+            revStore.close();
+          } catch {
+            // Disposal must never mask a reopen failure.
+          }
+          revisionStagingStores.delete(dbPath);
+        }
       }
     }
 
@@ -485,16 +521,14 @@ export function createWikiWizHostService(
           if (serviceClosed) {
             return;
           }
-          try {
-            storageSyncNow(
-              vaultPath,
-              { workspacePath: vaultPath, pull: false, push: true },
-              undefined,
-              { ...storageHomeOptions, queue: commitQueue },
-            );
-          } catch {
+          void storageSyncNowAsync(
+            vaultPath,
+            { workspacePath: vaultPath, pull: false, push: true },
+            undefined,
+            { ...storageHomeOptions, queue: commitQueue },
+          ).catch(() => {
             // Non-blocking, offline-safe, error-isolated background push (`D018` §5.1).
-          }
+          });
         }, 0);
         pushTimer.unref?.();
       },
@@ -570,27 +604,13 @@ export function createWikiWizHostService(
   const service: WikiWizHostService = {
     "workspace.status": (params, context) => {
       const runtime = runtimeFor(params);
-      const status = workspaceStatus(
+      return workspaceStatus(
         runtime,
         params,
         context.signal,
         resolveAdditionalWorkspaces,
         boundaryOptions,
       );
-      if (status.initialized !== false && status.currentWorkspace.planning === undefined) {
-        try {
-          const planning = runtime.readSnapshot().manifest.planning;
-          if (planning !== undefined) {
-            return {
-              ...status,
-              currentWorkspace: { ...status.currentWorkspace, planning },
-            };
-          }
-        } catch {
-          // Best-effort enrichment; never fail workspace.status if snapshot read is unavailable.
-        }
-      }
-      return status;
     },
     "nodes.list": (params, context) => listNodes(runtimeFor(params), params, context.signal),
     "nodes.get": (params, context) => getNode(runtimeFor(params), params, context.signal),
@@ -606,6 +626,10 @@ export function createWikiWizHostService(
         ...(recentChangesStore !== undefined ? { recentChangesStore } : {}),
       });
     },
+    "proposals.getRevision": (params, context) =>
+      getProposalsRevision(runtimeFor(params), params, context.signal, {
+        getStagingStore: revisionStagingStoreFor,
+      }),
     "proposals.submit": async (params, context) => {
       const runtime = runtimeFor(params);
       const recentChangesStore = recentChangesStoreFor(runtime);
@@ -968,6 +992,14 @@ export function createWikiWizHostService(
         }
       }
       recentChangesStores.clear();
+      for (const store of revisionStagingStores.values()) {
+        try {
+          store.close();
+        } catch {
+          // Disposal must never mask the originating failure.
+        }
+      }
+      revisionStagingStores.clear();
       for (const runtime of runtimes.values()) {
         try {
           runtime.close();

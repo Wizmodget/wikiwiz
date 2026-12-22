@@ -219,7 +219,7 @@ export function resolveHarnessLayout(
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20, SessionEnd: 60 },
       pluginBundle: false,
       installNote:
-        "Headless CLI target (no built-in UI). Restart `claude` to load. Does not configure Claude Desktop or claude.ai (unsupported in v1.0.0).",
+        "Headless CLI target (no built-in UI). Restart `claude` to load. Does not configure Claude Desktop or claude.ai (unsupported in v1.0.x).",
     };
   }
 
@@ -286,7 +286,7 @@ export function resolveHarnessLayout(
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20, SessionEnd: 3 },
       pluginBundle: false,
       installNote:
-        "Headless target (no built-in UI). Restart Codex to load. Does not configure ChatGPT web or desktop (unsupported in v1.0.0).",
+        "Headless target (no built-in UI). Restart Codex to load. Does not configure ChatGPT web or desktop (unsupported in v1.0.x).",
     };
   }
 
@@ -405,7 +405,7 @@ export function resolveHarnessLayout(
       },
       timeouts: { PreToolUse: 15, PostToolUse: 10, Stop: 20 },
       pluginBundle: false,
-      installNote: "Headless target (MCP + hooks, no verified built-in UI in v1.0.0). Restart Kiro to load.",
+      installNote: "Headless target (MCP + hooks, no verified built-in UI in v1.0.x). Restart Kiro to load.",
     };
   }
 

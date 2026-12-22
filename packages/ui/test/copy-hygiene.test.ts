@@ -408,6 +408,10 @@ function makeHygieneRpc() {
             result = {
               mode: "harness-native",
               sweepSchedule: "daily",
+              credential: {
+                storageKind: "none",
+                hasApiKey: false,
+              },
               capabilities: {
                 planeA: "none",
                 planeB: "none",

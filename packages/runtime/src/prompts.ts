@@ -951,6 +951,11 @@ export interface TripwireScopeCountEntry {
 export interface StaticTurn1TripwireMapInput {
   readonly workspaceId: string;
   readonly workspaceName?: string;
+  /**
+   * Optional resolved canonical vault path surfaced in external-harness `SessionStart` maps so
+   * agents invoking a global MCP server pass the exact `workspace_path` on Turn 1 (`WOS-189`).
+   */
+  readonly workspacePath?: string;
   /** Grouped guardrail counts by governed area/domain (`D008` scale-invariant summary, `<= 250` tokens). */
   readonly scopeCounts?: readonly TripwireScopeCountEntry[];
   /** Optional total active guardrail count across the vault. */
@@ -1275,13 +1280,25 @@ export function formatStaticTurn1TripwireMap(
   );
   const workspaceLabel =
     sanitizeTripwireToken(input.workspaceName ?? input.workspaceId, 40) || "workspace";
+  const safeWorkspacePath =
+    typeof input.workspacePath === "string"
+      ? escapeSystemReminderBody(
+          input.workspacePath
+            .replace(/[\r\n\t"`{}[\]]+/gu, " ")
+            .replace(/-{3,}/gu, "--")
+            .trim(),
+        )
+      : "";
 
   const coreLines = [
     `WikiWiz tripwire map (${workspaceLabel}):`,
-    "Zero full docs are preloaded. Pull rules on demand and verify before finishing:",
-    '1. Search & read: `wikiwiz_search({ query, scopes, types })` -> `node_read({ node_id, resolution: "L1" })`.',
-    "2. Check edits: `wikiwiz_check({ paths, plan_summary })` before guarded `edit`/`write` or `git commit`.",
-    "3. Sync wiki: `wikiwiz_capture` for rulings/traps; `proposals_submit` for canonical doc diffs.",
+    ...(safeWorkspacePath.length > 0
+      ? [`Pass workspace_path: "${safeWorkspacePath}" on WikiWiz MCP calls.`]
+      : []),
+    "No full docs preloaded. Pull on demand & verify before proposing or editing:",
+    '1. Search: `wikiwiz_search` -> `node_read` (resolution: "L1").',
+    "2. Audit: `wikiwiz_check` (paths/scopes, plan_summary) before proposing fixes/plans/tickets, triaging, guarded edits, or `git commit`.",
+    "3. Sync: `wikiwiz_capture` (rulings/traps); `proposals_submit` (doc diffs).",
   ];
 
   const assembleMap = (extraLines: readonly string[]): string => {
@@ -1465,13 +1482,27 @@ export function formatStaticTurn1TripwireMap(
   let tokensUsed = estimateUtf8Tokens(finalText);
 
   if (tokensUsed > tokenBudget) {
+    const workspaceHintLine =
+      safeWorkspacePath.length > 0 ? `workspace_path: "${safeWorkspacePath}"` : undefined;
     const compactCore = [
-      `WikiWiz (${workspaceLabel}):`,
-      "Pull: `wikiwiz_search` -> `node_read`. Verify: `wikiwiz_check`. Sync: `wikiwiz_capture` / `proposals_submit`.",
+      `WikiWiz tripwire map (${workspaceLabel}):`,
+      ...(workspaceHintLine !== undefined ? [workspaceHintLine] : []),
+      "Pull: `wikiwiz_search` -> `node_read`. Verify before proposing fixes/plans/tickets: `wikiwiz_check`. Sync: `wikiwiz_capture` / `proposals_submit`.",
       ...(coveredScopes.length > 0 ? [`Areas (${coveredScopes.length}): run wikiwiz_search`] : []),
     ].join("\n");
-    const maxChars = Math.max(96, (tokenBudget - 10) * 4);
-    finalText = `<system-reminder>\n${escapeSystemReminderBody(compactCore).slice(0, maxChars)}\n</system-reminder>`;
+    const wrapperTokens = estimateUtf8Tokens("<system-reminder>\n\n</system-reminder>");
+    const maxBodyChars = Math.max(96, (tokenBudget - wrapperTokens) * 4);
+    const body = escapeSystemReminderBody(compactCore);
+    if (estimateUtf8Tokens(`<system-reminder>\n${body}\n</system-reminder>`) <= tokenBudget) {
+      finalText = `<system-reminder>\n${body}\n</system-reminder>`;
+    } else {
+      const minimalCore = [
+        `WikiWiz tripwire map (${workspaceLabel}):`,
+        "Pull `wikiwiz_search` -> `node_read`; audit before proposing fixes/plans/tickets via `wikiwiz_check`; sync `wikiwiz_capture` / `proposals_submit`.",
+        ...(workspaceHintLine !== undefined ? [workspaceHintLine] : []),
+      ].join("\n");
+      finalText = `<system-reminder>\n${escapeSystemReminderBody(minimalCore).slice(0, maxBodyChars)}\n</system-reminder>`;
+    }
     tokensUsed = estimateUtf8Tokens(finalText);
   }
 
@@ -1483,6 +1514,7 @@ export function formatStaticTurn1TripwireMap(
     ...includedItems,
     ...cleanDecisions,
     ...cleanLandmines,
+    ...(safeWorkspacePath.length > 0 ? [`workspace:${safeWorkspacePath}`] : []),
     `totals:${input.totalGuardrailCount ?? 0}:${totalLandmines}:${input.totalDecisionCount ?? 0}`,
   ];
 
@@ -4534,26 +4566,107 @@ function parseLooseToolArgsObject(rawArgs: unknown): Readonly<Record<string, unk
 }
 
 /**
- * Matches Linear `save_issue` and GitHub `issue_write` across both canonical double-underscore MCP
- * names (`mcp__<server>__<tool>`, including server aliases like `linear_linear`, `linear-mcp`,
- * `github-enterprise`) and Antigravity's eager single-underscore MCP naming
- * (`mcp_<server>_<tool>`, e.g. `mcp_linear_linear_save_issue`).
+ * Matches tracker issue-creation MCP tools across both canonical double-underscore MCP names
+ * (`mcp__<server>__<tool>`, including server aliases like `linear_linear`, `linear-mcp`,
+ * `github-enterprise`, `atlassian-mcp`) and Antigravity's eager single-underscore MCP naming
+ * (`mcp_<server>_<tool>`, e.g. `mcp_linear_linear_CreateIssue`):
+ * - Linear: `save_issue` (upsert; checked for absent/empty `id`), `CreateIssue`, `create_issue`
+ * - GitHub: `issue_write` (checked for `method === "create"`), `create_issue`, `CreateIssue`
+ * - Jira / Atlassian: `create_issue`, `CreateIssue`, `createJiraIssue`, `create_jira_issue`
  */
 const LINEAR_SAVE_ISSUE_MCP_PATTERN =
   /^mcp(?:__[a-z0-9_-]*linear[a-z0-9_-]*__save_issue|_[a-z0-9_-]*linear[a-z0-9_-]*_save_issue)$/iu;
+const LINEAR_CREATE_ISSUE_MCP_PATTERN =
+  /^mcp(?:__[a-z0-9_-]*linear[a-z0-9_-]*__(?:create_issue|createissue)|_[a-z0-9_-]*linear[a-z0-9_-]*_(?:create_issue|createissue))$/iu;
 const GITHUB_ISSUE_WRITE_MCP_PATTERN =
   /^mcp(?:__[a-z0-9_-]*github[a-z0-9_-]*__issue_write|_[a-z0-9_-]*github[a-z0-9_-]*_issue_write)$/iu;
+const GITHUB_CREATE_ISSUE_MCP_PATTERN =
+  /^mcp(?:__[a-z0-9_-]*github[a-z0-9_-]*__(?:create_issue|createissue)|_[a-z0-9_-]*github[a-z0-9_-]*_(?:create_issue|createissue))$/iu;
+const JIRA_CREATE_ISSUE_MCP_PATTERN =
+  /^mcp(?:__[a-z0-9_-]*(?:jira|atlassian)[a-z0-9_-]*__(?:create_issue|createissue|createjiraissue|create_jira_issue)|_[a-z0-9_-]*(?:jira|atlassian)[a-z0-9_-]*_(?:create_issue|createissue|createjiraissue|create_jira_issue))$/iu;
 
-function classifyTrackerIssueCreateTool(
-  toolName: string,
-): "linear-save-issue" | "github-issue-write" | null {
+/**
+ * Matches non-create tracker write/triage mutations (`WOS-189`) across Linear, GitHub, and
+ * Jira/Atlassian MCP servers. Read-only tracker discovery tools (`ListIssues`, `RetrieveEntities`,
+ * `ListProjects`, `ListTeams`, `get_issue`, `search_issues`, etc.) are deliberately excluded to
+ * strictly preserve `D008 pre_execute_unguarded_zero_friction: true`.
+ */
+const LINEAR_TRIAGE_MUTATION_MCP_PATTERN =
+  /^mcp(?:__[a-z0-9_-]*linear[a-z0-9_-]*__(?:update_issue|updateissue|bulk_update_issue|bulkupdateissue|post_comment|postcomment|create_comment|createcomment|edit_comment|editcomment|save_comment)|_[a-z0-9_-]*linear[a-z0-9_-]*_(?:update_issue|updateissue|bulk_update_issue|bulkupdateissue|post_comment|postcomment|create_comment|createcomment|edit_comment|editcomment|save_comment))$/iu;
+const GITHUB_TRIAGE_MUTATION_MCP_PATTERN =
+  /^mcp(?:__[a-z0-9_-]*github[a-z0-9_-]*__(?:update_issue|updateissue|add_issue_comment|addissuecomment|create_issue_comment|createissuecomment|post_comment|postcomment|update_issue_comment|updateissuecomment)|_[a-z0-9_-]*github[a-z0-9_-]*_(?:update_issue|updateissue|add_issue_comment|addissuecomment|create_issue_comment|createissuecomment|post_comment|postcomment|update_issue_comment|updateissuecomment))$/iu;
+const JIRA_TRIAGE_MUTATION_MCP_PATTERN =
+  /^mcp(?:__[a-z0-9_-]*(?:jira|atlassian)[a-z0-9_-]*__(?:update_issue|updateissue|edit_issue|editissue|editjiraissue|edit_jira_issue|updatejiraissue|update_jira_issue|add_comment|addcomment|addcommenttojiraissue|add_comment_to_jira_issue|create_comment|createcomment|post_comment|postcomment|transition_issue|transitionissue|transitionjiraissue|transition_jira_issue)|_[a-z0-9_-]*(?:jira|atlassian)[a-z0-9_-]*_(?:update_issue|updateissue|edit_issue|editissue|editjiraissue|edit_jira_issue|updatejiraissue|update_jira_issue|add_comment|addcomment|addcommenttojiraissue|add_comment_to_jira_issue|create_comment|createcomment|post_comment|postcomment|transition_issue|transitionissue|transitionjiraissue|transition_jira_issue))$/iu;
+
+export type TrackerMutationKind = "create" | "triage-mutation";
+
+type TrackerFamily = "linear" | "github" | "jira";
+
+type TrackerIssueCreateToolKind =
+  | "linear-save-issue"
+  | "linear-create-issue"
+  | "github-issue-write"
+  | "github-create-issue"
+  | "jira-create-issue";
+
+function classifyTrackerIssueCreateTool(toolName: string): TrackerIssueCreateToolKind | null {
   if (toolName === "mcp__linear__save_issue" || LINEAR_SAVE_ISSUE_MCP_PATTERN.test(toolName)) {
     return "linear-save-issue";
+  }
+  if (LINEAR_CREATE_ISSUE_MCP_PATTERN.test(toolName)) {
+    return "linear-create-issue";
   }
   if (toolName === "mcp__github__issue_write" || GITHUB_ISSUE_WRITE_MCP_PATTERN.test(toolName)) {
     return "github-issue-write";
   }
+  if (GITHUB_CREATE_ISSUE_MCP_PATTERN.test(toolName)) {
+    return "github-create-issue";
+  }
+  if (JIRA_CREATE_ISSUE_MCP_PATTERN.test(toolName)) {
+    return "jira-create-issue";
+  }
   return null;
+}
+
+function classifyBuiltInTriageMutationFamily(
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+): TrackerFamily | null {
+  if (toolName === "mcp__linear__save_issue" || LINEAR_SAVE_ISSUE_MCP_PATTERN.test(toolName)) {
+    return typeof args.id === "string" && args.id.trim().length > 0 ? "linear" : null;
+  }
+  if (LINEAR_TRIAGE_MUTATION_MCP_PATTERN.test(toolName)) {
+    return "linear";
+  }
+  if (toolName === "mcp__github__issue_write" || GITHUB_ISSUE_WRITE_MCP_PATTERN.test(toolName)) {
+    return typeof args.method === "string" && args.method.trim().toLowerCase() === "update"
+      ? "github"
+      : null;
+  }
+  if (GITHUB_TRIAGE_MUTATION_MCP_PATTERN.test(toolName)) {
+    return "github";
+  }
+  if (JIRA_TRIAGE_MUTATION_MCP_PATTERN.test(toolName)) {
+    return "jira";
+  }
+  return null;
+}
+
+function configuredTrackerFamilies(patterns: readonly string[]): ReadonlySet<TrackerFamily> {
+  const families = new Set<TrackerFamily>();
+  for (const pattern of patterns) {
+    const lower = pattern.toLowerCase();
+    if (lower.includes("linear")) {
+      families.add("linear");
+    }
+    if (lower.includes("github")) {
+      families.add("github");
+    }
+    if (lower.includes("jira") || lower.includes("atlassian")) {
+      families.add("jira");
+    }
+  }
+  return families;
 }
 
 function matchesConfiguredTrackerTool(toolName: string, pattern: string): boolean {
@@ -4577,8 +4690,11 @@ function matchesConfiguredTrackerTool(toolName: string, pattern: string): boolea
  * - When `planning?.mcpCreateTools` is configured (non-empty): matches strictly against those
  *   configured tool names / `*` globs, still honoring create-vs-update semantics for Linear
  *   `save_issue` and GitHub `issue_write`.
- * - Otherwise falls back to the built-in Linear `save_issue` (no non-empty `id`) and GitHub
- *   `issue_write` (`method === "create"`) matchers.
+ * - Otherwise falls back to the built-in Linear (`save_issue` with no non-empty `id`,
+ *   `CreateIssue`, `create_issue`), GitHub (`issue_write` with `method === "create"`,
+ *   `create_issue`, `CreateIssue`), and Jira / Atlassian (`create_issue`, `CreateIssue`,
+ *   `createJiraIssue`, `create_jira_issue`) matchers across both `mcp__<server>__<tool>` and
+ *   `mcp_<server>_<tool>` naming conventions.
  * - All other tools or unparseable arguments return `false`.
  */
 export function isTrackerIssueCreationCall(
@@ -4637,29 +4753,100 @@ export function isTrackerIssueCreationCall(
     }
     return existingId === undefined || existingId === null || existingId === "";
   }
-  return typeof args.method === "string" && args.method.trim().toLowerCase() === "create";
+  if (kind === "github-issue-write") {
+    return typeof args.method === "string" && args.method.trim().toLowerCase() === "create";
+  }
+  return true;
+}
+
+/**
+ * Classifies whether a tool call is a tracker write/triage mutation (`WOS-189`, `D008`, `D009`):
+ * - Returns `"create"` when {@link isTrackerIssueCreationCall} matches.
+ * - Returns `"triage-mutation"` for tracker issue updates, bulk updates, transitions, and comments
+ *   (`UpdateIssue`, `BulkUpdateIssue`, `PostComment`, `EditComment`, `save_issue` with `id`,
+ *   `issue_write` with `method: "update"`, GitHub `update_issue` / `add_issue_comment`, Jira
+ *   `update_issue` / `editJiraIssue` / `addCommentToJiraIssue` / `transition_issue`).
+ * - Returns `null` for ALL read-only tracker tools (`ListIssues`, `RetrieveEntities`, `ListProjects`,
+ *   `ListTeams`, `get_issue`, `search_issues`, etc.), unrelated servers, malformed arguments, and
+ *   `"knowledge-only"` vaults (`D008 pre_execute_unguarded_zero_friction: true`).
+ */
+export function classifyTrackerMutationCall(
+  toolName: string,
+  rawArgs: unknown,
+  planning?: WorkspacePlanningConfig,
+): TrackerMutationKind | null {
+  if (typeof toolName !== "string") {
+    return null;
+  }
+  if (planning?.mode === "knowledge-only") {
+    return null;
+  }
+  const trimmedName = toolName.trim();
+  if (trimmedName.length === 0) {
+    return null;
+  }
+  if (isTrackerIssueCreationCall(trimmedName, rawArgs, planning)) {
+    return "create";
+  }
+  const args = parseLooseToolArgsObject(rawArgs);
+  if (args === null) {
+    return null;
+  }
+
+  const configuredTools = planning?.mcpCreateTools?.filter((t) => t.trim().length > 0) ?? [];
+  const triageFamily = classifyBuiltInTriageMutationFamily(trimmedName, args);
+  if (configuredTools.length > 0) {
+    const matchedConfigured = configuredTools.some((pattern) =>
+      matchesConfiguredTrackerTool(trimmedName, pattern),
+    );
+    if (matchedConfigured) {
+      return triageFamily !== null ? "triage-mutation" : null;
+    }
+    if (triageFamily !== null && configuredTrackerFamilies(configuredTools).has(triageFamily)) {
+      return "triage-mutation";
+    }
+    return null;
+  }
+
+  return triageFamily !== null ? "triage-mutation" : null;
+}
+
+/**
+ * Boolean predicate for tracker write/triage mutations (`WOS-189`). Composes
+ * {@link isTrackerIssueCreationCall} with triage/update/comment mutations while keeping read-only
+ * tracker tools strictly unguarded (`D008`).
+ */
+export function isTrackerMutationCall(
+  toolName: string,
+  rawArgs: unknown,
+  planning?: WorkspacePlanningConfig,
+): boolean {
+  return classifyTrackerMutationCall(toolName, rawArgs, planning) !== null;
 }
 
 export interface FormatPreExecuteTwoHorizonDenialInput {
   readonly toolName: string;
   readonly governanceNodeIds?: readonly string[];
+  /** Optional mutation class (`"create"` default vs `"triage-mutation"` for update/comment calls). */
+  readonly mutationKind?: TrackerMutationKind;
   /** Optional human-readable companion tracker label from `manifest.planning.trackerLabel` (`D016`). */
   readonly trackerLabel?: string;
   /**
    * Optional canonical workspace root (`D015` / `WOS-107`). Supplied by external harnesses whose
-   * global `--workspace-registry` MCP server requires `workspace_path` on `node_read`.
+   * global `--workspace-registry` MCP server requires `workspace_path` on `wikiwiz_check` / `node_read`.
    */
   readonly workspacePath?: string;
 }
 
 /**
  * Prose-safe (`WOS-56`: zero `{...}` JSON literals) one-time `tools/pre-execute` reminder
- * ensuring planning sessions verify the bidirectional Two-Horizon boundary (`D009`, `D011`, `D016`)
- * before creating new tracker issues.
+ * ensuring planning and triage sessions run `wikiwiz_check` and respect the bidirectional
+ * Two-Horizon boundary (`D009`, `D011`, `D016`, `WOS-189`) before mutating tracker issues.
  */
 export function formatPreExecuteTwoHorizonDenial(
   input: FormatPreExecuteTwoHorizonDenialInput,
 ): string {
+  const mutationKind: TrackerMutationKind = input.mutationKind ?? "create";
   const safeTracker =
     typeof input.trackerLabel === "string" && input.trackerLabel.trim().length > 0
       ? sanitizeTripwireToken(input.trackerLabel, 48)
@@ -4680,20 +4867,36 @@ export function formatPreExecuteTwoHorizonDenial(
       : "";
   const workspaceSuffix =
     safeWorkspacePath.length > 0 ? `, workspace_path: "${safeWorkspacePath}"` : "";
+  const checkCall =
+    mutationKind === "triage-mutation"
+      ? `\`wikiwiz_check\` (scopes: "domain:context-management", plan_summary: "<triage or update summary>"${workspaceSuffix})`
+      : `\`wikiwiz_check\` (scopes: "domain:context-management", plan_summary: "<intended ticket or plan>"${workspaceSuffix})`;
+
+  if (mutationKind === "triage-mutation") {
+    const lines = [
+      `WikiWiz context gate paused \`${input.toolName}\`: run \`wikiwiz_check\` once before triaging, updating, or commenting in ${safeTracker} so proposals honor ratified decisions, specs, and landmines.`,
+      `- Active sprint execution and defects belong in ${safeTracker}; durable architecture, decisions, and future strategic bets belong in \`wiki/\` (Two-Horizon routing, \`D009\`).`,
+      `Run this check first, then retry \`${input.toolName}\` (this reminder runs once per session):`,
+      checkCall,
+    ];
+    return lines.join("\n");
+  }
 
   const lines = [
-    `WikiWiz Two-Horizon gate paused \`${input.toolName}\`: inspect Two-Horizon routing once before creating new tracker issues.`,
+    `WikiWiz Two-Horizon gate paused \`${input.toolName}\`: run \`wikiwiz_check\` and inspect Two-Horizon routing once before creating new tracker issues.`,
     `- Active sprint execution tickets and mid-session code/test/build defects belong in ${safeTracker}.`,
     "- Committed future product initiatives belong in `wiki/strategic-bets/*.md` (`type: strategic-bet`, `delivery: planned`), and early brainstorms belong in `wiki/notes/*.md` (`type: note`, `status: exploratory`).",
   ];
   if (primaryId !== null) {
     lines.push(
-      `Run this read first, then retry \`${input.toolName}\` if the item is an active sprint task or code/test defect:`,
+      `Run this check or read first, then retry \`${input.toolName}\` if the item is an active sprint task or code/test defect:`,
+      checkCall,
       `\`node_read\` (node_id: "${primaryId}", resolution: "L1"${workspaceSuffix})`,
     );
   } else {
     lines.push(
-      `Confirm this item is an active sprint task or code/test defect, then retry \`${input.toolName}\` (this reminder runs once per session).`,
+      `Run this check and confirm this item is an active sprint task or code/test defect, then retry \`${input.toolName}\` (this reminder runs once per session):`,
+      checkCall,
     );
   }
   return lines.join("\n");
@@ -4717,51 +4920,66 @@ export function formatPreExecuteTwoHorizonDenial(
 export const CANONICAL_WIKIWIZ_SKILL_MD = `---
 name: wikiwiz
 description: >-
-  Turn-1 WikiWiz pull-first protocol: search dense context hits, read nodes at
-  L0/L1, verify active guardrails before mutating governed paths, capture live
-  human rulings and traps, stage governance-safe Context Diff proposals before
-  finishing architectural or infra work, and keep canonical docs synced.
+  Turn-1 WikiWiz pull-first protocol: BEFORE proposing fixes, architectural
+  recommendations, plans, or sprint tickets — and before editing governed
+  files — run wikiwiz_check and search/read governing decisions (L0/L1/L2) so
+  recommendations honor wider project context and ratified invariants; capture
+  live human rulings and traps, stage Context Diff proposals, and keep
+  canonical docs synced.
 ---
 
 # WikiWiz Pull-First & Knowledge Sync Protocol
 
-WikiWiz stores canonical project knowledge as atomic Markdown nodes under \`wiki/\` on \`refs/heads/main\` (\`D001\`), backed by disposable SQLite sidecars in \`.wikiwiz/\`. Model-facing tools read canonical Git truth plus the primary vault's live overlay and are the sanctioned path to read, verify, and propose context changes.
+WikiWiz stores canonical project knowledge as atomic Markdown nodes under \`wiki/\` on \`refs/heads/main\` (\`D001\`), backed by disposable SQLite sidecars in \`.wikiwiz/\`. Tools read canonical Git truth plus the primary vault's live overlay.
 
-## 1. Pull on demand (zero bulk preloading)
+## 1. Mandatory Pre-Proposal, Pre-Plan & Pre-Ticketing Context Audit
 
-1. \`wikiwiz_search\` — fast BM25 + scope discovery (~100 tokens per page).
-2. \`node_read\` — read \`L0\` (~30 tokens) or \`L1\` (~200 tokens) first; load \`L2\` only for nodes you will cite or update.
-3. \`wikiwiz_check\` — run before editing governed files and again after your final edit (passing \`changes_summary\`) before \`git commit\`, \`merge\`, \`push\`, or finishing a milestone.
-4. \`wikiwiz_capture\` — record live human rulings (\`decision-hint\`), reusable runtime traps (\`landmine-trap\`), design evidence (\`design-research\`), or working notes (\`working-note\`) immediately.
-5. \`proposals_submit\` — stage complete, valid Markdown Context Diffs (\`create-node\`, \`patch-node\`, \`supersede-node\`, \`flag-needs-review\`, \`archive-node\`) into the human **Inbox**.
-6. \`graph_impact\` — inspect lineage, staleness cascades, unresolved contradictions, and superseded tombstones before cross-cutting refactors.
-7. \`context_compile\` — compile one bounded multi-node pack on demand when you need full causal neighborhood context.
+WikiWiz prevents narrow single-issue fixes that silently break wider architecture or UX rulings. **Before** recommending fixes, proposing product/architecture/UX changes, writing an implementation plan, or triaging, updating, commenting on, or filing sprint tickets (not only right before editing files):
 
-## 2. Verify guardrails and related docs (\`wikiwiz_check\`)
+1. **Run \`wikiwiz_check\`** with \`paths\` and/or \`scopes\` (\`domain:*\`, \`surface:*\`, \`path:*\`) and \`plan_summary\`, plus \`wikiwiz_search\` across affected domains/features when paths are not yet final. Pass the resolved \`workspace_path\` shown in the SessionStart Tripwire Map when calling a global MCP server (including \`managed-separate\` vaults).
+2. **Read governing nodes first:** Load \`node_read\` at \`L1\`, escalating to \`L2\` for every overlapping \`ratified-decision\`, \`spec\`, \`landmine\`, or \`killed-approach\`.
+3. **Audit every proposed change against wider context:**
+   - Zero silent contradiction of \`ratified-decision\` rules or \`invariants\`.
+   - Never revive a \`killed-approach\` or \`TOMBSTONE\` superseded ruling.
+   - Evaluate cross-cutting interactions and net UX/architectural impact.
+   - Explicitly flag any recommendation that amends a decision or invariant for human sign-off (staged via \`proposals_submit\`), never a silent override.
+4. **Cite checked constraints** in recommendations, plans, and ticket Acceptance Criteria.
 
-- \`status: "review-constraints"\` lists binding \`active-truth\` / \`ratified-decision\` landmines, killed approaches, decisions, specs, and tombstones. Confirm every constraint honestly or escalate.
-- \`relatedDocs\` surfaces non-blocking \`architecture\`, \`playbook\`, \`vision\`, \`strategic-bet\`, \`principle\`, and \`home\` docs affected by your paths or \`changes_summary\`. Inspect them before closing out work.
-- \`tombstones\` mark superseded rulings (\`TOMBSTONE: X is superseded by Y\`). Never revive superseded guidance.
-- Re-run \`wikiwiz_check\` after your final edit with \`changes_summary\` filled in.
+## 2. Pull on demand (zero bulk preloading)
 
-## 3. Mandatory End-of-Task & Pre-Commit Knowledge Sync (\`D015\`)
+1. \`wikiwiz_search\` — fast BM25 + scope discovery (~100 tokens/page).
+2. \`node_read\` — read \`L0\` (~30 tokens) or \`L1\` (~200 tokens) first; load \`L2\` only to cite, audit, or update.
+3. \`wikiwiz_check\` — run **before proposing fixes/plans/tickets** (\`paths\` and/or \`scopes\`), before editing governed files, and again after the final edit (\`changes_summary\`) before \`git commit\`, \`merge\`, \`push\`, or finishing a milestone.
+4. \`wikiwiz_capture\` — record live human rulings (\`decision-hint\`), runtime traps (\`landmine-trap\`), \`design-research\`, or \`working-note\` immediately.
+5. \`proposals_submit\` — stage valid Markdown Context Diffs (\`create-node\`, \`patch-node\`, \`supersede-node\`, \`flag-needs-review\`, \`archive-node\`) into **Inbox**.
+6. \`graph_impact\` — inspect lineage, staleness cascades, contradictions, and tombstones before refactors.
+7. \`context_compile\` — compile one bounded multi-node pack on demand for causal neighborhood context.
 
-Before finishing any session that committed changes, changed architecture/infrastructure/deployments/workflows, uncovered a non-obvious trap, or received a durable human decision:
+## 3. Verify guardrails and related docs (\`wikiwiz_check\`)
 
-1. Review \`relatedDocs\` from \`wikiwiz_check\` (or run \`wikiwiz_search\` across changed areas) to check whether \`home\`, \`architecture-*\`, \`playbook-*\`, \`spec-*\`, or \`landmine-*\` docs are now stale or contradicted.
-2. Call \`proposals_submit\` to stage clean \`patch-node\`, \`supersede-node\`, or \`archive-node\` diffs for every invalidated canonical doc (include full valid YAML frontmatter and \`nav_title <= 42\` chars).
-3. Call \`wikiwiz_capture\` for every new human ruling (\`kind: "decision-hint"\`) or runtime trap (\`kind: "landmine-trap"\`). Both escalate to **Inbox** for human certification (\`D015\`); routine \`working-note\` / \`design-research\` notes save quietly as \`exploratory\` files on disk.
-4. Never write \`Captured live via wikiwiz_capture\` into Markdown bodies (\`D010\`), and never mutate \`active-truth\` or \`ratified-decision\` files directly unless your task explicitly authorizes editing \`wiki/\` (\`D003\`).
-5. If a \`Stop\` hook asks for one bounded sync pass, inspect the named canonical doc IDs, stage any real diffs or captures, or conclude briefly if no canonical docs changed.
+- \`status: "review-constraints"\` lists binding \`active-truth\` / \`ratified-decision\` landmines, killed approaches, decisions, specs, and tombstones (progressively compacted to keep all matched IDs, \`relatedDocs\`, and \`tombstones\` under \`8,000\` chars). Confirm every constraint honestly or escalate.
+- \`relatedDocs\` surfaces non-blocking \`architecture\`, \`playbook\`, \`vision\`, \`strategic-bet\`, \`principle\`, and \`home\` docs affected by your paths, scopes, or \`changes_summary\`. Inspect them before closing work.
+- \`tombstones\` mark superseded rulings (\`TOMBSTONE: X is superseded by Y\`). Never revive them.
+- Re-run \`wikiwiz_check\` after your final edit with \`changes_summary\` populated.
 
-## 4. Two-Horizon Routing (\`D009\`)
+## 4. Mandatory End-of-Task & Pre-Commit Knowledge Sync (\`D015\`)
 
-- Active sprint tickets and mid-session code/test/build defects belong in your companion short-term issue tracker (GitHub Issues, Jira, Linear, Notion, etc.) — never in \`wiki/\`.
+Before finishing work that committed changes, altered architecture/infra/workflows, uncovered a trap, or received a human ruling:
+
+1. Review \`relatedDocs\` (or run \`wikiwiz_search\`) for stale or contradicted \`home\`, \`architecture-*\`, \`playbook-*\`, \`spec-*\`, or \`landmine-*\` docs.
+2. Call \`proposals_submit\` to stage clean \`patch-node\`, \`supersede-node\`, or \`archive-node\` diffs (valid YAML frontmatter, \`nav_title <= 42\` chars).
+3. Call \`wikiwiz_capture\` for human rulings (\`decision-hint\`) or traps (\`landmine-trap\`). Both escalate to **Inbox** (\`D015\`); routine \`working-note\` / \`design-research\` notes save quietly as \`exploratory\`.
+4. Never write \`Captured live via wikiwiz_capture\` into bodies (\`D010\`), and never mutate \`active-truth\` / \`ratified-decision\` files directly unless authorized (\`D003\`).
+5. If a \`Stop\` hook asks for one bounded sync pass, inspect the named doc IDs, stage real diffs/captures, or conclude briefly.
+
+## 5. Two-Horizon Routing (\`D009\`)
+
+- Active sprint tickets and code/test/build defects belong in your companion issue tracker (GitHub Issues, Jira, Linear, etc.) — never in \`wiki/\`.
 - Committed future initiatives belong in \`wiki/strategic-bets/*.md\` (\`type: strategic-bet\`, \`delivery: planned\`); early brainstorms belong in \`wiki/notes/*.md\` (\`type: note\`, \`status: exploratory\`).
 
-## 5. Pruner & token hygiene
+## 6. Pruner & token hygiene
 
-- Keep tool outputs compact: read \`L0\`/\`L1\` before \`L2\`, keep \`wikiwiz_search\` limits small (default 8), and narrow \`graph_impact\` with \`focal_node_id\` and \`max_hops\`.
+- Read \`L0\`/\`L1\` before \`L2\`, keep \`wikiwiz_search\` limits small (default 8), and narrow \`graph_impact\` with \`focal_node_id\` + \`max_hops\`.
 - Report scopes checked and proposals/captures staged in your final summary.
 `;
 

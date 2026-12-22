@@ -128,7 +128,7 @@ function transpileModuleToCjs({ absFilePath, sourceText, packagesRoot, aliasMap 
       jsx: ts.JsxEmit.ReactJSX,
       esModuleInterop: true,
       verbatimModuleSyntax: false,
-      removeComments: false,
+      removeComments: true,
     },
     reportDiagnostics: true,
   });

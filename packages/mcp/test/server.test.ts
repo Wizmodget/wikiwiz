@@ -20,6 +20,7 @@ import {
   DEFAULT_MCP_PROTOCOL_VERSION,
   GLOBAL_MCP_INSTRUCTIONS,
   MCP_JSONRPC_ERROR_CODES,
+  WIKIWIZ_MCP_SERVER_VERSION,
   createWikiWizMcpServer,
   measureProtocolInstructionsTokens,
 } from "../src/index.js";
@@ -97,7 +98,7 @@ test("initialize negotiates protocol versions, advertises capabilities, and inje
   assert.equal(latestResult.protocolVersion, "2025-03-26");
   assert.deepEqual(latestResult.capabilities, { tools: {}, prompts: {}, resources: {} });
   assert.equal(latestResult.serverInfo.name, "wikiwiz-mcp");
-  assert.equal(latestResult.serverInfo.version, "1.0.0");
+  assert.equal(latestResult.serverInfo.version, WIKIWIZ_MCP_SERVER_VERSION);
 
   assert.equal(typeof latestResult.instructions, "string");
   const instructions = String(latestResult.instructions);

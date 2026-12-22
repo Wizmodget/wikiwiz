@@ -82,7 +82,9 @@ const CATALOG: readonly NodeCatalogItem[] = [
   makeCatalogItem("landmine-pruner", "Landmine: 8,192-char pruner", "landmine"),
   makeCatalogItem("ng-v1-cut-line", "Non-goal: v1 cut line", "non-goal"),
   makeCatalogItem("vision-wikiwiz", "Why WikiWiz exists", "vision"),
-  makeCatalogItem("bet-future-ui", "Future direction bet", "strategic-bet"),
+  makeCatalogItem("bet-future-ui", "Future direction bet", "strategic-bet", {
+    delivery: "planned",
+  }),
   makeCatalogItem("note-raw-hunch", "Note: unratified hunch", "note"),
 ];
 
@@ -610,6 +612,56 @@ describe("CmdkPalette — search & command mode", () => {
       rowById(mounted, "doc:note-raw-hunch").props["data-cmdk-group-row"],
       "live-systems",
       "working notes stay discoverable through the nearest flow chapter",
+    );
+
+    mounted.unmount();
+  });
+
+  it("routes shipped strategic bets to Foundations while keeping planned, in-progress, and unset bets in Future direction (WOS-193)", async () => {
+    const shippedCatalog: readonly NodeCatalogItem[] = [
+      ...CATALOG,
+      makeCatalogItem(
+        "bet-shipped-onboarding",
+        "Strategic Bet: Existing-project onboarding",
+        "strategic-bet",
+        { delivery: "shipped" },
+      ),
+      makeCatalogItem(
+        "bet-active-search",
+        "Strategic Bet: Active search polish",
+        "strategic-bet",
+        { delivery: "in-progress" },
+      ),
+      makeCatalogItem(
+        "bet-unset-delivery",
+        "Strategic Bet: Unset delivery bet",
+        "strategic-bet",
+        { delivery: undefined },
+      ),
+    ];
+    const { client } = createMockRpc();
+    const { mounted } = await mountPalette(client, { catalogItems: shippedCatalog });
+
+    typeQuery(mounted, "bet");
+    assert.equal(
+      rowById(mounted, "doc:bet-shipped-onboarding").props["data-cmdk-group-row"],
+      "why-we-build",
+      "shipped strategic bets graduate into Foundations in CmdkPalette",
+    );
+    assert.equal(
+      rowById(mounted, "doc:bet-future-ui").props["data-cmdk-group-row"],
+      "future-direction",
+      "planned strategic bets stay in Future direction",
+    );
+    assert.equal(
+      rowById(mounted, "doc:bet-active-search").props["data-cmdk-group-row"],
+      "future-direction",
+      "in-progress strategic bets stay in Future direction",
+    );
+    assert.equal(
+      rowById(mounted, "doc:bet-unset-delivery").props["data-cmdk-group-row"],
+      "future-direction",
+      "unset-delivery strategic bets stay in Future direction",
     );
 
     mounted.unmount();

@@ -40,8 +40,10 @@ import {
   storageGetStatus,
   storageMoveLocation,
   storageSyncNow,
+  storageSyncNowAsync,
   threeWayMergeMarkdown,
 } from "../src/service/storage.js";
+import { createWikiWizHostService } from "../src/service/index.js";
 import { git, initRepo, makeTempRoot, nodeMarkdown, seedVault, writeRepoFile } from "./support/vault-fixture.js";
 
 const AUTHOR = { name: "WOS-133", email: "wos133@example.invalid" } as const;
@@ -1060,4 +1062,156 @@ test("reconcileDivergedMarkdownFile routes wikiwiz@local.invalid collisions to I
   const diskA = fs.readFileSync(path.join(locA.vaultRoot, "wiki/placeholder-doc.md"), "utf8");
   assert.match(diskA, /Device A edit/);
   assert.equal(diskA.includes("<<<<<<<"), false);
+});
+
+test("WOS-179: unchanged unified backup pull performs 0 git show spawns, diff pull only reconciles changed files, and async sync does not block concurrent reads", async (t) => {
+  const remoteDir = initBareRemote(t, "wos179-unified-");
+  const homeA = makeIsolatedHome(t);
+  const homeB = makeIsolatedHome(t);
+  const projA = makeTempRoot(t, "wos179-proj-a-");
+  const projB = makeTempRoot(t, "wos179-proj-b-");
+  initRepo(projA);
+  initRepo(projB);
+  writeRepoFile(projA, "app.ts", "export const v = 1;\n");
+  writeRepoFile(projB, "app.ts", "export const v = 2;\n");
+
+  storageConfigure(
+    projA,
+    {
+      workspacePath: projA,
+      mode: "managed-separate",
+      backup: { enabled: true, scope: "unified", remoteUrl: remoteDir, vaultSlug: "shared-vault" },
+    },
+    undefined,
+    { registryPath: homeA.registryPath, homeDir: homeA.homeDir, author: AUTHOR },
+  );
+  storageConfigure(
+    projB,
+    {
+      workspacePath: projB,
+      mode: "managed-separate",
+      backup: { enabled: true, scope: "unified", remoteUrl: remoteDir, vaultSlug: "shared-vault" },
+    },
+    undefined,
+    { registryPath: homeB.registryPath, homeDir: homeB.homeDir, author: AUTHOR },
+  );
+
+  const locA = resolveVaultLocation(projA, {
+    registryPath: homeA.registryPath,
+    homeDir: homeA.homeDir,
+  });
+  const locB = resolveVaultLocation(projB, {
+    registryPath: homeB.registryPath,
+    homeDir: homeB.homeDir,
+  });
+
+  // Seed 6 wiki docs on A and push to unified backup.
+  for (let i = 1; i <= 6; i += 1) {
+    writeRepoFile(
+      locA.vaultRoot,
+      `wiki/notes/doc-${i}.md`,
+      nodeMarkdown({ id: `doc-${i}`, title: `Doc ${i}`, type: "note", status: "exploratory", body: `Initial content ${i}.` }),
+    );
+  }
+  const initialSync = await storageSyncNowAsync(
+    projA,
+    { workspacePath: projA, pull: false, push: true },
+    undefined,
+    { registryPath: homeA.registryPath, homeDir: homeA.homeDir, author: AUTHOR },
+  );
+  assert.equal(initialSync.synced, true);
+  assert.equal(initialSync.pushed, true);
+
+  // Install a tiny PATH git wrapper that counts `git show` calls in a log file.
+  const shimDir = makeTempRoot(t, "wos179-git-shim-");
+  const showLog = path.join(shimDir, "git-show.log");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const shimPath = path.join(shimDir, "git");
+  fs.writeFileSync(
+    shimPath,
+    `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "show" ]; then
+    echo "show" >> "${showLog}"
+    break
+  fi
+done
+exec "${realGit}" "$@"
+`,
+    { mode: 0o755 },
+  );
+  const originalPath = process.env["PATH"] ?? "";
+  process.env["PATH"] = `${shimDir}:${originalPath}`;
+  t.after(() => {
+    process.env["PATH"] = originalPath;
+  });
+
+  const countGitShows = (): number =>
+    fs.existsSync(showLog)
+      ? fs
+          .readFileSync(showLog, "utf8")
+          .split(/\r?\n/u)
+          .filter((line) => line.length > 0).length
+      : 0;
+
+  // 1. No-op pull when remoteHeadSha === lastSyncedRemoteSha must execute 0 `git show` spawns.
+  const noopPull = await storageSyncNowAsync(
+    projA,
+    { workspacePath: projA, pull: true, push: false },
+    undefined,
+    { registryPath: homeA.registryPath, homeDir: homeA.homeDir, author: AUTHOR },
+  );
+  assert.equal(noopPull.synced, true);
+  assert.equal(countGitShows(), 0, "no-op unified pull must spawn 0 git show calls");
+
+  // 2. Concurrent RPC reads run while async storage.syncNow is in flight.
+  const handle = createWikiWizHostService({
+    defaultWorkspacePath: locA.vaultRoot,
+    workspaceRegistryPath: homeA.registryPath,
+    homeDir: homeA.homeDir,
+  });
+  t.after(() => handle.close());
+  const [syncRes, listRes, nodesRes, statusRes] = await Promise.all([
+    handle.service["storage.syncNow"]({ workspacePath: projA, pull: true, push: false }, {}),
+    handle.service["proposals.list"]({ workspacePath: locA.vaultRoot, statuses: ["pending"] }, {}),
+    handle.service["nodes.list"]({ workspacePath: locA.vaultRoot }, {}),
+    handle.service["workspace.status"]({ workspacePath: locA.vaultRoot }, {}),
+  ]);
+  assert.equal(syncRes.synced, true);
+  assert.equal(listRes.workspaceId, statusRes.currentWorkspace.workspaceId);
+  assert.ok(nodesRes.items.length >= 6);
+  assert.equal(countGitShows(), 0, "unchanged concurrent pull must still spawn 0 git show calls");
+
+  // 3. Real diff pull: device B updates ONLY doc-3 (1 of 6 files) and pushes.
+  await storageSyncNowAsync(
+    projB,
+    { workspacePath: projB, pull: true, push: false },
+    undefined,
+    { registryPath: homeB.registryPath, homeDir: homeB.homeDir, author: AUTHOR },
+  );
+  writeRepoFile(
+    locB.vaultRoot,
+    "wiki/notes/doc-3.md",
+    nodeMarkdown({ id: "doc-3", title: "Doc 3", type: "note", status: "exploratory", body: "Updated by B." }),
+  );
+  await storageSyncNowAsync(
+    projB,
+    { workspacePath: projB, pull: false, push: true },
+    undefined,
+    { registryPath: homeB.registryPath, homeDir: homeB.homeDir, author: AUTHOR },
+  );
+
+  // Reset log and pull on device A: only 1 changed file => at most 2 `git show` calls (base + theirs), NOT 12!
+  fs.rmSync(showLog, { force: true });
+  const diffPull = await storageSyncNowAsync(
+    projA,
+    { workspacePath: projA, pull: true, push: false },
+    undefined,
+    { registryPath: homeA.registryPath, homeDir: homeA.homeDir, author: AUTHOR },
+  );
+  assert.equal(diffPull.synced, true);
+  const diffShows = countGitShows();
+  assert.ok(diffShows > 0 && diffShows <= 2, `expected 1..2 git show calls for 1-file diff, got ${diffShows}`);
+  const updatedDoc3 = fs.readFileSync(path.join(locA.vaultRoot, "wiki/notes/doc-3.md"), "utf8");
+  assert.match(updatedDoc3, /Updated by B\./);
 });

@@ -18,6 +18,8 @@
  * `wiki/` overlay instead of fragmenting them.
  */
 
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -67,6 +69,50 @@ function trimmedOrUndefined(value: unknown): string | undefined {
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Returns `true` when `candidate` is a non-project directory (plugin install folder under
+ * `~/.gemini/config/plugins/*`, a directory containing both `plugin.json` and `mcp_config.json`,
+ * `$HOME`, or the filesystem root). Used to prevent workspace-neutral global MCP servers from
+ * pretending the plugin install directory is a user project (`D022`).
+ */
+export function isNonProjectDirectory(
+  candidate: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const resolved = path.resolve(candidate);
+  if (path.dirname(resolved) === resolved) {
+    return true;
+  }
+  try {
+    const homeEnv = trimmedOrUndefined(env["HOME"]);
+    const homeDir = path.resolve(homeEnv ?? os.homedir());
+    if (resolved === homeDir) {
+      return true;
+    }
+    const pluginsRoot = path.join(homeDir, ".gemini", "config", "plugins");
+    if (resolved === pluginsRoot || isAncestorOf(pluginsRoot, resolved)) {
+      return true;
+    }
+  } catch {
+    // Ignore home resolution failures in restricted environments.
+  }
+  const normalizedPosix = resolved.replace(/\\/gu, "/");
+  if (/\/\.gemini\/config\/plugins(?:\/|$)/u.test(normalizedPosix)) {
+    return true;
+  }
+  try {
+    if (
+      fs.existsSync(path.join(resolved, "plugin.json")) &&
+      fs.existsSync(path.join(resolved, "mcp_config.json"))
+    ) {
+      return true;
+    }
+  } catch {
+    // Unreadable directory is not proof of a plugin directory.
+  }
+  return false;
 }
 
 /** `true` when `ancestor` is `candidate` itself or one of its descendants (both absolute). */
@@ -197,15 +243,19 @@ export function resolveMcpWorkspace(
     );
   }
 
-  const fromCwd = resolveRung(cwd, "cwd", storageOptions);
-  if (fromCwd !== null) {
-    return fromCwd;
+  const resolvedCwd = path.resolve(cwd);
+  const nonProjectCwd = isNonProjectDirectory(resolvedCwd, env);
+  if (!nonProjectCwd) {
+    const fromCwd = resolveRung(resolvedCwd, "cwd", storageOptions);
+    if (fromCwd !== null) {
+      return fromCwd;
+    }
   }
 
-  // `D012`: an MCP server launched from `$HOME` (a common IDE default) can still find the active
+  // `D012`: an MCP server launched from `$HOME` or a plugin install dir can still find the active
   // silo workspace, but only through a registry path the caller explicitly named.
   if (registryOverride !== undefined) {
-    const registered = resolveRegisteredWorkspace(registryOverride, path.resolve(cwd));
+    const registered = resolveRegisteredWorkspace(registryOverride, resolvedCwd);
     if (registered !== null) {
       const fromRegistry = resolveRung(registered, "registry", storageOptions);
       if (fromRegistry !== null) {
@@ -214,7 +264,7 @@ export function resolveMcpWorkspace(
     }
   }
 
-  return { requestedPath: path.resolve(cwd), workspacePath: null, source: "cwd" };
+  return { requestedPath: resolvedCwd, workspacePath: null, source: "cwd" };
 }
 
 /**

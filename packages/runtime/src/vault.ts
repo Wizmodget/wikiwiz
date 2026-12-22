@@ -140,12 +140,82 @@ export interface CanonicalProjectRoot {
   readonly isGitRepo: boolean;
 }
 
+function hasAnyAncestorDotGit(startDir: string): boolean {
+  let cursor = startDir;
+  for (;;) {
+    try {
+      fs.lstatSync(path.join(cursor, ".git"));
+      return true;
+    } catch {
+      // Not present at this level; walk up.
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return false;
+    }
+    cursor = parent;
+  }
+}
+
 /**
  * Resolves the canonical project root and binding key (`--git-common-dir` for Git repos,
  * folder path for plain folders) so linked `.worktrees/*` checkouts share the same binding.
  */
 export function resolveCanonicalProjectRoot(candidateDir: string): CanonicalProjectRoot {
   const resolved = safeRealpath(candidateDir);
+
+  // Fast path (~0.03 ms, 0 git spawns): inspect `.git` directly when no Git env overrides exist.
+  if (
+    process.env["GIT_DIR"] === undefined &&
+    process.env["GIT_WORK_TREE"] === undefined
+  ) {
+    const dotGit = path.join(resolved, ".git");
+    try {
+      const stat = fs.lstatSync(dotGit);
+      if (stat.isDirectory() && fs.existsSync(path.join(dotGit, "HEAD"))) {
+        return {
+          projectRoot: resolved,
+          canonicalProjectKey: safeRealpath(dotGit),
+          isGitRepo: true,
+        };
+      }
+      if (stat.isFile()) {
+        const linkedGitDir = readLinkedGitDirPointer(resolved);
+        if (linkedGitDir !== null) {
+          let commonDirRaw = linkedGitDir;
+          const commonDirFile = path.join(linkedGitDir, "commondir");
+          try {
+            if (fs.existsSync(commonDirFile)) {
+              const rel = fs.readFileSync(commonDirFile, "utf8").trim();
+              if (rel.length > 0) {
+                commonDirRaw = path.resolve(linkedGitDir, rel);
+              }
+            }
+          } catch {
+            // Fall back to linkedGitDir itself.
+          }
+          const commonDir = safeRealpath(commonDirRaw);
+          const primaryFromCommon = primaryRepoRootFromCommonDir(commonDir);
+          const projectRoot = safeRealpath(primaryFromCommon ?? resolved);
+          return {
+            projectRoot,
+            canonicalProjectKey: commonDir,
+            isGitRepo: true,
+          };
+        }
+      }
+    } catch {
+      // No `.git` directly at `resolved`; check if any ancestor has `.git` before spawning git.
+      if (!hasAnyAncestorDotGit(resolved)) {
+        return {
+          projectRoot: resolved,
+          canonicalProjectKey: resolved,
+          isGitRepo: false,
+        };
+      }
+    }
+  }
+
   const insideWorkTree = tryGitText(resolved, ["rev-parse", "--is-inside-work-tree"]);
   if (insideWorkTree === "true") {
     const commonDirRaw =

@@ -3,9 +3,10 @@
  *
  * One operation, three governance-safe outcomes, all decided by `D003`:
  *
- * 1. **`target_node_id` given** -> stage a `patch-node` proposal that appends a
- *    `## Captured working note` section to the canonical target. Nothing human-ratified is ever
- *    rewritten directly; the human certifies it in the Ratification Inbox.
+ * 1. **`target_node_id` given** -> stage a `patch-node` proposal that appends a descriptive
+ *    `## <title>` section (falling back to `## Notes` only for generic/empty titles) with
+ *    `baseMarkdown` and `ProposalAdditiveStructuredPatch` metadata so sibling captures auto-rebase
+ *    cleanly. Nothing human-ratified is ever rewritten directly; the human certifies it in the Inbox.
  * 2. **No target, but the requested candidate type is Human-Ratified Zone** (`spec`, `decision`,
  *    `principle`, `vision`, `strategic-bet`, `non-goal`) -> stage a `create-node` proposal.
  * 3. **No target, autonomous type** (`note`, `landmine`, `evidence`, ...) -> write an
@@ -28,6 +29,7 @@ import type {
   ApprovalSettingsConfig,
   EpistemicStatus,
   NodeType,
+  ProposalAdditiveStructuredPatch,
   ProposalProducerTier,
   ProvenanceRef,
   RecentChangesStore,
@@ -179,8 +181,78 @@ function renderCapturedNodeMarkdown(input: {
   return lines.join("\n");
 }
 
+const GENERIC_CAPTURE_TITLES = new Set([
+  "",
+  "note",
+  "notes",
+  "working note",
+  "captured working note",
+  "update",
+  "updates",
+  "misc",
+  "miscellaneous",
+  "untitled",
+  "summary",
+]);
+
 /**
- * Appends one capture section to an existing canonical document.
+ * Derives a human-readable `## <title>` section heading for `wikiwiz_capture` patches (`D010`,
+ * `playbook-human-writing-and-new-hire-clarity`, `WOS-191`). Falls back to `## Notes` only when
+ * the supplied title is generic, empty, or collides with the boilerplate placeholder.
+ */
+export function deriveCaptureSectionHeading(rawTitle?: string): string {
+  const cleaned = (rawTitle ?? "")
+    .replace(/^#+\s*/u, "")
+    .replace(/\s+/gu, " ")
+    .replace(/[.!?]+$/u, "")
+    .trim();
+  if (GENERIC_CAPTURE_TITLES.has(cleaned.toLowerCase())) {
+    return "## Notes";
+  }
+  return `## ${cleaned}`;
+}
+
+function findMatchingH2SectionRange(
+  markdown: string,
+  headingLine: string,
+): { readonly start: number; readonly end: number } | null {
+  const target = headingLine.trim().toLowerCase();
+  const lines = markdown.split("\n");
+  let offset = 0;
+  let matchStart = -1;
+  let inFrontmatter = false;
+  let frontmatterDone = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const lineLen = line.length;
+    if (i === 0 && line.trim() === "---") {
+      inFrontmatter = true;
+    } else if (inFrontmatter && !frontmatterDone && line.trim() === "---") {
+      frontmatterDone = true;
+      inFrontmatter = false;
+    } else if (!inFrontmatter) {
+      const trimmed = line.trim();
+      if (matchStart === -1) {
+        if (trimmed.toLowerCase() === target) {
+          matchStart = offset;
+        }
+      } else if (/^#{1,2}\s+\S/u.test(trimmed)) {
+        return { start: matchStart, end: offset };
+      }
+    }
+    offset += lineLen + 1;
+  }
+
+  if (matchStart !== -1) {
+    return { start: matchStart, end: markdown.length };
+  }
+  return null;
+}
+
+/**
+ * Appends one capture section (or appends under a matching existing heading such as `## Notes`)
+ * to an existing canonical document using a descriptive `## <title>` heading (`WOS-191`).
  *
  * `stripCaptureProvenanceFooter` runs over the incoming Markdown first, so a legacy draft that
  * still carries a pre-`D010` `Captured live via wikiwiz_capture (...)` line is healed in the same
@@ -188,10 +260,21 @@ function renderCapturedNodeMarkdown(input: {
  */
 export function buildCapturedPatchMarkdown(
   currentMarkdown: string,
-  input: { readonly summary: string; readonly kind: WikiWizCaptureKind },
+  input: { readonly title?: string; readonly summary: string; readonly kind: WikiWizCaptureKind },
 ): string {
-  const trimmed = stripCaptureProvenanceFooter(currentMarkdown).replace(/\s+$/u, "");
-  const section = ["## Captured working note", "", input.summary.trim()].join("\n");
+  const cleaned = stripCaptureProvenanceFooter(currentMarkdown).replace(/\r\n/gu, "\n");
+  const trimmed = cleaned.replace(/\s+$/u, "");
+  const body = input.summary.trim();
+  const heading = deriveCaptureSectionHeading(input.title);
+  const existingRange = findMatchingH2SectionRange(trimmed, heading);
+  if (existingRange !== null) {
+    const before = trimmed.slice(0, existingRange.end).replace(/\s+$/u, "");
+    const after = trimmed.slice(existingRange.end).replace(/^\n+/u, "");
+    return after.length > 0
+      ? `${before}\n\n${body}\n\n${after}\n`
+      : `${before}\n\n${body}\n`;
+  }
+  const section = [heading, "", body].join("\n");
   return `${trimmed}\n\n${section}\n`;
 }
 
@@ -316,7 +399,24 @@ export function captureKnowledge(
         { targetNodeId, availableNodeCount: snapshot.nodes.length },
       );
     }
-    const proposedMarkdown = buildCapturedPatchMarkdown(target.rawMarkdown, { summary, kind });
+    const sectionHeading = deriveCaptureSectionHeading(title);
+    const cleanedTargetMarkdown = stripCaptureProvenanceFooter(target.rawMarkdown).replace(/\r\n/gu, "\n");
+    const headingExists = findMatchingH2SectionRange(cleanedTargetMarkdown, sectionHeading) !== null;
+    const proposedMarkdown = buildCapturedPatchMarkdown(target.rawMarkdown, {
+      title,
+      summary,
+      kind,
+    });
+    const structuredPatch: ProposalAdditiveStructuredPatch = {
+      kind: headingExists ? "additive-append" : "additive-section",
+      mode: headingExists ? "append-to-section" : "append-section",
+      heading: sectionHeading,
+      ...(headingExists ? { targetSectionHeading: sectionHeading } : {}),
+      captureTitle: title,
+      sectionBody: summary,
+      captureKind: kind,
+      ...(input.scopes && input.scopes.length > 0 ? { addedScopes: [...input.scopes] } : {}),
+    };
     const targetScopes = [...(input.scopes ?? target.scopes)];
     const routing = evaluateApprovalRouting({
       settings: approvalSettings,
@@ -399,7 +499,9 @@ export function captureKnowledge(
       candidateEpistemicStatus: target.status,
       targetRelativePath: target.provenance.relativePath,
       baseContentSha256: target.provenance.contentSha256,
+      baseMarkdown: target.rawMarkdown,
       proposedMarkdown,
+      structuredPatch,
       summary,
       rationale: input.rationale?.trim() || summary,
       producerId,

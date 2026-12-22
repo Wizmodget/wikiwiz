@@ -378,11 +378,12 @@ export const CATCHUP_VIEW_CSS = `
   appearance: none;
   box-sizing: border-box;
   width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
+  gap: 6px;
+  padding: 5px 8px;
   border: 1px solid transparent;
   border-radius: var(--ww-radius-control, 10px);
   background: transparent;
@@ -417,6 +418,15 @@ export const CATCHUP_VIEW_CSS = `
   margin-inline-start: 13px;
 }
 
+/* Theme 11 unfoldered singleton rows sit on the same first hairline guide as sibling topic folders. */
+.ww-spine-chapter-list[data-spine-chapter-flattened="false"] > .ww-spine-doc-row {
+  width: auto;
+  margin-inline-start: 13px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 0 var(--ww-radius-control, 10px) var(--ww-radius-control, 10px) 0;
+}
+
 .ww-spine-doc-row:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
@@ -431,24 +441,32 @@ export const CATCHUP_VIEW_CSS = `
 
 .ww-spine-doc-label {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .ww-spine-doc-signals {
-  flex: none;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  max-width: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 5px;
 }
 
 .ww-spine-doc-status {
-  font-size: 11px;
-  font-weight: var(--ww-weight-regular, 400);
-  color: var(--dsw-alias-label-tertiary);
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  max-width: none;
   white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: var(--ww-weight-regular, 400);
+  line-height: 1.25;
+  letter-spacing: 0.005em;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .ww-spine-proposal-dot {
@@ -457,6 +475,7 @@ export const CATCHUP_VIEW_CSS = `
   border-radius: 999px;
   background: var(--ww-accent);
   flex: none;
+  flex-shrink: 0;
 }
 
 .ww-spine-empty-chapter {
@@ -794,87 +813,6 @@ export const CATCHUP_VIEW_CSS = `
   font-weight: var(--ww-weight-regular, 400);
   line-height: 1.45;
   color: var(--dsw-alias-label-secondary);
-}
-
-.ww-project-switcher-add-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ww-project-switcher-open-folders {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ww-project-switcher-section-label {
-  padding: 2px 4px;
-  font-size: 11px;
-  font-weight: var(--ww-weight-medium, 500);
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.ww-project-switcher-open-folder-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 5px 6px;
-  border-radius: var(--ww-radius-chip, 6px);
-  border: 1px solid var(--dsw-alias-border-l3);
-  background: var(--dsw-alias-bg-base);
-}
-
-.ww-project-switcher-open-folder-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.ww-project-switcher-open-folder-name {
-  font-size: 12px;
-  font-weight: var(--ww-weight-medium, 500);
-  color: var(--dsw-alias-label-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ww-project-switcher-backup-chip {
-  flex: none;
-  padding: 1px 5px;
-  border-radius: var(--ww-radius-chip, 6px);
-  border: 1px solid var(--dsw-alias-border-l3);
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 10.5px;
-  font-weight: var(--ww-weight-regular, 400);
-}
-
-.ww-project-switcher-open-folder-btn {
-  appearance: none;
-  flex: none;
-  padding: 3px 8px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--ww-radius-chip, 6px);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--ww-accent);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: var(--ww-weight-medium, 500);
-  cursor: pointer;
-}
-
-.ww-project-switcher-open-folder-btn:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.ww-project-switcher-choose-btn {
-  width: 100%;
-  justify-content: center;
 }
 
 /* ========================================================================== */

@@ -12,6 +12,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import type { DatabaseSync } from "node:sqlite";
+
 import {
   DEFAULT_APPROVAL_PRESET,
   isApprovalCategory,
@@ -24,6 +26,7 @@ import type {
   ApprovalSettingsConfig,
   ProposalUndoReceipt,
   RecentChangeReceipt,
+  RecentChangesStore,
   RecordRecentChangeInput,
   WorkspaceManifest,
 } from "@wikiwiz/core";
@@ -414,6 +417,101 @@ export function changesAskNextTime(
     action,
     settings: nextSettings,
   };
+}
+
+/**
+ * Looks up `recent_changes.undone_at` for a page of historical accepted proposals in a single
+ * lightweight query without hydrating `before_markdown` / `after_markdown` blobs (`WOS-171`, `WOS-179`).
+ *
+ * Matches `node_id === targetNodeId` first so undoing a sibling archived-note receipt that shared
+ * `proposal_id` never falsely flags the accepted proposal itself as undone.
+ */
+export function lookupRecentChangeUndoneAtByProposalIds(
+  database: DatabaseSync | undefined,
+  recentChangesStore: RecentChangesStore | undefined,
+  proposals: readonly { readonly proposalId: string; readonly targetNodeId: string }[],
+): ReadonlyMap<string, string | null> {
+  const result = new Map<string, string | null>();
+  if (proposals.length === 0) {
+    return result;
+  }
+
+  const targetByProposalId = new Map<string, string>();
+  for (const proposal of proposals) {
+    if (proposal.proposalId.length === 0) {
+      continue;
+    }
+    targetByProposalId.set(proposal.proposalId, proposal.targetNodeId);
+    result.set(proposal.proposalId, null);
+  }
+  const proposalIds = [...targetByProposalId.keys()];
+  if (proposalIds.length === 0) {
+    return result;
+  }
+
+  const storeDb =
+    recentChangesStore !== undefined &&
+    typeof (recentChangesStore as unknown as { readonly database?: unknown }).database === "object" &&
+    (recentChangesStore as unknown as { readonly database?: unknown }).database !== null
+      ? (recentChangesStore as unknown as { readonly database: DatabaseSync }).database
+      : undefined;
+  const queryDb = storeDb ?? database;
+
+  if (queryDb !== undefined) {
+    try {
+      const placeholders = proposalIds.map(() => "?").join(", ");
+      const rows = queryDb
+        .prepare(
+          `SELECT proposal_id, node_id, undone_at
+             FROM recent_changes
+            WHERE proposal_id IN (${placeholders})
+            ORDER BY created_at DESC, rowid DESC`,
+        )
+        .all(...proposalIds) as unknown as readonly {
+        readonly proposal_id: string | null;
+        readonly node_id: string;
+        readonly undone_at: string | null;
+      }[];
+
+      const matchedExact = new Set<string>();
+      for (const row of rows) {
+        if (typeof row.proposal_id !== "string" || !targetByProposalId.has(row.proposal_id)) {
+          continue;
+        }
+        const expectedNodeId = targetByProposalId.get(row.proposal_id);
+        if (row.node_id === expectedNodeId) {
+          if (!matchedExact.has(row.proposal_id)) {
+            matchedExact.add(row.proposal_id);
+            result.set(row.proposal_id, row.undone_at ?? null);
+          }
+        }
+      }
+      return result;
+    } catch {
+      // Fall through to store API fallback when a custom test double lacks `recent_changes`.
+    }
+  }
+
+  if (recentChangesStore !== undefined && typeof recentChangesStore.listChanges === "function") {
+    try {
+      const changes = recentChangesStore.listChanges({ includeUndone: true, limit: 500 });
+      const matchedExact = new Set<string>();
+      for (const change of changes) {
+        if (typeof change.proposalId !== "string" || !targetByProposalId.has(change.proposalId)) {
+          continue;
+        }
+        const expectedNodeId = targetByProposalId.get(change.proposalId);
+        if (change.nodeId === expectedNodeId && !matchedExact.has(change.proposalId)) {
+          matchedExact.add(change.proposalId);
+          result.set(change.proposalId, change.undoneAt ?? null);
+        }
+      }
+    } catch {
+      // Non-fatal: leave undoneAt as null when store lookup fails.
+    }
+  }
+
+  return result;
 }
 
 /** Factory returning typed `changes.*` RPC handlers ready for `WOS-138` wiring in `service/index.ts`. */

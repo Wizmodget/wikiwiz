@@ -279,6 +279,15 @@ async function settle(mounted: MountedTestTree<Record<string, any>>): Promise<vo
   await mounted.flushEffects();
 }
 
+/** Advances existing-project onboarding from Step 1 (Name & storage) to Step 2 (Starter docs). */
+async function advanceToStep2(mounted: MountedTestTree<Record<string, any>>): Promise<void> {
+  const next = mounted.findByAttr("data-home-onboarding-action", "continue-step-2");
+  if (next) {
+    next.props.onClick();
+    await settle(mounted);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -310,7 +319,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
 
     const title = mounted.findByAttr("data-home-onboarding-title", "true");
     assert.ok(title);
-    assert.match(mounted.textContent(title), /Set up WikiWiz for Acme Payments/u);
+    assert.match(mounted.textContent(title), /Set up Acme Payments/u);
 
     assert.deepEqual(rpc.previewCalls, [{ workspacePath: SCOPE.workspacePath }]);
     mounted.unmount();
@@ -318,6 +327,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
 
   it("summarizes discovered sources as human chips with zero raw globs, paths, or byte counts", async () => {
     const mounted = await mountHome();
+    await advanceToStep2(mounted);
 
     // One chip per discovered kind plus the recent-commit chip (`D011`).
     for (const [kind, count] of [
@@ -346,6 +356,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
 
   it("discloses the exact active AI model before any token is spent", async () => {
     const mounted = await mountHome();
+    await advanceToStep2(mounted);
     const disclosure = mounted.findByAttr("data-home-onboarding-model", "model");
     assert.ok(disclosure, "a live model route must render the model disclosure");
     assert.match(mounted.textContent(disclosure), /DeepSeek Chat/u);
@@ -356,6 +367,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
     const mounted = await mountHome({
       rpc: makeRpc({ preview: makePreview({ aiSettings: OFFLINE_AI_SETTINGS }) }),
     });
+    await advanceToStep2(mounted);
     const disclosure = mounted.findByAttr("data-home-onboarding-model", "offline");
     assert.ok(disclosure, "an inactive route must render the offline template notice");
     assert.match(
@@ -373,11 +385,12 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
     const mounted = await mountHome({ locale: "zh" });
     const title = mounted.findByAttr("data-home-onboarding-title", "true");
     assert.ok(title);
-    assert.match(mounted.textContent(title), /为 Acme Payments 设置 WikiWiz/u);
+    assert.match(mounted.textContent(title), /设置 Acme Payments/u);
 
+    await advanceToStep2(mounted);
     const starter = mounted.findByAttr("data-home-onboarding-action", "starter-pack");
     assert.ok(starter);
-    assert.match(mounted.textContent(starter), /生成初始知识库/u);
+    assert.match(mounted.textContent(starter), /设置并起草初始文档/u);
 
     const emptyVault = mounted.findByAttr("data-home-onboarding-action", "empty-vault");
     assert.ok(emptyVault);
@@ -394,6 +407,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
         completions.push(result);
       },
     });
+    await advanceToStep2(mounted);
 
     const starter = mounted.findByAttr("data-home-onboarding-action", "starter-pack");
     assert.ok(starter);
@@ -426,6 +440,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
         completions.push(result);
       },
     });
+    await advanceToStep2(mounted);
 
     const emptyVault = mounted.findByAttr("data-home-onboarding-action", "empty-vault");
     assert.ok(emptyVault);
@@ -461,6 +476,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
     await settle(mounted);
 
     assert.equal(rpc.previewCalls.length, 2, "retry must re-run onboarding.preview");
+    await advanceToStep2(mounted);
     assert.ok(
       mounted.findByAttr("data-home-onboarding-sources", "true"),
       "the retry must restore the discovered-sources summary",
@@ -481,6 +497,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
         completions.push(result);
       },
     });
+    await advanceToStep2(mounted);
 
     const starter = mounted.findByAttr("data-home-onboarding-action", "starter-pack");
     assert.ok(starter);
@@ -576,6 +593,7 @@ describe("HomeView brownfield onboarding (`D011`, `WOS-76`)", () => {
       }),
     });
     const mounted = await mountHome({ rpc });
+    await advanceToStep2(mounted);
 
     const fullText = mounted.textContent();
     for (const banned of [

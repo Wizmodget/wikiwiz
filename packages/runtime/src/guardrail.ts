@@ -18,22 +18,40 @@
  * 3. **Pre-commit / pre-push gate** — `git commit` / `git merge` / `git push` / `gh pr create` are
  *    denied while the session holds governed edits that have not yet passed through
  *    `wikiwiz_check` (the post-edit verification step), then allowed on retry.
- * 4. **Two-Horizon tracker gate** (`D009`, `D011`) — the first tracker issue-creation call in a
- *    vault that carries Two-Horizon governance is denied **at most once per session** until the
- *    session inspects that governance. Vaults without the seam are never affected.
+ * 4. **Two-Horizon & pre-triage tracker gate** (`D009`, `D011`, `WOS-189`) — the first tracker
+ *    write/triage mutation (`CreateIssue`, `UpdateIssue`, `BulkUpdateIssue`, `PostComment`,
+ *    `save_issue`, `issue_write`, plus configured `planning.mcp_create_tools` and GitHub/Jira
+ *    issue updates/comments) is denied **at most once per session** until `wikiwiz_check` (or
+ *    governing Two-Horizon context inspection) has run. Read-only tracker tools (`ListIssues`,
+ *    `RetrieveEntities`, `get_issue`, `search_issues`, etc.) always pass with zero friction
+ *    (`D008 pre_execute_unguarded_zero_friction: true`).
  * 5. **SQLite-backed coverage** (`D012`) — when a {@link SessionGuardrailCoverageStore} is attached,
  *    the ledger reads and writes the locked `guardrail_coverage:<workspaceId>:<sessionId>` row
  *    through `TelemetryStore.getSessionGuardrailCoverage` / `upsertSessionGuardrailCoverage`.
  *    A restart then recovers coverage immediately instead of replaying session JSONLs; event replay
  *    remains the fallback for sessions with no persisted row.
  *
- * ## Guardrail semantics
+ * ## Guardrail semantics & Pre-Proposal vs. `PreToolUse` boundary (`WOS-177`, `WOS-189`)
  *
  * The gate is deliberately narrower than `wikiwiz_check`'s report: only guardrails that can be
  * *violated by writing code* block a mutation. A ratified decision with no machine-checkable
  * invariant, or a plain active `spec`, is reported by `wikiwiz_check` but never gates a file edit
  * (`pre_execute_unguarded_zero_friction`, `D008`). Retired (`superseded` / `archived`) and
  * unratified (`exploratory` / `hypothesis`) nodes never bind (`D003`).
+ *
+ * `PreToolUse` deliberately remains scoped to `file-mutation`, guarded `shell-command` Git actions,
+ * and once-per-session tracker write/triage mutations (`D009`, `WOS-189`):
+ * - Pre-proposal/pre-plan/pre-ticketing audits (`require-pre-proposal-context-check-before-plans-fixe`)
+ *   occur during text reasoning and discovery, so they are enforced via `AGENTS.md`,
+ *   `CANONICAL_WIKIWIZ_SKILL_MD`, the `SessionStart` Turn-1 Tripwire Map (with resolved
+ *   `workspace_path`), `wikiwiz_check`'s description + optional `scopes` parameter, and the
+ *   once-per-session tracker write/triage gate.
+ * - Gating read-only discovery tools (`ListIssues`, `RetrieveEntities`, `read_file`, etc.) or
+ *   unrelated MCP servers would violate `pre_execute_unguarded_zero_friction: true` (`D008`) and
+ *   `pre_tool_hook_fail_open: true` (`D013`), causing false positives while agents gather context.
+ * - Pre-proposal `wikiwiz_check` calls carrying `scopes` (with or without `paths`) still record
+ *   their resolved scopes and inspected node IDs on this ledger so later tracker mutations and
+ *   governed edits pass without redundant prompts.
  *
  * ## Failure policy
  *
@@ -48,6 +66,8 @@
  * DSH, MCP, Code-OSS, and the CLI share one enforcement engine.
  */
 
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import path from "node:path";
 
 import { matchNodeScopes, parseScopeSelectors } from "@wikiwiz/core/compiler/scope-matching.js";
@@ -67,14 +87,16 @@ import type {
   PreToolGuardrailTrigger,
   WikiWizToolCallContext,
 } from "./contracts.js";
-import { detectGuardedGitBashAction } from "./contracts.js";
+import { detectGuardedGitBashAction, isScopeSelector } from "./contracts.js";
 import {
   TWO_HORIZON_GOVERNANCE_NODE_IDS,
   formatPreExecuteGuardrailDenial,
   formatPreExecuteTwoHorizonDenial,
   isTrackerIssueCreationCall,
+  isTrackerMutationCall,
   scopesFromWorkspacePaths,
 } from "./prompts.js";
+import type { TrackerMutationKind } from "./prompts.js";
 import { hasWikiWizManifest } from "./vault.js";
 import {
   HOST_TOOL_READ_MODE,
@@ -146,10 +168,181 @@ export interface GateGuardrail {
 
 /** One governed edit awaiting post-edit `wikiwiz_check` verification before a Git operation. */
 export interface PendingGovernedEdit {
-  /** Workspace-relative POSIX path when known, otherwise the absolute path (hydrated sessions). */
+  /**
+   * Workspace-relative POSIX path when unscoped (`primary` checkout) or worktree-scoped key
+   * (`wt:<worktreeKey>::<relativePath>`) for linked Git worktrees (`WOS-174`).
+   */
   readonly path: string;
   /** Guardrail previews captured at edit time (`[]` for hydrated entries until resolved). */
   readonly guardrails: readonly PreExecuteGuardrailPreview[];
+}
+
+// ============================================================================
+// Locked `WOS-174` per-worktree / per-session commit-gate scoping seam (`D008`, `D012`)
+// ============================================================================
+
+/** Canonical worktree key for edits made in the primary vault checkout (unscoped wire form). */
+export const PRIMARY_WORKTREE_KEY = "primary" as const;
+
+/** Prefix marking a worktree-scoped `pendingEditPaths` entry (`wt:<worktreeKey>::<relativePath>`). */
+export const WORKTREE_PENDING_EDIT_PREFIX = "wt:" as const;
+
+/** Delimiter separating `<worktreeKey>` from `<relativePath>` inside scoped `pendingEditPaths`. */
+export const WORKTREE_PENDING_EDIT_SEPARATOR = "::" as const;
+
+/**
+ * Locked worktree/checkout scope for isolating `pendingEditPaths` across sibling linked Git
+ * worktrees sharing one canonical primary `.wikiwiz/telemetry.sqlite` (`D008`, `WOS-174`).
+ */
+export interface WorktreeCommitGateScope {
+  /** Normalized absolute checkout root of the active worktree (or primary vault root). */
+  readonly worktreeRoot: string;
+  /**
+   * Deterministic key: `"primary"` when `worktreeRoot` matches the canonical `workspacePath`, or
+   * `<sanitized-basename>-<8-hex-sha256>` for a linked worktree / separate code checkout.
+   */
+  readonly worktreeKey: string;
+  /** Optional harness session identity that originated the tool call. */
+  readonly sessionId?: string;
+}
+
+/** Input to {@link resolveWorktreeCommitGateScope}. */
+export interface ResolveWorktreeCommitGateScopeInput {
+  /** Canonical primary vault root (`D008`). */
+  readonly workspacePath: string;
+  /** Active Git worktree / checkout root when known (defaults to `workspacePath`). */
+  readonly worktreeRoot?: string | null;
+  /** Optional harness session identity. */
+  readonly sessionId?: string;
+}
+
+/** Parsed representation of one `pendingEditPaths` entry (legacy/primary unscoped or scoped). */
+export interface ParsedScopedPendingEditKey {
+  /** Scoped `<worktreeKey>` for linked worktrees, or `null` for primary/legacy bare paths. */
+  readonly worktreeKey: string | null;
+  /** Normalized workspace-relative POSIX path (e.g. `"packages/runtime/src/guardrail.ts"`). */
+  readonly relativePath: string;
+}
+
+function normalizeRootForComparison(rawRoot: string): string {
+  const resolved = path.resolve(rawRoot).replace(/\\/gu, "/");
+  const stripped = resolved.replace(/\/+$/u, "");
+  return stripped.length > 0 ? stripped : resolved;
+}
+
+/**
+ * Resolves a deterministic {@link WorktreeCommitGateScope} for one tool invocation (`WOS-174`).
+ *
+ * When `worktreeRoot` is absent or matches `workspacePath`, returns `worktreeKey: "primary"` so
+ * primary-checkout entries stay bare `<relativePath>` strings (100% backward compatible with
+ * existing SQLite rows and tests). Distinct linked worktrees receive a stable `<slug>-<hash8>` key.
+ */
+export function resolveWorktreeCommitGateScope(
+  input: ResolveWorktreeCommitGateScopeInput,
+): WorktreeCommitGateScope {
+  const canonicalRoot = normalizeRootForComparison(input.workspacePath);
+  const rawWorktree =
+    typeof input.worktreeRoot === "string" && input.worktreeRoot.trim().length > 0
+      ? normalizeRootForComparison(input.worktreeRoot.trim())
+      : canonicalRoot;
+  const sessionId =
+    typeof input.sessionId === "string" && input.sessionId.trim().length > 0
+      ? input.sessionId.trim()
+      : undefined;
+
+  if (rawWorktree === canonicalRoot) {
+    return {
+      worktreeRoot: canonicalRoot,
+      worktreeKey: PRIMARY_WORKTREE_KEY,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    };
+  }
+
+  const baseName = path.posix.basename(rawWorktree);
+  const slug = baseName
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/gu, "-")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 24);
+  const hash = createHash("sha256").update(rawWorktree).digest("hex").slice(0, 8);
+  const worktreeKey = slug.length > 0 ? `${slug}-${hash}` : `wt-${hash}`;
+
+  return {
+    worktreeRoot: rawWorktree,
+    worktreeKey,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+  };
+}
+
+/** Parses one `pendingEditPaths` entry into its optional `worktreeKey` and relative POSIX path. */
+export function parseScopedPendingEditKey(entry: string): ParsedScopedPendingEditKey {
+  const trimmed = typeof entry === "string" ? entry.trim() : "";
+  if (trimmed.startsWith(WORKTREE_PENDING_EDIT_PREFIX)) {
+    const sepIndex = trimmed.indexOf(
+      WORKTREE_PENDING_EDIT_SEPARATOR,
+      WORKTREE_PENDING_EDIT_PREFIX.length,
+    );
+    if (sepIndex > WORKTREE_PENDING_EDIT_PREFIX.length) {
+      const worktreeKey = trimmed
+        .slice(WORKTREE_PENDING_EDIT_PREFIX.length, sepIndex)
+        .trim();
+      const relativePath = normalizeWorkspacePath(
+        trimmed.slice(sepIndex + WORKTREE_PENDING_EDIT_SEPARATOR.length),
+      );
+      if (worktreeKey.length > 0 && relativePath.length > 0) {
+        return { worktreeKey, relativePath };
+      }
+    }
+  }
+  return {
+    worktreeKey: null,
+    relativePath: normalizeWorkspacePath(trimmed),
+  };
+}
+
+/**
+ * Formats one workspace-relative path for `pendingEditPaths` storage (`WOS-174`):
+ * - Primary checkout (`worktreeKey === "primary"`) or omitted scope -> bare `<relativePath>`.
+ * - Linked worktree -> `wt:<worktreeKey>::<relativePath>` (idempotent if already prefixed).
+ */
+export function formatScopedPendingEditKey(
+  relativePath: string,
+  scope?: WorktreeCommitGateScope | null,
+): string {
+  const normalized = parseScopedPendingEditKey(relativePath).relativePath;
+  if (normalized.length === 0) {
+    return "";
+  }
+  if (
+    scope === undefined ||
+    scope === null ||
+    scope.worktreeKey.trim().length === 0 ||
+    scope.worktreeKey === PRIMARY_WORKTREE_KEY
+  ) {
+    return normalized;
+  }
+  return `${WORKTREE_PENDING_EDIT_PREFIX}${scope.worktreeKey}${WORKTREE_PENDING_EDIT_SEPARATOR}${normalized}`;
+}
+
+/**
+ * Whether one persisted `pendingEditPaths` entry belongs to the active `scope` (`WOS-174`).
+ *
+ * - Omitted scope matches all entries (legacy behavior).
+ * - Primary checkout matches unscoped/legacy entries (`worktreeKey === null`) and `"primary"`.
+ * - A linked worktree matches strictly its own `worktreeKey`, ignoring sibling worktrees' edits.
+ */
+export function pendingEditMatchesWorktreeScope(
+  entry: string,
+  scope?: WorktreeCommitGateScope | null,
+): boolean {
+  if (scope === undefined || scope === null) {
+    return true;
+  }
+  const parsed = parseScopedPendingEditKey(entry);
+  if (scope.worktreeKey === PRIMARY_WORKTREE_KEY) {
+    return parsed.worktreeKey === null || parsed.worktreeKey === PRIMARY_WORKTREE_KEY;
+  }
+  return parsed.worktreeKey === scope.worktreeKey;
 }
 
 /** Result of replaying a session's committed events into the ledger. */
@@ -280,11 +473,24 @@ export function toGuardrailPreview(guardrail: GateGuardrail): PreExecuteGuardrai
 
 /**
  * Does one `wikiwiz_check({ paths })` entry cover a pending edit? Handles exact files, directory
- * prefixes, `dir/**`, `dir/*`, and the repo-wide `"."` / `"**"` forms.
+ * prefixes, `dir/**`, `dir/*`, repo-wide `"."` / `"**"`, and worktree-scoped pending keys
+ * (`wt:<worktreeKey>::<relativePath>`, `WOS-174`).
+ *
+ * When both `pendingPath` and `checkEntry` carry a `worktreeKey`, they match only when the keys
+ * are equal; an unscoped `checkEntry` (from canonical primary `workspace_path`) matches the
+ * unwrapped `relativePath`.
  */
 export function pathIsCoveredByCheckEntry(pendingPath: string, checkEntry: string): boolean {
-  const target = normalizeWorkspacePath(pendingPath);
-  const check = normalizeWorkspacePath(checkEntry);
+  const parsedPending = parseScopedPendingEditKey(pendingPath);
+  const parsedCheck = parseScopedPendingEditKey(checkEntry);
+  if (
+    parsedCheck.worktreeKey !== null &&
+    parsedPending.worktreeKey !== parsedCheck.worktreeKey
+  ) {
+    return false;
+  }
+  const target = parsedPending.relativePath;
+  const check = parsedCheck.relativePath;
   if (check.length === 0 || check === "." || check === ".." || check === "**") {
     return true;
   }
@@ -562,8 +768,10 @@ export class SessionGuardrailLedger {
     }
     const scopeCandidates = [
       ...record.coveredScopes,
-      // A row written by another subprocess hook may only carry raw paths.
-      ...scopesFromWorkspacePaths(record.coveredPaths),
+      // A row written by another subprocess hook may only carry raw or worktree-scoped paths.
+      ...scopesFromWorkspacePaths(
+        record.coveredPaths.map((entry) => parseScopedPendingEditKey(entry).relativePath),
+      ),
     ];
     for (const scope of scopeCandidates) {
       if (state.checkedScopeKeys.size >= MAX_CHECKED_SCOPES_PER_SESSION) {
@@ -653,14 +861,20 @@ export class SessionGuardrailLedger {
     sessionKey: string,
     input: {
       readonly paths: readonly string[];
+      readonly scopes?: readonly ScopeSelector[];
       readonly nodeIds?: readonly string[];
       /** Workspace root used to relativize hydrated absolute pending edits. */
       readonly workspacePath?: string;
+      /** Optional worktree scope limiting which worktree's pending edits are cleared (`WOS-174`). */
+      readonly worktreeScope?: WorktreeCommitGateScope;
     },
   ): { readonly addedScopes: number; readonly clearedEdits: number } {
     const usablePaths = input.paths
       .map((candidate) => normalizeWorkspacePath(candidate))
       .filter((candidate) => candidate.length > 0);
+    const resolvedEntries = usablePaths.map((candidate) =>
+      resolveCheckEntry(candidate, input.workspacePath, input.worktreeScope),
+    );
     for (const nodeId of input.nodeIds ?? []) {
       this.recordInspectedNode(sessionKey, nodeId);
     }
@@ -669,7 +883,11 @@ export class SessionGuardrailLedger {
       return { addedScopes: 0, clearedEdits: 0 };
     }
     const addedScopeValues: ScopeSelector[] = [];
-    for (const scope of scopesFromWorkspacePaths(usablePaths)) {
+    const candidateScopes: readonly ScopeSelector[] = [
+      ...scopesFromWorkspacePaths(resolvedEntries.map((entry) => entry.relativePath)),
+      ...(input.scopes ?? []).filter((scope): scope is ScopeSelector => isScopeSelector(scope)),
+    ];
+    for (const scope of candidateScopes) {
       if (state.checkedScopeKeys.has(scope)) {
         continue;
       }
@@ -682,16 +900,29 @@ export class SessionGuardrailLedger {
     }
     let clearedEdits = 0;
     for (const [key, edit] of [...state.pendingEdits.entries()]) {
-      const target = relativizePendingPath(edit.path, input.workspacePath);
-      if (usablePaths.some((entry) => pathIsCoveredByCheckEntry(target, entry))) {
+      if (
+        input.worktreeScope !== undefined &&
+        !pendingEditMatchesWorktreeScope(key, input.worktreeScope)
+      ) {
+        continue;
+      }
+      const parsedPending = parseScopedPendingEditKey(edit.path);
+      const pendingRelative = relativizePendingPath(parsedPending.relativePath, input.workspacePath);
+      const pendingKeyForMatch =
+        parsedPending.worktreeKey !== null
+          ? `${WORKTREE_PENDING_EDIT_PREFIX}${parsedPending.worktreeKey}${WORKTREE_PENDING_EDIT_SEPARATOR}${pendingRelative}`
+          : pendingRelative;
+      if (resolvedEntries.some((entry) => pathIsCoveredByCheckEntry(pendingKeyForMatch, entry.checkKey))) {
         state.pendingEdits.delete(key);
         clearedEdits += 1;
       }
     }
     // Additive coverage carries only what this check added; `pendingEditPaths` must carry the full
     // post-check set because the store replaces that one collection (`WOS-81` merge contract).
-    const coveredPaths = usablePaths
-      .map((candidate) => relativizePendingPath(candidate, input.workspacePath))
+    // When a check is worktree-scoped, `coveredPaths` carries the scoped key so
+    // `createActiveSessionCoverageStore` preserves sibling worktree and primary pending edits.
+    const coveredPaths = resolvedEntries
+      .map((entry) => entry.checkKey)
       .filter((candidate) => candidate.length > 0);
     this.#persistCoverage(sessionKey, {
       ...(coveredPaths.length > 0 ? { coveredPaths } : {}),
@@ -720,6 +951,11 @@ export class SessionGuardrailLedger {
     return parsed.length > 0 && matchNodeScopes(parsed, node.scopes).length > 0;
   }
 
+  /** `true` when this session has already run at least one `wikiwiz_check` (`WOS-189`). */
+  hasRunContextCheck(sessionKey: string): boolean {
+    return (this.#state(sessionKey, false)?.checkedScopes.length ?? 0) > 0;
+  }
+
   /** `true` when the session already received its one `D009` Two-Horizon tracker prompt. */
   hasPromptedTwoHorizon(sessionKey: string): boolean {
     return this.#state(sessionKey, false)?.twoHorizonPrompted ?? false;
@@ -741,17 +977,19 @@ export class SessionGuardrailLedger {
     edit: {
       readonly path: string;
       readonly guardrails: readonly PreExecuteGuardrailPreview[];
+      /** Optional worktree scope isolating pending edits across sibling linked worktrees (`WOS-174`). */
+      readonly worktreeScope?: WorktreeCommitGateScope;
     },
   ): void {
-    const normalized = normalizeWorkspacePath(edit.path);
-    if (normalized.length === 0) {
+    const scopedKey = formatScopedPendingEditKey(edit.path, edit.worktreeScope);
+    if (scopedKey.length === 0) {
       return;
     }
     const state = this.#state(sessionKey, true);
     if (state === undefined) {
       return;
     }
-    this.#rememberPendingEdit(state, normalized, edit.guardrails);
+    this.#rememberPendingEdit(state, scopedKey, edit.guardrails);
     this.#persistCoverage(sessionKey, {
       pendingEditPaths: this.#pendingEditPaths(state),
     });
@@ -945,7 +1183,10 @@ export class SessionGuardrailLedger {
     }
     if (toolName === WIKIWIZ_CHECK_TOOL_NAME) {
       const paths = readStringArray(args["paths"]);
-      if (paths.length === 0) {
+      const scopes = readStringArray(args["scopes"]).filter((entry): entry is ScopeSelector =>
+        isScopeSelector(entry),
+      );
+      if (paths.length === 0 && scopes.length === 0) {
         return false;
       }
       const explicitWorkspace =
@@ -954,6 +1195,7 @@ export class SessionGuardrailLedger {
           : undefined;
       this.recordCheck(sessionKey, {
         paths,
+        ...(scopes.length > 0 ? { scopes } : {}),
         ...(explicitWorkspace !== undefined ? { workspacePath: explicitWorkspace } : {}),
       });
       return true;
@@ -1037,6 +1279,133 @@ export class SessionGuardrailLedger {
   }
 }
 
+function safeRealpathSync(candidate: string): string {
+  const resolved = path.resolve(candidate);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const tail: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      tail.unshift(path.basename(current));
+      current = parent;
+      try {
+        return path.join(fs.realpathSync(current), ...tail);
+      } catch {
+        // Keep climbing until an existing ancestor directory exists.
+      }
+    }
+  }
+}
+
+function readGitCommonDirFs(projectRoot: string): string | null {
+  const gitEntry = path.join(projectRoot, ".git");
+  try {
+    const stat = fs.statSync(gitEntry);
+    if (stat.isDirectory()) {
+      return normalizeRootForComparison(safeRealpathSync(gitEntry));
+    }
+    if (!stat.isFile()) {
+      return null;
+    }
+    const content = fs.readFileSync(gitEntry, "utf8");
+    const match = /^gitdir:\s*(.+)$/mu.exec(content);
+    const rawGitDir = match?.[1]?.trim();
+    if (rawGitDir === undefined || rawGitDir.length === 0) {
+      return null;
+    }
+    const resolvedGitDir = path.resolve(projectRoot, rawGitDir);
+    const commonDirFile = path.join(resolvedGitDir, "commondir");
+    if (fs.existsSync(commonDirFile)) {
+      const rawCommonDir = fs.readFileSync(commonDirFile, "utf8").trim();
+      if (rawCommonDir.length > 0) {
+        return normalizeRootForComparison(safeRealpathSync(path.resolve(resolvedGitDir, rawCommonDir)));
+      }
+    }
+    return normalizeRootForComparison(safeRealpathSync(resolvedGitDir));
+  } catch {
+    return null;
+  }
+}
+
+function findGitWorktreeRootFs(startDir: string, maxDepth = 64): string | null {
+  let current = path.resolve(startDir);
+  for (let depth = 0; depth < maxDepth; depth += 1) {
+    if (fs.existsSync(path.join(current, ".git"))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+  return null;
+}
+
+interface ResolvedCheckEntry {
+  readonly relativePath: string;
+  readonly checkKey: string;
+}
+
+function resolveCheckEntry(
+  candidate: string,
+  workspacePath: string | undefined,
+  explicitScope: WorktreeCommitGateScope | undefined,
+): ResolvedCheckEntry {
+  if (explicitScope !== undefined) {
+    const parsed = parseScopedPendingEditKey(candidate);
+    const relativePath = path.isAbsolute(parsed.relativePath)
+      ? relativizePendingPath(parsed.relativePath, explicitScope.worktreeRoot)
+      : parsed.relativePath;
+    const checkKey =
+      parsed.worktreeKey !== null
+        ? `${WORKTREE_PENDING_EDIT_PREFIX}${parsed.worktreeKey}${WORKTREE_PENDING_EDIT_SEPARATOR}${relativePath}`
+        : formatScopedPendingEditKey(relativePath, explicitScope);
+    return { relativePath, checkKey };
+  }
+
+  const parsed = parseScopedPendingEditKey(candidate);
+  if (parsed.worktreeKey !== null) {
+    const relativePath = relativizePendingPath(parsed.relativePath, workspacePath);
+    return {
+      relativePath,
+      checkKey: `${WORKTREE_PENDING_EDIT_PREFIX}${parsed.worktreeKey}${WORKTREE_PENDING_EDIT_SEPARATOR}${relativePath}`,
+    };
+  }
+
+  if (path.isAbsolute(candidate) && workspacePath !== undefined && workspacePath.trim().length > 0) {
+    const realCandidate = safeRealpathSync(candidate);
+    const realWorkspace = safeRealpathSync(workspacePath);
+    const candidateWorktree = findGitWorktreeRootFs(path.dirname(realCandidate));
+    if (candidateWorktree !== null) {
+      const realWorktree = safeRealpathSync(candidateWorktree);
+      if (normalizeRootForComparison(realWorktree) !== normalizeRootForComparison(realWorkspace)) {
+        const candidateCommon = readGitCommonDirFs(realWorktree);
+        const workspaceCommon = readGitCommonDirFs(realWorkspace);
+        if (candidateCommon !== null && workspaceCommon !== null && candidateCommon === workspaceCommon) {
+          const inferredScope = resolveWorktreeCommitGateScope({
+            workspacePath: realWorkspace,
+            worktreeRoot: realWorktree,
+          });
+          const relativePath = relativizePendingPath(realCandidate, realWorktree);
+          return {
+            relativePath,
+            checkKey: formatScopedPendingEditKey(relativePath, inferredScope),
+          };
+        }
+      }
+    }
+  }
+
+  const relativePath = relativizePendingPath(candidate, workspacePath);
+  return { relativePath, checkKey: relativePath };
+}
+
 function relativizePendingPath(candidate: string, workspacePath: string | undefined): string {
   if (!path.isAbsolute(candidate)) {
     return normalizeWorkspacePath(candidate);
@@ -1045,7 +1414,9 @@ function relativizePendingPath(candidate: string, workspacePath: string | undefi
   if (effectiveRoot === undefined) {
     return normalizeWorkspacePath(candidate);
   }
-  const relative = path.relative(effectiveRoot, candidate);
+  const realCandidate = safeRealpathSync(candidate);
+  const realRoot = safeRealpathSync(effectiveRoot);
+  const relative = path.relative(realRoot, realCandidate);
   return relative.length === 0 ? "" : normalizeWorkspacePath(relative);
 }
 
@@ -1261,6 +1632,11 @@ export class WorkspaceGuardrailIndex {
     );
   }
 
+  /** Whether this vault has at least one gate-binding guardrail (`WOS-189`). */
+  hasActiveGuardrails(workspacePath: string): boolean {
+    return this.#entry(workspacePath).guardrails.length > 0;
+  }
+
   /** Two-Horizon governance nodes present in this vault (`[]` when the vault predates the seam). */
   twoHorizonNodes(workspacePath: string): readonly TwoHorizonGovernanceNode[] {
     return this.#entry(workspacePath).twoHorizonNodes;
@@ -1373,6 +1749,11 @@ export interface EvaluatePreToolGuardrailOptions {
   readonly ledger?: SessionGuardrailLedger;
   /** Shared guardrail index (defaults to the process-wide singleton). */
   readonly index?: WorkspaceGuardrailIndex;
+  /**
+   * Optional worktree/checkout scope isolating `pendingEditPaths` across sibling linked Git
+   * worktrees sharing one canonical primary vault (`D008`, `WOS-174`).
+   */
+  readonly worktreeScope?: WorktreeCommitGateScope;
   /** Diagnostics sink; never throws. */
   readonly warn?: (message: string, error?: unknown) => void;
 }
@@ -1469,16 +1850,46 @@ export function evaluatePreToolGuardrail(
     }
     const index = options.index ?? getDefaultWorkspaceGuardrailIndex();
     const workspaceId = index.workspaceIdFor(workspacePath);
+    const worktreeScope =
+      options.worktreeScope ??
+      resolveWorktreeCommitGateScope({
+        workspacePath,
+        sessionId: call.sessionId,
+      });
 
     if (isFileMutation) {
-      const decision = evaluateFileMutation({ call, sessionKey, ledger, index, workspacePath, workspaceId });
+      const decision = evaluateFileMutation({
+        call,
+        sessionKey,
+        ledger,
+        index,
+        workspacePath,
+        workspaceId,
+        worktreeScope,
+      });
       return decision ?? allowDecision(sessionKey, workspaceId);
     }
     if (isTrackerCreation || isOther) {
-      const decision = evaluateTrackerIssueCreation({ call, sessionKey, ledger, index, workspacePath, workspaceId });
+      const decision = evaluateTrackerMutation({
+        call,
+        sessionKey,
+        ledger,
+        index,
+        workspacePath,
+        workspaceId,
+        worktreeScope,
+      });
       return decision ?? allowDecision(sessionKey, workspaceId);
     }
-    const decision = evaluateGitOperation({ call, sessionKey, ledger, index, workspacePath, workspaceId });
+    const decision = evaluateGitOperation({
+      call,
+      sessionKey,
+      ledger,
+      index,
+      workspacePath,
+      workspaceId,
+      worktreeScope,
+    });
     return decision ?? allowDecision(sessionKey, workspaceId);
   } catch (error) {
     safeWarn(options.warn, "WikiWiz guardrail evaluation failed; allowing the tool call.", error);
@@ -1493,6 +1904,7 @@ interface EvaluateContext {
   readonly index: WorkspaceGuardrailIndex;
   readonly workspacePath: string;
   readonly workspaceId: string;
+  readonly worktreeScope: WorktreeCommitGateScope;
 }
 
 /**
@@ -1500,7 +1912,7 @@ interface EvaluateContext {
  * records every covered mutation as a pending post-edit verification for the Git gate.
  */
 function evaluateFileMutation(context: EvaluateContext): PreToolGuardrailDecision | null {
-  const { call, sessionKey, ledger, index, workspacePath, workspaceId } = context;
+  const { call, sessionKey, ledger, index, workspacePath, workspaceId, worktreeScope } = context;
   const uncheckedPaths: string[] = [];
   const uncheckedGuardrails: PreExecuteGuardrailPreview[] = [];
   const seen = new Set<string>();
@@ -1525,6 +1937,7 @@ function evaluateFileMutation(context: EvaluateContext): PreToolGuardrailDecisio
       ledger.recordGovernedEdit(sessionKey, {
         path: relativePath,
         guardrails: guardrails.map((guardrail) => toGuardrailPreview(guardrail)),
+        worktreeScope,
       });
       continue;
     }
@@ -1559,10 +1972,13 @@ function evaluateFileMutation(context: EvaluateContext): PreToolGuardrailDecisio
 }
 
 /**
- * `D009` Two-Horizon tracker gate: deny the first tracker issue-creation call in a vault that
- * carries Two-Horizon governance until this session inspected it, then pass every later call.
+ * `D009` / `WOS-189` Two-Horizon & pre-triage tracker gate: deny the first tracker write/triage
+ * mutation (`CreateIssue`, `UpdateIssue`, `BulkUpdateIssue`, `PostComment`, `save_issue`,
+ * `issue_write`, etc.) at most once per session until `wikiwiz_check` (or governing Two-Horizon
+ * context inspection) has run. Read-only tracker calls (`ListIssues`, `RetrieveEntities`, etc.)
+ * never match and always pass with zero friction (`D008`).
  */
-function evaluateTrackerIssueCreation(
+function evaluateTrackerMutation(
   context: EvaluateContext,
 ): PreToolGuardrailDecision | null {
   const { call, sessionKey, ledger, index, workspacePath, workspaceId } = context;
@@ -1570,20 +1986,39 @@ function evaluateTrackerIssueCreation(
   if (planning?.mode === "knowledge-only") {
     return null;
   }
-  if (!isTrackerIssueCreationCall(call.toolName, call.arguments, planning)) {
+  if (!isTrackerMutationCall(call.toolName, call.arguments, planning)) {
     return null;
   }
+  const mutationKind: TrackerMutationKind = isTrackerIssueCreationCall(
+    call.toolName,
+    call.arguments,
+    planning,
+  )
+    ? "create"
+    : "triage-mutation";
   const governanceNodes = index.twoHorizonNodes(workspacePath);
   const hasExplicitPlanningTools =
     planning?.mode === "external-tracker" &&
     (planning.mcpCreateTools?.some((entry) => entry.trim().length > 0) ?? false);
-  if (governanceNodes.length === 0 && !hasExplicitPlanningTools) {
+  const hasExternalTrackerConfig = planning?.mode === "external-tracker";
+  const hasActiveGuardrails = index.hasActiveGuardrails(workspacePath);
+  if (
+    governanceNodes.length === 0 &&
+    !hasExplicitPlanningTools &&
+    !hasExternalTrackerConfig &&
+    !hasActiveGuardrails
+  ) {
     return null;
   }
-  const inspected = governanceNodes.some((node) =>
+  const inspectedTwoHorizon = governanceNodes.some((node) =>
     ledger.isNodeCovered(sessionKey, { id: node.nodeId, scopes: node.scopes }),
   );
-  if (inspected || ledger.hasPromptedTwoHorizon(sessionKey)) {
+  const ranContextCheck = ledger.hasRunContextCheck(sessionKey);
+  const unlocked =
+    ledger.hasPromptedTwoHorizon(sessionKey) ||
+    inspectedTwoHorizon ||
+    ((mutationKind === "triage-mutation" || governanceNodes.length === 0) && ranContextCheck);
+  if (unlocked) {
     return null;
   }
   ledger.markTwoHorizonPrompted(sessionKey);
@@ -1597,6 +2032,7 @@ function evaluateTrackerIssueCreation(
     reason: formatPreExecuteTwoHorizonDenial({
       toolName: call.toolName,
       governanceNodeIds: orderedNodeIds,
+      mutationKind,
       ...(planning?.trackerLabel !== undefined ? { trackerLabel: planning.trackerLabel } : {}),
       ...(call.harness !== "dsh" ? { workspacePath } : {}),
     }),
@@ -1608,17 +2044,19 @@ function evaluateTrackerIssueCreation(
 }
 
 /**
- * Denies `git commit` / `git merge` / `git push` / `gh pr create` while this session still holds
- * governed edits that never passed a post-edit `wikiwiz_check`.
+ * Denies `git commit` / `git merge` / `git push` / `gh pr create` while this worktree/session
+ * still holds governed edits that never passed a post-edit `wikiwiz_check` (`WOS-174`).
  */
 function evaluateGitOperation(context: EvaluateContext): PreToolGuardrailDecision | null {
-  const { call, sessionKey, ledger, index, workspacePath, workspaceId } = context;
+  const { call, sessionKey, ledger, index, workspacePath, workspaceId, worktreeScope } = context;
   const command = typeof call.command === "string" ? call.command : null;
   const gitAction = call.gitAction ?? (command !== null ? detectGuardedGitBashAction(command) : null);
   if (gitAction === null) {
     return null;
   }
-  let pending = ledger.pendingGovernedEdits(sessionKey);
+  let pending = ledger
+    .pendingGovernedEdits(sessionKey)
+    .filter((edit) => pendingEditMatchesWorktreeScope(edit.path, worktreeScope));
   if (pending.length === 0) {
     return null;
   }
@@ -1628,9 +2066,10 @@ function evaluateGitOperation(context: EvaluateContext): PreToolGuardrailDecisio
     if (edit.guardrails.length > 0) {
       continue;
     }
-    const relative = path.isAbsolute(edit.path)
-      ? toWorkspaceRelativePath(workspacePath, edit.path)
-      : normalizeWorkspacePath(edit.path);
+    const parsedPending = parseScopedPendingEditKey(edit.path);
+    const relative = path.isAbsolute(parsedPending.relativePath)
+      ? toWorkspaceRelativePath(workspacePath, parsedPending.relativePath)
+      : normalizeWorkspacePath(parsedPending.relativePath);
     if (relative === null || relative.length === 0) {
       // Cannot prove the hydrated edit is governed: never block an unreadable path.
       ledger.forgetPendingEdit(sessionKey, edit.path);
@@ -1648,7 +2087,9 @@ function evaluateGitOperation(context: EvaluateContext): PreToolGuardrailDecisio
     );
   }
 
-  pending = ledger.pendingGovernedEdits(sessionKey);
+  pending = ledger
+    .pendingGovernedEdits(sessionKey)
+    .filter((edit) => pendingEditMatchesWorktreeScope(edit.path, worktreeScope));
   if (pending.length === 0) {
     return null;
   }
@@ -1685,10 +2126,11 @@ function evaluateGitOperation(context: EvaluateContext): PreToolGuardrailDecisio
 }
 
 function relativizeForDisplay(candidate: string, workspacePath: string | null): string {
-  if (!path.isAbsolute(candidate) || workspacePath === null || workspacePath.length === 0) {
-    return normalizeWorkspacePath(candidate);
+  const unwrapped = parseScopedPendingEditKey(candidate).relativePath;
+  if (!path.isAbsolute(unwrapped) || workspacePath === null || workspacePath.length === 0) {
+    return normalizeWorkspacePath(unwrapped);
   }
-  return relativizePendingPath(candidate, workspacePath);
+  return relativizePendingPath(unwrapped, workspacePath);
 }
 
 // ============================================================================

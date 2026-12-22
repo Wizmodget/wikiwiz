@@ -93,12 +93,16 @@ import {
 } from "@wikiwiz/core/contracts/proposals.js";
 import type {
   ContextMissRecord,
+  MarkdownConflictSection,
+  ProposalAncestorSource,
   ProposalBaseFreshness,
   ProposalBriefV2,
   ProposalDirectApproveReceipt,
   ProposalProducerTier,
+  ProposalRebaseStatus,
   ProposalReviewDecision,
   ProposalReviewInput,
+  ProposalReviewResolution,
   ProposalReviewTelemetryEvent,
   ProposalStatus,
   ProposalSubmission,
@@ -761,6 +765,12 @@ export interface WorkspaceStatusResult {
   readonly currentWorkspace: WorkspaceSummary;
   readonly availableWorkspaces: readonly WorkspaceSummary[];
   readonly initialized?: boolean;
+  /**
+   * Explicit zero-workspace state (`D022`, Sprint 17): `true` when no valid project workspace
+   * is resolved (e.g., workspace-neutral global MCP launched in a plugin directory with an empty
+   * registry), routing `WikiWebShell` directly to `ZeroProjectWelcomeView` without path-regex hacks.
+   */
+  readonly noWorkspace?: boolean;
   readonly activeSiloId?: string;
   readonly silos?: readonly WikiWizSiloSummary[];
   readonly collections?: readonly WikiWizCollectionSummary[];
@@ -974,6 +984,33 @@ export interface InboxProposalItem {
   readonly currentTargetNode: ProposalTargetNodeSnapshot | null;
   readonly baseFreshness?: ProposalBaseFreshness;
   readonly currentHeadSha256?: string | null;
+  /**
+   * Current canonical document head SHA-256 at preview time (`WOS-190` / `WOS-191`), passed back
+   * as `ProposalReviewInput.expectedHeadSha256` for atomic CAS on rebased or conflict resolution.
+   */
+  readonly headContentSha256?: string | null;
+  /** 3-way rebase status against current document head (`"up-to-date" | "auto-rebased" | "conflict" | "missing-ancestor"`). */
+  readonly rebaseStatus?: ProposalRebaseStatus;
+  /** Where the common ancestor Markdown was recovered for 3-way rebasing. */
+  readonly ancestorSource?: ProposalAncestorSource;
+  /** Cleanly 3-way auto-rebased Markdown ready for 1-click approval when `rebaseStatus === "auto-rebased"`. */
+  readonly rebasedMarkdown?: string | null;
+  /** Deterministic non-destructive keep-both Markdown candidate (zero Git conflict markers) on overlaps. */
+  readonly keepBothMarkdown?: string | null;
+  /** Section-level overlaps requiring explicit resolution when `rebaseStatus === "conflict"`. */
+  readonly conflictSections?: readonly MarkdownConflictSection[];
+  /** Count of disjoint/append-only sections auto-merged cleanly (collapsible in `Before & after`). */
+  readonly autoMergedSectionCount?: number;
+  /** `true` when scalar YAML frontmatter fields conflicted. */
+  readonly frontmatterConflict?: boolean;
+  /** Conflicting frontmatter field keys when `frontmatterConflict === true`. */
+  readonly conflictingFrontmatterKeys?: readonly string[];
+  /**
+   * ISO-8601 timestamp when an accepted/edited-and-accepted proposal was later reversed via
+   * `changes.undo` (`WOS-171`, `WOS-190`). Joined from `recent_changes.undone_at` while keeping
+   * `proposal.status` immutable (`"accepted"` / `"edited-and-accepted"`).
+   */
+  readonly undoneAt?: string | null;
   readonly plainSummary?: string;
   readonly humanBrief?: ProposalHumanBrief;
   /** Optional compact 1-pill + 2-part implication-first brief (`D020` §1). */
@@ -1003,6 +1040,21 @@ export interface ProposalsListResult {
   readonly items: readonly InboxProposalItem[];
   /** Count of routine updates auto-saved today for the quiet Inbox footer link (`D019` §5, `D020` §2). */
   readonly autoSavedTodayCount?: number;
+}
+
+/** Read-only staging revision probe method for live Inbox auto-refresh (`D005`, `D019`, Sprint 17). */
+export const PROPOSALS_GET_REVISION_METHOD = "proposals.getRevision" as const;
+
+export interface ProposalsGetRevisionParams {
+  readonly workspacePath?: string;
+  readonly scopeMode?: WikiWebScopeMode;
+}
+
+export interface ProposalsGetRevisionResult {
+  readonly workspaceId: string;
+  readonly revision: string;
+  readonly pendingCount: number;
+  readonly latestUpdatedAt: string | null;
 }
 
 export interface ProposalSubmitParams {
@@ -1036,6 +1088,10 @@ export interface ProposalReviewResult {
   /** Optional `D018` / `D020` receipt when approved directly or inline with real 1-click Undo. */
   readonly approveReceipt?: ProposalDirectApproveReceipt;
   readonly changeId?: string;
+  /** Resolution mode actually applied when reviewing a diverged proposal (`WOS-190` / `WOS-191`). */
+  readonly appliedResolution?: ProposalReviewResolution;
+  /** Canonical head SHA-256 of the target document immediately after applying this review. */
+  readonly resultingHeadSha256?: string | null;
 }
 
 export interface LineageGraphNode {
@@ -1137,6 +1193,10 @@ export interface PendingProposalSummary {
   readonly baseContentSha256?: string | null;
   readonly baseFreshness?: ProposalBaseFreshness;
   readonly currentHeadSha256?: string | null;
+  readonly headContentSha256?: string | null;
+  readonly rebaseStatus?: ProposalRebaseStatus;
+  readonly conflictSectionCount?: number;
+  readonly autoMergedSectionCount?: number;
   readonly plainSummary?: string;
   readonly humanBrief?: ProposalHumanBrief;
   /** Optional compact 1-pill + 2-part implication-first brief (`D020` §1). */
@@ -2154,7 +2214,7 @@ export function isSprint15RpcMethod(value: unknown): value is Sprint15RpcMethod 
   );
 }
 
-/** Combined method map covering all 46 live WikiWiz RPCs (`WikiWizRpcMethodMap`). */
+/** Combined method map covering all 47 live WikiWiz RPCs (`WikiWizRpcMethodMap`). */
 export type WikiWizAllRpcMethodMap = WikiWizRpcMethodMap & Sprint15RpcMethodMap;
 export type WikiWizAllRpcMethod = keyof WikiWizAllRpcMethodMap;
 
@@ -2178,6 +2238,10 @@ export interface WikiWizRpcMethodMap extends Sprint15RpcMethodMap {
   "proposals.list": {
     readonly params: ProposalsListParams;
     readonly result: ProposalsListResult;
+  };
+  "proposals.getRevision": {
+    readonly params: ProposalsGetRevisionParams;
+    readonly result: ProposalsGetRevisionResult;
   };
   "proposals.submit": {
     readonly params: ProposalSubmitParams;
@@ -2263,6 +2327,7 @@ export const WIKIWIZ_RPC_METHODS = [
   "nodes.get",
   "atlas.saveNode",
   "proposals.list",
+  PROPOSALS_GET_REVISION_METHOD,
   "proposals.submit",
   "proposals.review",
   "graph.impact",
@@ -2814,7 +2879,8 @@ export const WIKIWIZ_CHECK_CONSTRAINT_KINDS = [
 export type WikiWizCheckConstraintKind = (typeof WIKIWIZ_CHECK_CONSTRAINT_KINDS)[number];
 
 export interface WikiWizCheckToolArgs {
-  readonly paths: readonly string[];
+  readonly paths?: readonly string[];
+  readonly scopes?: readonly string[];
   readonly plan_summary: string;
   readonly changes_summary?: string;
   readonly workspace_path?: string;
@@ -2869,15 +2935,21 @@ export interface WikiWizCheckToolOutput {
 export const WIKIWIZ_CHECK_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
   paths: {
     type: "array",
-    required: true,
     items: { type: "string" },
     description:
-      'One or more workspace-relative file or directory paths planned or modified (e.g. ["packages/runtime/src/index.ts"]).',
+      'Optional workspace-relative file or directory paths planned or modified (e.g. ["packages/runtime/src/index.ts"]). Provide at least one of `paths` or `scopes`.',
+  },
+  scopes: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      'Optional scope selectors to audit before exact file paths are finalized (e.g. ["domain:ui-architecture", "surface:dsh-web-gui", "path:packages/ui/**"]). Provide at least one of `paths` or `scopes`.',
   },
   plan_summary: {
     type: "string",
     required: true,
-    description: "Non-empty concise summary of the intended plan or implementation approach to verify.",
+    description:
+      "Non-empty concise summary of the proposed fix, architecture/UX recommendation, implementation plan, or ticket scope to verify.",
   },
   changes_summary: {
     type: "string",

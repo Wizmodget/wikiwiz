@@ -70,6 +70,39 @@ export const CMDK_VIEW_CSS = `
   }
 }
 
+@media (max-width: 520px) {
+  .ww-cmdk-row[data-cmdk-row-kind="action"] {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 2px;
+    height: auto;
+    min-height: ${CMDK_PASSAGE_ROW_HEIGHT_PX}px;
+    padding: 8px 10px;
+  }
+
+  .ww-cmdk-row[data-cmdk-row-kind="action"] .ww-cmdk-row-title,
+  .ww-cmdk-row[data-cmdk-row-kind="action"] .ww-cmdk-row-hint {
+    flex: 0 0 auto;
+    width: 100%;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .ww-cmdk-row[data-cmdk-row-kind="action"] .ww-cmdk-row-hint {
+    line-height: 1.35;
+  }
+
+  .ww-cmdk-glide {
+    display: none;
+  }
+
+  .ww-cmdk-row[data-active="true"] {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
 .ww-cmdk-search-row {
   display: flex;
   align-items: center;

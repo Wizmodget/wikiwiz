@@ -98,6 +98,24 @@ export function proposalStatusClassName(status: ProposalStatus): string {
 }
 
 /**
+ * True when an accepted/edited-and-accepted Inbox history item has a persisted `recent_changes`
+ * undo timestamp (`WOS-171`). `ProposalStatus` itself stays immutable.
+ */
+export function isProposalUndone(item: InboxProposalItem): boolean {
+  return (
+    (item.proposal.status === "accepted" ||
+      item.proposal.status === "edited-and-accepted") &&
+    typeof item.undoneAt === "string" &&
+    item.undoneAt.length > 0
+  );
+}
+
+/** Quiet localized label for reverted Inbox history items (`WOS-171`). */
+export function formatProposalUndoneLabel(locale = "en"): string {
+  return isChineseLocale(locale) ? "已撤销" : "Undone";
+}
+
+/**
  * Plain-English editorial action label leading each queue card and inspection brief:
  * e.g. *New Landmine*, *Update Specification*, *Supersede Decision*, *Flag for Review*,
  * *Archive Non-Goal*.

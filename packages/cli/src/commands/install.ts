@@ -469,14 +469,31 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+const WIKIWIZ_HOOK_SUBCOMMAND_PATTERN =
+  /(?:packages[/\\]+cli[/\\]+dist[/\\]+index\.js|\bwikiwiz(?:\.(?:c?js|mjs|exe|cmd|bat))?)(?:["'])?\s+(?:hook\s+(?:session-start|pre-tool-use|post-tool-use|stop)|distill)\s+--harness\s+["']?[a-z0-9-]+["']?/iu;
+
+const WIKIWIZ_BINARY_OR_PACKAGE_PATTERN =
+  /(?:^|[\s"'`/\\@])wikiwiz(?:[\s"'`/\\.-]|$)/iu;
+
+/**
+ * `true` when a hook command string (or Cline wrapper script body) belongs to WikiWiz,
+ * independent of whether the checkout/worktree directory name contains `"wikiwiz"`.
+ */
+export function isWikiwizHookCommand(command: string): boolean {
+  return (
+    WIKIWIZ_HOOK_SUBCOMMAND_PATTERN.test(command) ||
+    WIKIWIZ_BINARY_OR_PACKAGE_PATTERN.test(command)
+  );
+}
+
 /** `true` when the entry (or any nested hook command) belongs to a WikiWiz installation. */
-function isWikiwizEntry(entry: unknown): boolean {
+export function isWikiwizEntry(entry: unknown): boolean {
   if (typeof entry !== "object" || entry === null) {
     return false;
   }
   const record = entry as Record<string, unknown>;
   const command = typeof record["command"] === "string" ? record["command"] : "";
-  if (/wikiwiz/iu.test(command)) {
+  if (isWikiwizHookCommand(command)) {
     return true;
   }
   const name = typeof record["name"] === "string" ? record["name"] : "";
@@ -484,7 +501,7 @@ function isWikiwizEntry(entry: unknown): boolean {
     return true;
   }
   const action = asRecord(record["action"]);
-  if (typeof action["command"] === "string" && /wikiwiz/iu.test(action["command"])) {
+  if (typeof action["command"] === "string" && isWikiwizHookCommand(action["command"])) {
     return true;
   }
   const nested = record["hooks"];
@@ -812,7 +829,7 @@ export async function runInstallCommand(
     const pluginJson = {
       name: "wikiwiz",
       displayName: "WikiWiz",
-      version: "1.0.0",
+      version: "1.0.1",
       description:
         "Shared organizational context graph, human Inbox proposal review, and pull-first AI guardrails.",
       logo: "assets/logo.svg",

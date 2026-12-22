@@ -76,6 +76,8 @@ import {
 import { createInboxTranslate, type InboxTranslateFn } from "./messages.js";
 import { ProvenanceRefList } from "./provenance.js";
 import {
+  buildKeepBothFallbackMarkdown,
+  isDuplicateSummaryProse,
   ProposalChangeSummary,
   ProposalComparison,
   ProposalProposedProse,
@@ -655,8 +657,10 @@ interface InlineHunkCardModelProps {
   readonly renderDraftEditor?: (props: WysiwygDraftMarkdownEditorSlotProps) => ReactNode;
   readonly navigation?: WikiWebNavigationActions;
   readonly onSelectNode?: (nodeId: string) => void;
-  /** Rebase handoff target for `Edit against current doc` on stale drafts (`WOS-47`). */
+  /** Rebase handoff target for `Edit & combine` on stale/diverged drafts (`WOS-47`, `WOS-192`). */
   readonly onEditAgainstCurrentDoc?: (handoff: StaleProposalRebaseHandoff) => void;
+  readonly onKeepBoth?: () => void;
+  readonly onDraftCombined?: () => void;
   /** Card DOM ref used by the smooth scroll-to-focused-draft effect (`D010`, `WOS-66`). */
   readonly cardRef?: (element: HTMLElement | null) => void;
   readonly focused: boolean;
@@ -691,6 +695,8 @@ export function InlineHunkCard({
   navigation,
   onSelectNode,
   onEditAgainstCurrentDoc,
+  onKeepBoth,
+  onDraftCombined,
   cardRef,
   focused,
   submitting,
@@ -754,7 +760,28 @@ export function InlineHunkCard({
     briefV2.reasonPill === "conflict" || briefV2.reasonPill === "team-conflict";
 
   /** `stale-base` means the canonical file moved on after this draft was staged (`D007`). */
-  const isStale = item.baseFreshness === "stale-base";
+  const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+  const isStale =
+    item.baseFreshness === "stale-base" ||
+    rebaseStatus === "conflict" ||
+    rebaseStatus === "missing-ancestor";
+  const isMissingAncestor = rebaseStatus === "missing-ancestor";
+  const autoMergedSectionCount =
+    (item as { readonly autoMergedSectionCount?: number }).autoMergedSectionCount ?? 0;
+  const conflictSections =
+    (item as { readonly conflictSections?: readonly unknown[] }).conflictSections ?? [];
+  const rawKeepBoth = (item as { readonly keepBothMarkdown?: string | null }).keepBothMarkdown;
+  const effectiveKeepBothMarkdown =
+    typeof rawKeepBoth === "string" && rawKeepBoth.trim().length > 0
+      ? rawKeepBoth
+      : isStale
+        ? buildKeepBothFallbackMarkdown(beforeMarkdown, proposedMarkdown)
+        : null;
+  const headContentSha256 =
+    (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+    item.currentHeadSha256 ??
+    null;
+  const summaryDuplicatesBody = !isCreate && isDuplicateSummaryProse(briefV2.summary, proposedBody);
 
   const openNode = useCallback(
     (nodeId: string) => {
@@ -801,12 +828,17 @@ export function InlineHunkCard({
     <header className="ww-inline-hunk-head">
       <div className="ww-inline-hunk-head-left">
         <ProposalReasonPillBadge pill={briefV2.reasonPill} t={t} />
+        <span className="ww-inbox-meta-sep" aria-hidden="true">·</span>
         <span className="ww-inline-hunk-source" data-inline-source-attribution="true">
           {sourceLabel}
         </span>
       </div>
+    </header>
+  );
 
-      {phase.kind === "review" ? (
+  const footerElement =
+    phase.kind === "review" ? (
+      <footer className="ww-inline-hunk-footer" data-inline-hunk-footer="true">
         <InlineHunkActions
           isCreate={isCreate}
           stale={isStale}
@@ -816,25 +848,39 @@ export function InlineHunkCard({
           onEdit={onEdit}
           onDismiss={onDismiss}
         />
-      ) : null}
-    </header>
-  );
+        {sourcesDisclosureElement}
+      </footer>
+    ) : null;
 
   const staleBannerElement =
     phase.kind === "review" && isStale ? (
       <ProposalStaleBanner
         t={t}
         submitting={submitting}
+        missingAncestor={isMissingAncestor}
+        autoMergedSectionCount={autoMergedSectionCount}
+        conflictSectionCount={conflictSections.length}
+        keepBothMarkdown={effectiveKeepBothMarkdown}
+        {...(onKeepBoth ? { onKeepBoth } : {})}
+        {...(onDraftCombined ? { onDraftCombined } : {})}
         onDismissOutdated={onDismiss}
         onEditAgainstCurrent={() => {
           if (onEditAgainstCurrentDoc !== undefined) {
-            onEditAgainstCurrentDoc({
+            const handoff: StaleProposalRebaseHandoff & {
+              readonly keepBothMarkdown?: string | null;
+              readonly expectedHeadSha256?: string | null;
+            } = {
               proposalId: proposal.proposalId,
               targetNodeId: proposal.targetNodeId,
               plainSummary: briefV2.summary,
               rationale: proposal.rationale,
               proposedMarkdown,
-            });
+              ...(effectiveKeepBothMarkdown !== null
+                ? { keepBothMarkdown: effectiveKeepBothMarkdown }
+                : {}),
+              ...(headContentSha256 !== null ? { expectedHeadSha256: headContentSha256 } : {}),
+            };
+            onEditAgainstCurrentDoc(handoff);
             return;
           }
           onEdit();
@@ -860,8 +906,6 @@ export function InlineHunkCard({
         <div className="ww-inline-hunk-open-canvas-bar" data-inline-open-canvas-bar="true">
           {headerElement}
           {staleBannerElement}
-          <ProposalChangeSummary briefV2={briefV2} t={t} locale={locale} flat={true} />
-          {sourcesDisclosureElement}
         </div>
       ) : (
         <>
@@ -897,7 +941,17 @@ export function InlineHunkCard({
             </div>
           ) : (
             <>
-              <ProposalChangeSummary briefV2={briefV2} t={t} locale={locale} flat={true}>
+              {!summaryDuplicatesBody ? (
+                <ProposalChangeSummary briefV2={briefV2} t={t} locale={locale} flat={true}>
+                  <InlinePropertyDeltas
+                    beforeMarkdown={beforeMarkdown}
+                    afterMarkdown={proposedMarkdown}
+                    isCreate={false}
+                    {...(catalogIndex !== undefined ? { catalogIndex } : {})}
+                    t={t}
+                  />
+                </ProposalChangeSummary>
+              ) : (
                 <InlinePropertyDeltas
                   beforeMarkdown={beforeMarkdown}
                   afterMarkdown={proposedMarkdown}
@@ -905,8 +959,7 @@ export function InlineHunkCard({
                   {...(catalogIndex !== undefined ? { catalogIndex } : {})}
                   t={t}
                 />
-              </ProposalChangeSummary>
-              {sourcesDisclosureElement}
+              )}
               <ProposalComparison
                 beforeMarkdown={beforeBody}
                 afterMarkdown={proposedBody}
@@ -920,6 +973,8 @@ export function InlineHunkCard({
           )}
         </>
       ) : null}
+
+      {footerElement}
 
       {phase.kind === "edit" ? (
         <InlineHunkEditForm
@@ -1142,6 +1197,11 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
   }, []);
 
   useEffect(() => {
+    // Top-anchored proposals (`sectionAnchorId === null`) sit right below the document `<h1>`;
+    // skipping smooth center-scroll avoids clipping the top half of the `<h1>` under the header.
+    if (sectionAnchorId === null) {
+      return;
+    }
     const focusedId =
       typeof focusedProposalId === "string" ? focusedProposalId.trim() : "";
     if (focusedId.length === 0) {
@@ -1168,7 +1228,7 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
       }
       scrollInlineCardIntoView(findInlineCardElement(targetId, cardElementsRef.current));
     });
-  }, [focusedProposalId, items, phaseOf]);
+  }, [focusedProposalId, items, phaseOf, sectionAnchorId]);
 
   const clearError = useCallback((proposalId: string) => {
     setErrors((current) => {
@@ -1218,13 +1278,15 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
         readonly reason?: string;
         readonly stale?: boolean;
         readonly noteSaved?: boolean;
+        readonly resolution?: "rebased" | "keep-both" | "manual-combine";
+        readonly expectedHeadSha256?: string | null;
       } = {},
     ) => {
       const proposalId = item.proposal.proposalId;
-      const { editedMarkdown, reason, stale = false, noteSaved = false } = options;
+      const { editedMarkdown, reason, stale = false, noteSaved = false, resolution, expectedHeadSha256 } = options;
       // `stale-base`: the canonical file moved on after this draft was staged, so a blind
       // `accept` would replay an outdated snapshot over newer prose (`D007`, `WOS-47`).
-      if (decision === "accept" && item.baseFreshness === "stale-base") {
+      if (decision === "accept" && item.baseFreshness === "stale-base" && resolution !== "keep-both") {
         setError(proposalId, tr("staleProposalBlockedNotice"));
         return;
       }
@@ -1238,6 +1300,8 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
           reviewer: WIKIWEB_INLINE_REVIEWER,
           ...(editedMarkdown !== undefined ? { editedMarkdown } : {}),
           ...(reason !== undefined ? { reason } : {}),
+          ...(resolution !== undefined ? { resolution } : {}),
+          ...(expectedHeadSha256 !== undefined ? { expectedHeadSha256 } : {}),
         };
         const reviewResult = await rpc.reviewProposal({
           ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
@@ -1539,7 +1603,27 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
             submitting={submittingId === proposalId}
             error={errors[proposalId] ?? null}
             onCertify={() => {
-              void runReview(item, "accept");
+              const rs = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+              const isRebased = item.baseFreshness === "rebased" || rs === "auto-rebased";
+              const headSha =
+                (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+                item.currentHeadSha256 ??
+                null;
+              void runReview(
+                item,
+                "accept",
+                isRebased ? { resolution: "rebased", expectedHeadSha256: headSha } : {},
+              );
+            }}
+            onKeepBoth={() => {
+              const headSha =
+                (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+                item.currentHeadSha256 ??
+                null;
+              void runReview(item, "accept", {
+                resolution: "keep-both",
+                expectedHeadSha256: headSha,
+              });
             }}
             onEdit={() => {
               clearError(proposalId);

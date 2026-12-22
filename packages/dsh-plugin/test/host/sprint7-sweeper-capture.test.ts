@@ -267,7 +267,8 @@ describe("prose-clean capture & materiality gate (`D010`)", () => {
       kind: "working-note",
     });
     assert.equal(/Captured live via/iu.test(patched), false);
-    assert.match(patched, /## Captured working note/u);
+    assert.match(patched, /## Notes/u);
+    assert.equal(patched.includes("## Captured working note"), false);
     // Idempotent on already-clean input.
     const clean = stripCaptureProvenanceFooter(current);
     assert.equal(stripCaptureProvenanceFooter(clean), clean);

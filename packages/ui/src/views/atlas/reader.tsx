@@ -414,6 +414,15 @@ export function AtlasReaderPane({
     setCopiedQuote(false);
     setConcisenessDraft(null);
     lastHoveredChipTopRef.current = 8;
+    // Reset stage scroll so newly opened documents always display their `<h1>` cleanly
+    // instead of inheriting a scrolled offset from the previous view or top inline proposal.
+    const articleEl = articleRef.current;
+    if (articleEl && typeof articleEl.closest === "function") {
+      const scrollHost = articleEl.closest(".ww-viewport") as HTMLElement | null;
+      if (scrollHost && typeof scrollHost.scrollTop === "number") {
+        scrollHost.scrollTop = 0;
+      }
+    }
   }, [selectedNodeId, clearHoverTimers]);
 
   // Fetch canonical document

@@ -16,26 +16,36 @@
  *   proposal can never overwrite a target a human edited after the proposal was staged.
  */
 
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 
 import {
   PROPOSAL_OPERATIONS,
   PROPOSAL_PRODUCER_TIERS,
   PROPOSAL_REVIEW_DECISIONS,
+  PROPOSAL_REVIEW_RESOLUTIONS,
   PROPOSAL_STATUSES,
   TWO_TIER_UNDO_QUIET_WINDOW_MS,
   computeProposalBaseFreshness,
   isEpistemicStatus,
   isNodeType,
+  isProposalAdditiveStructuredPatch,
+  isProposalReviewResolution,
+  openStagingStore,
   parseWikiNode,
 } from "@wikiwiz/core";
 import type {
   ApprovalSettingsConfig,
+  ProposalAncestorSource,
   ProposalDirectApproveReceipt,
   ProposalOperation,
   ProposalProducerTier,
+  ProposalRebaseEvaluation,
   ProposalReviewDecision,
   ProposalReviewInput,
+  ProposalReviewResolution,
   ProposalReviewTelemetryEvent,
   ProposalStatus,
   ProposalSubmission,
@@ -46,6 +56,8 @@ import type {
   VaultSnapshot,
   WikiNode,
 } from "@wikiwiz/core";
+
+import { threeWayMergeMarkdownWithInput } from "../merge.js";
 
 import { readApprovalSettings, evaluateApprovalRouting } from "../approvals.js";
 import {
@@ -61,6 +73,8 @@ import type {
   ProposalSubmitParams,
   ProposalSubmitResult,
   ProposalTargetNodeSnapshot,
+  ProposalsGetRevisionParams,
+  ProposalsGetRevisionResult,
   ProposalsListParams,
   ProposalsListResult,
 } from "../contracts.js";
@@ -68,6 +82,7 @@ import { assertNotAborted } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
 import { conflict, notFound, validationError } from "../errors.js";
 import { isExistingUninitializedWorkspaceDir } from "../onboarding.js";
+import { readWorkspaceManifestIdentity } from "../workspace-registry.js";
 import {
   buildProposalBriefV2,
   buildProposalBriefV2ForRecord,
@@ -101,6 +116,7 @@ import {
   validateScopeSelectors,
 } from "./atlas.js";
 import {
+  lookupRecentChangeUndoneAtByProposalIds,
   recordVaultWriteAndQueueBackgroundSync,
   type RecentChangesServiceOptions,
 } from "./recent-changes.js";
@@ -353,6 +369,381 @@ function startOfUtcDayIso(now: Date): string {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
 }
 
+function readCountsByStatus(
+  stagingStore: {
+    countProposalsByStatus?: (filters?: {
+      readonly producerId?: string;
+      readonly modelTier?: ProposalProducerTier;
+      readonly candidateNodeType?: ProposalSubmission["candidateNodeType"];
+      readonly candidateEpistemicStatus?: ProposalSubmission["candidateEpistemicStatus"];
+      readonly targetNodeId?: string;
+    }) => Readonly<Record<ProposalStatus, number>>;
+  },
+  params: ProposalsListParams,
+): Readonly<Record<ProposalStatus, number>> | null {
+  if (typeof stagingStore.countProposalsByStatus !== "function") {
+    return null;
+  }
+  return stagingStore.countProposalsByStatus({
+    ...(params.producerId !== undefined && params.producerId.trim().length > 0
+      ? { producerId: params.producerId.trim() }
+      : {}),
+    ...(params.modelTier !== undefined ? { modelTier: params.modelTier } : {}),
+    ...(params.candidateNodeType !== undefined
+      ? { candidateNodeType: params.candidateNodeType }
+      : {}),
+    ...(params.candidateEpistemicStatus !== undefined
+      ? { candidateEpistemicStatus: params.candidateEpistemicStatus }
+      : {}),
+    ...(params.targetNodeId !== undefined && params.targetNodeId.trim().length > 0
+      ? { targetNodeId: params.targetNodeId.trim() }
+      : {}),
+  });
+}
+
+function readProposalsForStatuses(
+  stagingStore: {
+    listProposals(options?: {
+      readonly status?: ProposalStatus;
+      readonly targetNodeId?: string;
+      readonly limit?: number;
+    }): readonly StagedProposalRecord[];
+  },
+  statuses: ReadonlySet<ProposalStatus> | null,
+  params: ProposalsListParams,
+): readonly StagedProposalRecord[] {
+  const targetNodeId =
+    params.targetNodeId !== undefined && params.targetNodeId.trim().length > 0
+      ? params.targetNodeId.trim()
+      : undefined;
+  if (statuses === null) {
+    const records = stagingStore.listProposals({
+      ...(targetNodeId !== undefined ? { targetNodeId } : {}),
+      limit: MAX_PROPOSAL_LIST_LIMIT,
+    });
+    return records;
+  }
+  const byId = new Map<string, StagedProposalRecord>();
+  for (const status of statuses) {
+    const records = stagingStore.listProposals({
+      status,
+      ...(targetNodeId !== undefined ? { targetNodeId } : {}),
+      limit: MAX_PROPOSAL_LIST_LIMIT,
+    });
+    for (const record of records) {
+      if (!byId.has(record.proposalId)) {
+        byId.set(record.proposalId, record);
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
+export function getProposalsRevision(
+  runtime: WorkspaceRuntime,
+  _params: ProposalsGetRevisionParams,
+  signal?: AbortSignal,
+  options: {
+    readonly getStagingStore?: (stagingDbPath: string) => {
+      getStagingRevision(): {
+        readonly revision: string;
+        readonly pendingCount: number;
+        readonly latestUpdatedAt: string | null;
+      };
+    };
+  } = {},
+): ProposalsGetRevisionResult {
+  assertNotAborted(signal);
+  const vaultRoot = path.resolve(runtime.workspacePath);
+  if (isExistingUninitializedWorkspaceDir(vaultRoot)) {
+    const uninitialized = createUninitializedWorkspaceSummary({ workspacePath: vaultRoot });
+    return {
+      workspaceId: uninitialized.workspaceId,
+      revision: "0:none:empty",
+      pendingCount: 0,
+      latestUpdatedAt: null,
+    };
+  }
+  const identity = readWorkspaceManifestIdentity(vaultRoot);
+  if (identity === null) {
+    const uninitialized = createUninitializedWorkspaceSummary({ workspacePath: vaultRoot });
+    return {
+      workspaceId: uninitialized.workspaceId,
+      revision: "0:none:empty",
+      pendingCount: 0,
+      latestUpdatedAt: null,
+    };
+  }
+  const rel = identity.manifest.storage.stagingStore || ".wikiwiz/staging.sqlite";
+  const stagingDbPath = path.resolve(vaultRoot, rel);
+  const relativeToRoot = path.relative(vaultRoot, stagingDbPath);
+  if (
+    relativeToRoot.length === 0 ||
+    relativeToRoot.startsWith("..") ||
+    path.isAbsolute(relativeToRoot) ||
+    !fs.existsSync(stagingDbPath)
+  ) {
+    return {
+      workspaceId: identity.workspaceId,
+      revision: "0:none:missing",
+      pendingCount: 0,
+      latestUpdatedAt: null,
+    };
+  }
+  if (options.getStagingStore !== undefined) {
+    const rev = options.getStagingStore(stagingDbPath).getStagingRevision();
+    return {
+      workspaceId: identity.workspaceId,
+      revision: rev.revision,
+      pendingCount: rev.pendingCount,
+      latestUpdatedAt: rev.latestUpdatedAt,
+    };
+  }
+  const store = openStagingStore(stagingDbPath);
+  try {
+    const rev = store.getStagingRevision();
+    return {
+      workspaceId: identity.workspaceId,
+      revision: rev.revision,
+      pendingCount: rev.pendingCount,
+      latestUpdatedAt: rev.latestUpdatedAt,
+    };
+  } finally {
+    store.close();
+  }
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+const MAX_GIT_ANCESTOR_COMMITS = 20 as const;
+
+function lookupGitBlobBySha256(
+  workspacePath: string | undefined,
+  relativePath: string,
+  targetSha256: string,
+): string | null {
+  if (!workspacePath) {
+    return null;
+  }
+  try {
+    const logOut = execFileSync(
+      "git",
+      ["-C", workspacePath, "log", `-n`, String(MAX_GIT_ANCESTOR_COMMITS), "--format=%H", "--", relativePath],
+      { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    if (!logOut) {
+      return null;
+    }
+    for (const commitSha of logOut.split(/\r?\n/u)) {
+      const trimmed = commitSha.trim();
+      if (!trimmed) continue;
+      try {
+        const content = execFileSync(
+          "git",
+          ["-C", workspacePath, "show", `${trimmed}:${relativePath}`],
+          { encoding: "utf8", timeout: 3000, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] },
+        );
+        if (sha256Hex(content) === targetSha256) {
+          return content;
+        }
+      } catch {
+        // Blob absent or unreadable in this commit; continue.
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function lookupRecentChangeAncestor(
+  recentChangesStore: RecentChangesStore | undefined,
+  nodeId: string,
+  targetSha256: string,
+): string | null {
+  if (recentChangesStore === undefined || typeof recentChangesStore.listChanges !== "function") {
+    return null;
+  }
+  try {
+    const changes = recentChangesStore.listChanges({ limit: 100 });
+    for (const change of changes) {
+      if (change.nodeId !== nodeId) {
+        continue;
+      }
+      if (typeof change.beforeMarkdown === "string" && sha256Hex(change.beforeMarkdown) === targetSha256) {
+        return change.beforeMarkdown;
+      }
+      if (typeof change.afterMarkdown === "string" && sha256Hex(change.afterMarkdown) === targetSha256) {
+        return change.afterMarkdown;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export interface EvaluateProposalRebaseContext {
+  readonly recentChangesStore?: RecentChangesStore | undefined;
+  readonly workspacePath?: string | undefined;
+}
+
+/**
+ * Resolves the common ancestor Markdown for a diverged proposal in strict priority order
+ * (`D007` Sprint 18 amendment, `WOS-191`):
+ * `proposal.baseMarkdown` -> `recent_changes` receipt -> bounded Git blob -> additive `structuredPatch` -> `none`.
+ */
+export function resolveProposalAncestor(
+  proposal: StagedProposalRecord,
+  context: EvaluateProposalRebaseContext = {},
+): { readonly source: ProposalAncestorSource; readonly markdown: string | null } {
+  if (typeof proposal.baseMarkdown === "string") {
+    return { source: "proposal-base-markdown", markdown: proposal.baseMarkdown };
+  }
+  if (proposal.baseContentSha256 !== null) {
+    const fromReceipt = lookupRecentChangeAncestor(
+      context.recentChangesStore,
+      proposal.targetNodeId,
+      proposal.baseContentSha256,
+    );
+    if (fromReceipt !== null) {
+      return { source: "recent-changes-receipt", markdown: fromReceipt };
+    }
+    const fromGit = lookupGitBlobBySha256(
+      context.workspacePath,
+      proposal.targetRelativePath,
+      proposal.baseContentSha256,
+    );
+    if (fromGit !== null) {
+      return { source: "git-blob", markdown: fromGit };
+    }
+  }
+  if (isProposalAdditiveStructuredPatch(proposal.structuredPatch)) {
+    return { source: "structured-patch", markdown: null };
+  }
+  return { source: "none", markdown: null };
+}
+
+/**
+ * Evaluates a staged proposal against the current canonical document head (`D007` Sprint 18
+ * amendment, `WOS-191`). Cleanly composable sibling/append/disjoint edits return
+ * `rebaseStatus: "auto-rebased"` and `baseFreshness: "rebased"` while true overlaps and
+ * missing-ancestor drafts return `"stale-base"` with a non-destructive `keepBothMarkdown`.
+ */
+export function evaluateProposalRebase(
+  proposal: StagedProposalRecord,
+  currentTarget: WikiNode | null,
+  context: EvaluateProposalRebaseContext = {},
+): ProposalRebaseEvaluation {
+  const headContentSha256 = currentTarget?.provenance.contentSha256 ?? null;
+
+  if (proposal.operation === "create-node") {
+    const hasCollision = currentTarget !== null;
+    const rebaseStatus = hasCollision ? "conflict" : "up-to-date";
+    return {
+      baseFreshness: computeProposalBaseFreshness({
+        operation: proposal.operation,
+        baseContentSha256: proposal.baseContentSha256,
+        currentHeadSha256: headContentSha256,
+        rebaseStatus,
+      }),
+      rebaseStatus,
+      ancestorSource: "none",
+      headContentSha256,
+      rebasedMarkdown: null,
+      keepBothMarkdown: null,
+      conflictSections: [],
+      autoMergedSectionCount: 0,
+      frontmatterConflict: false,
+    };
+  }
+
+  if (currentTarget === null) {
+    return {
+      baseFreshness: "stale-base",
+      rebaseStatus: "missing-ancestor",
+      ancestorSource: "none",
+      headContentSha256: null,
+      rebasedMarkdown: null,
+      keepBothMarkdown: null,
+      conflictSections: [],
+      autoMergedSectionCount: 0,
+      frontmatterConflict: false,
+    };
+  }
+
+  if (proposal.baseContentSha256 === null || headContentSha256 === proposal.baseContentSha256) {
+    return {
+      baseFreshness: "fresh",
+      rebaseStatus: "up-to-date",
+      ancestorSource:
+        typeof proposal.baseMarkdown === "string" ? "proposal-base-markdown" : "none",
+      headContentSha256,
+      rebasedMarkdown: null,
+      keepBothMarkdown: null,
+      conflictSections: [],
+      autoMergedSectionCount: 0,
+      frontmatterConflict: false,
+    };
+  }
+
+  const ancestor = resolveProposalAncestor(proposal, context);
+  const merge = threeWayMergeMarkdownWithInput({
+    baseMarkdown: ancestor.markdown,
+    currentMarkdown: currentTarget.rawMarkdown,
+    proposedMarkdown: proposal.proposedMarkdown,
+    structuredPatch: proposal.structuredPatch,
+  });
+
+  if (ancestor.source === "none") {
+    return {
+      baseFreshness: "stale-base",
+      rebaseStatus: "missing-ancestor",
+      ancestorSource: "none",
+      headContentSha256,
+      rebasedMarkdown: null,
+      keepBothMarkdown: merge.keepBothMarkdown ?? merge.mergedMarkdown,
+      conflictSections: merge.conflictingSections,
+      autoMergedSectionCount: merge.autoMergedSectionCount,
+      frontmatterConflict: merge.frontmatterConflict,
+      ...(merge.conflictingFrontmatterKeys !== undefined
+        ? { conflictingFrontmatterKeys: merge.conflictingFrontmatterKeys }
+        : {}),
+    };
+  }
+
+  if (merge.clean) {
+    return {
+      baseFreshness: "rebased",
+      rebaseStatus: "auto-rebased",
+      ancestorSource: ancestor.source,
+      headContentSha256,
+      rebasedMarkdown: merge.mergedMarkdown,
+      keepBothMarkdown: null,
+      conflictSections: [],
+      autoMergedSectionCount: merge.autoMergedSectionCount,
+      frontmatterConflict: false,
+    };
+  }
+
+  return {
+    baseFreshness: "stale-base",
+    rebaseStatus: "conflict",
+    ancestorSource: ancestor.source,
+    headContentSha256,
+    rebasedMarkdown: null,
+    keepBothMarkdown: merge.keepBothMarkdown ?? merge.mergedMarkdown,
+    conflictSections: merge.conflictingSections,
+    autoMergedSectionCount: merge.autoMergedSectionCount,
+    frontmatterConflict: merge.frontmatterConflict,
+    ...(merge.conflictingFrontmatterKeys !== undefined
+      ? { conflictingFrontmatterKeys: merge.conflictingFrontmatterKeys }
+      : {}),
+  };
+}
+
 export function listProposals(
   runtime: WorkspaceRuntime,
   params: ProposalsListParams,
@@ -374,23 +765,63 @@ export function listProposals(
   const prepared = runtime.prepare(signal);
   assertNotAborted(signal);
 
-  const scopedRecords = readAllProposals(prepared.stagingStore).filter((record) =>
-    matchesInboxFilters(record, params),
-  );
-  // Counts summarize the whole filtered queue (ignoring the status facet) so the filter bar can
-  // advertise every status a reviewer can switch to.
-  const countsByStatus = countByStatus(scopedRecords);
-  const pageRecords = scopedRecords
-    .filter((record) => statuses === null || statuses.has(record.status))
-    .sort(compareProposalOrder)
-    .slice(0, limit);
+  const sqlCounts = readCountsByStatus(prepared.stagingStore, params);
+  let countsByStatus: Readonly<Record<ProposalStatus, number>>;
+  let candidateRecords: readonly StagedProposalRecord[];
+  if (sqlCounts !== null) {
+    // Fast path: SQL `GROUP BY` computes all 5 status counts without hydrating historical blobs,
+    // and we fetch only the requested `statuses` rows (e.g. `["pending"]` for Inbox).
+    countsByStatus = sqlCounts;
+    candidateRecords = readProposalsForStatuses(prepared.stagingStore, statuses, params).filter(
+      (record) => matchesInboxFilters(record, params),
+    );
+  } else {
+    const scopedRecords = readAllProposals(prepared.stagingStore).filter((record) =>
+      matchesInboxFilters(record, params),
+    );
+    countsByStatus = countByStatus(scopedRecords);
+    candidateRecords = scopedRecords.filter(
+      (record) => statuses === null || statuses.has(record.status),
+    );
+  }
+  const pageRecords = [...candidateRecords].sort(compareProposalOrder).slice(0, limit);
+  const acceptedForUndoneJoin = pageRecords
+    .filter(
+      (record) => record.status === "accepted" || record.status === "edited-and-accepted",
+    )
+    .map((record) => ({
+      proposalId: record.proposalId,
+      targetNodeId: record.targetNodeId,
+    }));
+  const undoneAtByProposalId =
+    acceptedForUndoneJoin.length > 0
+      ? lookupRecentChangeUndoneAtByProposalIds(
+          prepared.stagingStore.database,
+          options.recentChangesStore,
+          acceptedForUndoneJoin,
+        )
+      : new Map<string, string | null>();
   const nodesById = targetNodeById(prepared.snapshot);
   const nowIso = (options.now?.() ?? new Date()).toISOString();
   const items: readonly InboxProposalItem[] = pageRecords.map((proposal) => {
+    const isAcceptedHistory =
+      proposal.status === "accepted" || proposal.status === "edited-and-accepted";
     const target = nodesById.get(proposal.targetNodeId) ?? null;
     const currentHeadSha256 = target?.provenance.contentSha256 ?? null;
     // Legacy pre-`D010` drafts are healed on the wire copy only (`capture_prose_forbids_tool_tags`).
     const wireProposal = sanitizeStagedProposalProse(proposal);
+    const rebaseEval = evaluateProposalRebase(wireProposal, target, {
+      recentChangesStore: options.recentChangesStore,
+      workspacePath: runtime.workspacePath,
+    });
+    const effectiveProposedMarkdown =
+      rebaseEval.rebaseStatus === "auto-rebased" && rebaseEval.rebasedMarkdown !== null
+        ? rebaseEval.rebasedMarkdown
+        : wireProposal.proposedMarkdown;
+    const diffProposal: StagedProposalRecord =
+      effectiveProposedMarkdown === wireProposal.proposedMarkdown
+        ? wireProposal
+        : { ...wireProposal, proposedMarkdown: effectiveProposedMarkdown };
     const inboundEdges = prepared.indexStore.getInboundEdges(wireProposal.targetNodeId);
     const inboundLinkedTitles: string[] = [];
     const seenInbound = new Set<string>();
@@ -408,22 +839,35 @@ export function listProposals(
     const supersededTitle = wireProposal.supersedesNodeId
       ? (nodesById.get(wireProposal.supersedesNodeId)?.title ?? wireProposal.supersedesNodeId)
       : null;
-    const briefV2 = buildProposalBriefV2ForRecord(wireProposal, target, {
+    const briefV2 = buildProposalBriefV2ForRecord(diffProposal, target, {
       inboundLinkedTitles,
       inboundLinkedCount: inboundLinkedTitles.length,
       supersededTitle,
       nowIso,
+      ...(rebaseEval.autoMergedSectionCount > 0
+        ? { autoMergedSectionCount: rebaseEval.autoMergedSectionCount }
+        : {}),
     });
     const groupKey = wireProposal.groupKey ?? wireProposal.targetNodeId;
     return {
       proposal: { ...wireProposal, briefV2, groupKey },
       currentTargetNode: target === null ? null : toTargetNodeSnapshot(target),
-      baseFreshness: computeProposalBaseFreshness({
-        operation: proposal.operation,
-        baseContentSha256: proposal.baseContentSha256,
-        currentHeadSha256,
-      }),
+      baseFreshness: rebaseEval.baseFreshness,
       currentHeadSha256,
+      headContentSha256: rebaseEval.headContentSha256,
+      rebaseStatus: rebaseEval.rebaseStatus,
+      ancestorSource: rebaseEval.ancestorSource,
+      rebasedMarkdown: rebaseEval.rebasedMarkdown,
+      keepBothMarkdown: rebaseEval.keepBothMarkdown,
+      conflictSections: rebaseEval.conflictSections,
+      autoMergedSectionCount: rebaseEval.autoMergedSectionCount,
+      frontmatterConflict: rebaseEval.frontmatterConflict,
+      ...(rebaseEval.conflictingFrontmatterKeys !== undefined
+        ? { conflictingFrontmatterKeys: rebaseEval.conflictingFrontmatterKeys }
+        : {}),
+      ...(isAcceptedHistory
+        ? { undoneAt: undoneAtByProposalId.get(proposal.proposalId) ?? null }
+        : {}),
       plainSummary: buildProposalPlainSummary({
         operation: wireProposal.operation,
         candidateNodeType: wireProposal.candidateNodeType,
@@ -431,11 +875,11 @@ export function listProposals(
         targetNodeId: wireProposal.targetNodeId,
         ...(target !== null ? { targetTitle: target.title } : {}),
         rationale: wireProposal.rationale,
-        proposedMarkdown: wireProposal.proposedMarkdown,
+        proposedMarkdown: effectiveProposedMarkdown,
         currentMarkdown: target?.rawMarkdown ?? null,
       }),
       // `D010`: keep `humanBrief` for backwards-compatible callers while `briefV2` powers D020.
-      humanBrief: buildProposalHumanBriefForRecord(wireProposal, target),
+      humanBrief: buildProposalHumanBriefForRecord(diffProposal, target),
       briefV2,
       groupKey,
       ...(wireProposal.userDirectedQuote !== undefined
@@ -636,6 +1080,7 @@ function normalizeProposalSubmission(
     candidateEpistemicStatus: rawSubmission.candidateEpistemicStatus,
     targetRelativePath: target.relativePath,
     ...(baseContentSha256 !== undefined ? { baseContentSha256 } : {}),
+    ...(rawSubmission.baseMarkdown !== undefined ? { baseMarkdown: rawSubmission.baseMarkdown } : {}),
     proposedMarkdown: rawSubmission.proposedMarkdown,
     ...(rawSubmission.structuredPatch !== undefined && rawSubmission.structuredPatch !== null
       ? { structuredPatch: rawSubmission.structuredPatch }
@@ -760,8 +1205,16 @@ export function submitProposal(
       approvalCategory: routing.category,
     });
 
-    const staged = prepared.stagingStore.submitProposal({
+    const persistedBaseMarkdown =
+    submission.baseMarkdown !== undefined
+      ? submission.baseMarkdown
+      : existingById !== null && submission.operation !== "create-node"
+        ? existingById.rawMarkdown
+        : null;
+
+  const staged = prepared.stagingStore.submitProposal({
       ...submission,
+      ...(persistedBaseMarkdown !== null ? { baseMarkdown: persistedBaseMarkdown } : {}),
       proposedMarkdown: cleanedMarkdown,
       routingTier: "auto-saved",
       approvalCategory: routing.category,
@@ -829,8 +1282,16 @@ export function submitProposal(
     };
   }
 
+  const persistedBaseMarkdown =
+    submission.baseMarkdown !== undefined
+      ? submission.baseMarkdown
+      : existingById !== null && submission.operation !== "create-node"
+        ? existingById.rawMarkdown
+        : null;
+
   const staged = prepared.stagingStore.submitProposal({
     ...submission,
+    ...(persistedBaseMarkdown !== null ? { baseMarkdown: persistedBaseMarkdown } : {}),
     routingTier: "inbox",
     approvalCategory: routing.category,
     ...(routing.transcriptVerified !== undefined
@@ -882,6 +1343,29 @@ function validateReviewInput(review: ProposalReviewInput): {
   }
   if (review.appliedCommitSha !== undefined && typeof review.appliedCommitSha !== "string") {
     throw validationError("appliedCommitSha must be a string when provided.");
+  }
+  if (review.expectedHeadSha256 !== undefined && review.expectedHeadSha256 !== null) {
+    if (
+      typeof review.expectedHeadSha256 !== "string" ||
+      !/^[0-9a-f]{64}$/iu.test(review.expectedHeadSha256)
+    ) {
+      throw validationError(
+        "expectedHeadSha256 must be a 64-character SHA-256 hex string when provided.",
+      );
+    }
+  }
+  if (review.resolution !== undefined) {
+    if (!isProposalReviewResolution(review.resolution)) {
+      throw validationError(
+        `review resolution is not supported: ${String(review.resolution)} (expected one of ${PROPOSAL_REVIEW_RESOLUTIONS.join(", ")})`,
+      );
+    }
+    if (review.decision === "reject") {
+      throw validationError("reject decision cannot specify a merge resolution.");
+    }
+    if (review.resolution === "manual-combine" && review.decision !== "edit-and-ratify") {
+      throw validationError("manual-combine resolution requires decision 'edit-and-ratify'.");
+    }
   }
   return { proposalId, reviewer, reason: reason.length > 0 ? reason : null };
 }
@@ -1084,19 +1568,95 @@ export function reviewProposal(
 
   const existingById = findSnapshotNode(prepared.snapshot, proposal.targetNodeId);
   const existingByPath = findSnapshotNodeByPath(prepared.snapshot, target.relativePath);
-  assertReviewTargets(proposal, existingById, existingByPath, target);
+  if (existingByPath !== null && existingByPath.id !== proposal.targetNodeId) {
+    throw conflict(
+      `Target path "${target.relativePath}" is already occupied by node "${existingByPath.id}".`,
+      {
+        proposalId: proposal.proposalId,
+        targetNodeId: proposal.targetNodeId,
+        occupiedBy: existingByPath.id,
+      },
+    );
+  }
+  if (proposal.operation === "create-node") {
+    assertCreateTargetIsFree(existingByPath, existingById);
+  }
+
+  // Atomic CAS check against `expectedHeadSha256` when supplied by preview (`WOS-191`).
+  const currentHeadSha256 = existingById?.provenance.contentSha256 ?? null;
+  if (
+    review.expectedHeadSha256 !== undefined &&
+    review.expectedHeadSha256 !== null &&
+    currentHeadSha256 !== review.expectedHeadSha256
+  ) {
+    throw conflict(
+      "The target document changed again since your preview (expectedHeadSha256 mismatch); reload before saving.",
+      {
+        proposalId: proposal.proposalId,
+        targetNodeId: proposal.targetNodeId,
+        expectedHeadSha256: review.expectedHeadSha256,
+        actualHeadSha256: currentHeadSha256,
+      },
+    );
+  }
+
+  let effectiveMarkdown = markdown;
+  let appliedResolution: ProposalReviewResolution | undefined;
+  const targetDiverged =
+    proposal.baseContentSha256 !== null &&
+    existingById !== null &&
+    currentHeadSha256 !== proposal.baseContentSha256;
+
+  if (targetDiverged) {
+    const rebaseEval = evaluateProposalRebase(proposal, existingById, {
+      recentChangesStore: options.recentChangesStore,
+      workspacePath: runtime.workspacePath,
+    });
+    if (review.decision === "edit-and-ratify") {
+      if (review.expectedHeadSha256 === undefined || review.expectedHeadSha256 === null) {
+        assertReviewTargets(proposal, existingById, existingByPath, target);
+      }
+      effectiveMarkdown = markdown;
+      appliedResolution = review.resolution ?? "manual-combine";
+    } else if (review.resolution === "keep-both") {
+      if (rebaseEval.keepBothMarkdown === null && rebaseEval.rebasedMarkdown === null) {
+        assertReviewTargets(proposal, existingById, existingByPath, target);
+      }
+      effectiveMarkdown = stripCaptureProvenanceFooter(
+        rebaseEval.keepBothMarkdown ?? rebaseEval.rebasedMarkdown ?? markdown,
+      );
+      appliedResolution = "keep-both";
+    } else if (rebaseEval.rebaseStatus === "auto-rebased" && rebaseEval.rebasedMarkdown !== null) {
+      effectiveMarkdown = stripCaptureProvenanceFooter(rebaseEval.rebasedMarkdown);
+      appliedResolution = "rebased";
+    } else {
+      assertReviewTargets(proposal, existingById, existingByPath, target);
+    }
+  } else {
+    assertReviewTargets(proposal, existingById, existingByPath, target);
+  }
+
+  const effectiveRatified =
+    effectiveMarkdown === markdown
+      ? ratified
+      : parseCandidateNodeMarkdown(effectiveMarkdown, target, prepared.snapshot.manifest);
 
   const beforeMarkdown = existingById?.rawMarkdown ?? readVaultMarkdown(target);
   const summaryText =
     proposal.summary?.trim() ||
-    buildProposalBriefV2ForRecord(proposal, existingById).summary;
+    buildProposalBriefV2ForRecord(
+      effectiveMarkdown === proposal.proposedMarkdown
+        ? proposal
+        : { ...proposal, proposedMarkdown: effectiveMarkdown },
+      existingById,
+    ).summary;
 
   assertNotAborted(signal);
   // `auto_saved_receipts_persist_before_markdown: true`: persist receipt BEFORE writing disk Markdown
   // and enqueue into `QuietBackgroundCommitQueue` (`D018` §4.2, `D019` §1).
   const reviewReceipt = recordVaultWriteAndQueueBackgroundSync({
     workspacePath: runtime.workspacePath,
-    markdown,
+    markdown: effectiveMarkdown,
     receipt: {
       nodeId: proposal.targetNodeId,
       targetRelativePath: target.relativePath,
@@ -1105,7 +1665,7 @@ export function reviewProposal(
       summary: summaryText,
       gitCommitSha: null,
       origin: "inbox-approved",
-      nodeTitle: ratified.title,
+      nodeTitle: effectiveRatified.title,
       userDirectedQuote: proposal.userDirectedQuote ?? null,
       transcriptVerified: proposal.transcriptVerified ?? null,
       proposalId: proposal.proposalId,
@@ -1114,7 +1674,7 @@ export function reviewProposal(
       ? { options: options.recentChangesOptions }
       : {}),
   });
-  if (readVaultMarkdown(target) !== markdown) {
+  if (readVaultMarkdown(target) !== effectiveMarkdown) {
     throw validationError(
       "Ratified Markdown read-back differs from the accepted content; check the vault filesystem.",
       { proposalId: proposal.proposalId, targetRelativePath: target.relativePath },
@@ -1128,7 +1688,7 @@ export function reviewProposal(
     runtime,
     prepared.snapshot,
     proposal,
-    ratified,
+    effectiveRatified,
     options.recentChangesStore,
     options.recentChangesOptions,
   );
@@ -1144,7 +1704,7 @@ export function reviewProposal(
 
   const editDistanceChars =
     review.decision === "edit-and-ratify"
-      ? computeEditDistanceChars(proposal.proposedMarkdown, markdown)
+      ? computeEditDistanceChars(proposal.proposedMarkdown, effectiveMarkdown)
       : 0;
 
   // `D015` `storage.ratification_commit_mode`: `manual` (default) leaves the ratified Markdown
@@ -1171,8 +1731,10 @@ export function reviewProposal(
     decision: review.decision,
     reviewer,
     ...(reason !== null ? { reason } : {}),
-    ...(review.decision === "edit-and-ratify" ? { editedMarkdown: markdown } : {}),
+    ...(review.decision === "edit-and-ratify" ? { editedMarkdown: effectiveMarkdown } : {}),
     ...(appliedCommitSha !== undefined ? { appliedCommitSha } : {}),
+    ...(review.expectedHeadSha256 !== undefined ? { expectedHeadSha256: review.expectedHeadSha256 } : {}),
+    ...(appliedResolution !== undefined ? { resolution: appliedResolution } : {}),
   });
   const telemetryEvent = recordReviewTelemetry(
     prepared.telemetryStore,
@@ -1200,10 +1762,10 @@ export function reviewProposal(
         category: proposal.approvalCategory ?? null,
         summary: summaryText,
         beforeMarkdown,
-        afterMarkdown: markdown,
+        afterMarkdown: effectiveMarkdown,
         gitCommitSha: appliedCommitSha ?? null,
         origin: "inbox-approved",
-        nodeTitle: ratified.title,
+        nodeTitle: effectiveRatified.title,
         userDirectedQuote: proposal.userDirectedQuote ?? null,
         transcriptVerified: proposal.transcriptVerified ?? null,
         proposalId: proposal.proposalId,
@@ -1228,6 +1790,8 @@ export function reviewProposal(
     indexSummary: after.indexSummary,
     ...(approveReceipt !== undefined ? { approveReceipt } : {}),
     ...(changeId !== undefined ? { changeId } : {}),
+    ...(appliedResolution !== undefined ? { appliedResolution } : {}),
+    resultingHeadSha256: applied.provenance.contentSha256,
   };
 }
 

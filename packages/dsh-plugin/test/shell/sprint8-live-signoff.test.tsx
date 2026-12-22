@@ -656,7 +656,17 @@ describe("Sprint 8 Final Sign-Off: Clean-Room Brownfield Onboarding, Approval Di
       );
       assert.ok(shell.findByAttr("data-home-onboarding", "true"), "Home onboarding card must mount");
       const titleEl = shell.findByAttr("data-home-onboarding-title", "true");
-      assert.ok(shell.textContent(titleEl).includes("Set up WikiWiz for Northstar Checkout"));
+      assert.ok(shell.textContent(titleEl).includes("Set up Northstar Checkout"));
+
+      // Step 1 shows explicit two-mode storage radio before advancing to Step 2.
+      const inRepoCheck = shell.findByAttr("data-onboarding-storage-mode", "in-repo");
+      assert.ok(inRepoCheck, "Explicit two-mode storage radio must render on Step 1");
+
+      // Advance to Step 2 to inspect disclosed model and discovered source chips.
+      const continueForInspect = shell.findByAttr("data-home-onboarding-action", "continue-step-2");
+      assert.ok(continueForInspect, "Continue button must render on Step 1");
+      continueForInspect.props.onClick();
+      await settleAsync(shell, 10);
 
       const modelEl = shell.findByAttr("data-home-onboarding-model", "model");
       assert.ok(
@@ -675,7 +685,12 @@ describe("Sprint 8 Final Sign-Off: Clean-Room Brownfield Onboarding, Approval Di
       );
       assert.equal(fs.existsSync(path.join(brownfield.root, ".wikiwiz")), false);
 
-      // Verify zh localization of the onboarding card.
+      // Go back to Step 1 and verify zh localization of the onboarding card.
+      const backBtn = shell.findByAttr("data-home-onboarding-action", "back-to-storage");
+      assert.ok(backBtn);
+      backBtn.props.onClick();
+      await settleAsync(shell, 10);
+
       shell.rerender({
         rpcClient: harness.rpcClient,
         useLocale: (sel) => sel({ active: "zh-CN", locales: [], revision: 1 }),
@@ -684,7 +699,7 @@ describe("Sprint 8 Final Sign-Off: Clean-Room Brownfield Onboarding, Approval Di
       assert.ok(
         shell
           .textContent(shell.findByAttr("data-home-onboarding-title", "true"))
-          .includes("为 Northstar Checkout 设置 WikiWiz"),
+          .includes("设置 Northstar Checkout"),
       );
       shell.rerender({ rpcClient: harness.rpcClient });
       await settleAsync(shell, 30);
@@ -703,10 +718,14 @@ describe("Sprint 8 Final Sign-Off: Clean-Room Brownfield Onboarding, Approval Di
         false,
       );
 
-      // 3. Select explicit in-repo storage (`D018`/`D022`) and click "✦ Generate starter knowledge base" (`starter-pack` mode).
+      // 3. Select explicit in-repo storage (`D018`/`D022`), continue to Step 2, and click starter-pack.
       const inRepoBtn = shell.findByAttr("data-onboarding-storage-mode", "in-repo");
       assert.ok(inRepoBtn, "Explicit two-mode storage radio must render");
       inRepoBtn.props.onClick();
+      await settleAsync(shell, 10);
+      const continueBtn = shell.findByAttr("data-home-onboarding-action", "continue-step-2");
+      assert.ok(continueBtn);
+      continueBtn.props.onClick();
       await settleAsync(shell, 10);
       const starterBtn = shell.findByAttr("data-home-onboarding-action", "starter-pack");
       assert.ok(starterBtn, "Starter-pack button must exist");

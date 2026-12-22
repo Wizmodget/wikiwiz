@@ -204,6 +204,24 @@ Sidecar files remain gitignored across all worktrees and rebuild deterministical
 `,
     ],
     [
+      "wiki/decisions/D002-sidecar-index-rebuild.md",
+      `---
+id: D002-sidecar-index-rebuild
+type: decision
+status: ratified-decision
+nav_title: "D002 · Disposable index rebuild"
+topic: "Ontology & storage"
+owners: [john]
+scopes:
+  - domain:storage-architecture
+---
+
+# D002: Disposable Index Rebuild
+
+Derived SQLite sidecars can always be deleted and rebuilt from canonical Markdown.
+`,
+    ],
+    [
       "wiki/decisions/D007-pull-first.md",
       `---
 id: D007-pull-first
@@ -219,6 +237,24 @@ scopes:
 # D007: Pull-First Context
 
 Agents pull concise context on demand.
+`,
+    ],
+    [
+      "wiki/decisions/D008-guardrail-overlay.md",
+      `---
+id: D008-guardrail-overlay
+type: decision
+status: ratified-decision
+nav_title: "D008 · Live overlay & tool gate"
+topic: "Core engine"
+owners: [john]
+scopes:
+  - domain:context-compiler
+---
+
+# D008: Live Overlay
+
+Worktrees unify onto the primary vault sidecars.
 `,
     ],
     [
@@ -238,6 +274,25 @@ scopes:
 # Spec: Context Compiler
 
 Deterministic budget-bounded context packs.
+`,
+    ],
+    [
+      "wiki/architecture/arch-runtime-engine.md",
+      `---
+id: arch-runtime-engine
+type: architecture
+status: active-truth
+delivery: shipped
+nav_title: "Runtime engine"
+topic: "Core engine"
+owners: [john]
+scopes:
+  - domain:context-compiler
+---
+
+# Architecture: Runtime Engine
+
+Host-neutral workspace runtime and storage layer.
 `,
     ],
     [

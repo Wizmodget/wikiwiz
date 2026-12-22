@@ -8,7 +8,7 @@
  * - Latest `MetabolismRunRecord` + Harvester schedule metadata for the 1-line spine footer.
  */
 
-import { computeProposalBaseFreshness, parseScopeSelector } from "@wikiwiz/core";
+import { parseScopeSelector } from "@wikiwiz/core";
 import type {
   ContextMissRecord,
   ProposalReviewTelemetryEvent,
@@ -17,6 +17,8 @@ import type {
   VaultSnapshot,
   WikiNode,
 } from "@wikiwiz/core";
+
+import { evaluateProposalRebase } from "./proposals.js";
 
 import {
   buildProposalPlainSummary,
@@ -161,6 +163,7 @@ function extractLeadingH1Title(markdown: string): string | null {
 function buildPendingProposalSummary(
   proposal: StagedProposalRecord,
   nodesById: ReadonlyMap<string, WikiNode>,
+  workspacePath: string,
 ): PendingProposalSummary {
   const existing = nodesById.get(proposal.targetNodeId);
   const targetTitle = existing
@@ -168,7 +171,15 @@ function buildPendingProposalSummary(
     : (extractLeadingH1Title(proposal.proposedMarkdown) ??
       humanizeSlugFallback(proposal.targetNodeId));
 
-  const currentHeadSha256 = existing?.provenance.contentSha256 ?? null;
+  const rebaseEval = evaluateProposalRebase(proposal, existing ?? null, { workspacePath });
+  const effectiveProposedMarkdown =
+    rebaseEval.rebaseStatus === "auto-rebased" && rebaseEval.rebasedMarkdown !== null
+      ? rebaseEval.rebasedMarkdown
+      : proposal.proposedMarkdown;
+  const diffProposal: StagedProposalRecord =
+    effectiveProposedMarkdown === proposal.proposedMarkdown
+      ? proposal
+      : { ...proposal, proposedMarkdown: effectiveProposedMarkdown };
   return {
     proposalId: proposal.proposalId,
     operation: proposal.operation,
@@ -188,12 +199,12 @@ function buildPendingProposalSummary(
     createdAt: proposal.createdAt,
     updatedAt: proposal.updatedAt,
     baseContentSha256: proposal.baseContentSha256,
-    baseFreshness: computeProposalBaseFreshness({
-      operation: proposal.operation,
-      baseContentSha256: proposal.baseContentSha256,
-      currentHeadSha256,
-    }),
-    currentHeadSha256,
+    baseFreshness: rebaseEval.baseFreshness,
+    currentHeadSha256: rebaseEval.headContentSha256,
+    headContentSha256: rebaseEval.headContentSha256,
+    rebaseStatus: rebaseEval.rebaseStatus,
+    conflictSectionCount: rebaseEval.conflictSections.length,
+    autoMergedSectionCount: rebaseEval.autoMergedSectionCount,
     plainSummary: buildProposalPlainSummary({
       operation: proposal.operation,
       candidateNodeType: proposal.candidateNodeType,
@@ -201,11 +212,11 @@ function buildPendingProposalSummary(
       targetNodeId: proposal.targetNodeId,
       targetTitle,
       rationale: stripCaptureProvenanceFooter(proposal.rationale),
-      proposedMarkdown: proposal.proposedMarkdown,
+      proposedMarkdown: effectiveProposedMarkdown,
       currentMarkdown: existing?.rawMarkdown ?? null,
     }),
     // `D010`: the Inbox feed renders the same uncut 4-part brief as the full Inbox list.
-    humanBrief: buildProposalHumanBriefForRecord(proposal, existing ?? null),
+    humanBrief: buildProposalHumanBriefForRecord(diffProposal, existing ?? null),
   };
 }
 
@@ -482,7 +493,7 @@ export function telemetryCatchUp(
   );
 
   const pendingProposals = rawPending.map((proposal) =>
-    buildPendingProposalSummary(proposal, nodesById),
+    buildPendingProposalSummary(proposal, nodesById, runtime.workspacePath),
   );
 
   const pendingTargetNodeIds = [

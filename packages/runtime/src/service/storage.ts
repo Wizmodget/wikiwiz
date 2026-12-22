@@ -13,7 +13,7 @@
  * Git repositories.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -27,10 +27,17 @@ import {
   openStagingStore,
   parseWikiNode,
   parseWorkspaceManifest,
-  parseYamlDocument,
   serializeWorkspaceManifest,
   TWO_TIER_UNDO_QUIET_WINDOW_MS,
 } from "@wikiwiz/core";
+import {
+  threeWayMergeMarkdown,
+  type MarkdownConflictSection,
+  type ThreeWayMergeResult,
+} from "../merge.js";
+
+export { threeWayMergeMarkdown };
+export type { MarkdownConflictSection, ThreeWayMergeResult };
 import type {
   InRepoHistoryMode,
   NodeType,
@@ -152,6 +159,69 @@ function tryGit(
     return out.length > 0 ? out : null;
   } catch {
     return null;
+  }
+}
+
+function runGitAsync(
+  cwd: string,
+  args: readonly string[],
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      ["-C", cwd, ...args],
+      {
+        encoding: "utf8",
+        timeout: GIT_SYNC_TIMEOUT_MS,
+        maxBuffer: 32 * 1024 * 1024,
+        windowsHide: true,
+        ...(env !== undefined ? { env: { ...process.env, ...env } } : {}),
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          reject(error);
+          return;
+        }
+        resolve(stdout.trim());
+      },
+    );
+  });
+}
+
+async function tryGitAsync(
+  cwd: string,
+  args: readonly string[],
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<string | null> {
+  try {
+    const out = await runGitAsync(cwd, args, env);
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Per-vault async serialization mutex so background pulls never race concurrent syncs. */
+const vaultSyncLocks = new Map<string, Promise<void>>();
+
+async function withVaultSyncLock<T>(vaultRoot: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(vaultRoot);
+  const previous = vaultSyncLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  vaultSyncLocks.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (vaultSyncLocks.get(key) === chained) {
+      vaultSyncLocks.delete(key);
+    }
   }
 }
 
@@ -503,377 +573,9 @@ export function matchProjectInAddressBook(
 }
 
 // ---------------------------------------------------------------------------
-// 3-Way Section & Frontmatter Merge + Solo / Multi-Author Conflict Handling
+// 3-Way Section & Frontmatter Merge moved to `../merge.ts` (`WOS-191`).
+// Re-exported at top of file so Git sync and proposal auto-rebase share one module.
 // ---------------------------------------------------------------------------
-
-interface ParsedMarkdownParts {
-  readonly frontmatterRaw: string | null;
-  readonly bodySections: readonly { readonly key: string; readonly heading: string; readonly text: string }[];
-}
-
-function splitMarkdownForMerge(rawMarkdown: string): ParsedMarkdownParts {
-  const normalized = rawMarkdown.replace(/\r\n/gu, "\n");
-  let frontmatterRaw: string | null = null;
-  let body = normalized;
-  if (normalized.startsWith("---\n")) {
-    const closeIdx = normalized.indexOf("\n---\n", 4);
-    if (closeIdx !== -1) {
-      frontmatterRaw = normalized.slice(4, closeIdx);
-      body = normalized.slice(closeIdx + 5);
-    } else if (normalized.endsWith("\n---")) {
-      frontmatterRaw = normalized.slice(4, normalized.length - 4);
-      body = "";
-    }
-  }
-
-  const lines = body.split("\n");
-  const sections: Array<{ readonly key: string; readonly heading: string; readonly text: string }> = [];
-  const occurrence = new Map<string, number>();
-  let currentHeading = "";
-  let currentKey = "__preamble__";
-  let buffer: string[] = [];
-
-  const flush = (): void => {
-    const text = buffer.join("\n").replace(/^\n+|\n+$/gu, "");
-    if (currentKey !== "__preamble__" || text.length > 0) {
-      sections.push({ key: currentKey, heading: currentHeading, text });
-    }
-  };
-
-  for (const line of lines) {
-    if (/^#{1,6}\s+\S/u.test(line)) {
-      flush();
-      const baseKey = line.trim();
-      const count = (occurrence.get(baseKey) ?? 0) + 1;
-      occurrence.set(baseKey, count);
-      currentHeading = baseKey;
-      currentKey = count === 1 ? baseKey : `${baseKey}#${count}`;
-      buffer = [];
-    } else {
-      buffer.push(line);
-    }
-  }
-  flush();
-
-  return { frontmatterRaw, bodySections: sections };
-}
-
-function mergeStringSet3Way(
-  baseList: readonly string[],
-  oursList: readonly string[],
-  theirsList: readonly string[],
-): readonly string[] {
-  const baseSet = new Set(baseList);
-  const oursSet = new Set(oursList);
-  const theirsSet = new Set(theirsList);
-  const merged: string[] = [];
-  const seen = new Set<string>();
-  for (const item of [...oursList, ...theirsList]) {
-    if (seen.has(item)) {
-      continue;
-    }
-    const deletedByOurs = baseSet.has(item) && !oursSet.has(item);
-    const deletedByTheirs = baseSet.has(item) && !theirsSet.has(item);
-    if (deletedByOurs || deletedByTheirs) {
-      continue;
-    }
-    seen.add(item);
-    merged.push(item);
-  }
-  return merged;
-}
-
-function mergeFrontmatter3Way(
-  baseRaw: string | null,
-  oursRaw: string | null,
-  theirsRaw: string | null,
-): { readonly conflict: boolean; readonly frontmatterRaw: string | null } {
-  if (oursRaw === theirsRaw) {
-    return { conflict: false, frontmatterRaw: oursRaw };
-  }
-  if (oursRaw === baseRaw) {
-    return { conflict: false, frontmatterRaw: theirsRaw };
-  }
-  if (theirsRaw === baseRaw) {
-    return { conflict: false, frontmatterRaw: oursRaw };
-  }
-  if (oursRaw === null || theirsRaw === null) {
-    return { conflict: true, frontmatterRaw: oursRaw ?? theirsRaw };
-  }
-
-  const baseDoc = baseRaw !== null ? parseYamlDocument(baseRaw).value : {};
-  const oursDoc = parseYamlDocument(oursRaw).value;
-  const theirsDoc = parseYamlDocument(theirsRaw).value;
-
-  const allKeys = [...new Set([...Object.keys(baseDoc), ...Object.keys(oursDoc), ...Object.keys(theirsDoc)])];
-  const mergedMap: Record<string, unknown> = {};
-  let hasConflict = false;
-
-  for (const key of allKeys) {
-    const bVal = baseDoc[key];
-    const oVal = oursDoc[key];
-    const tVal = theirsDoc[key];
-    if (JSON.stringify(oVal) === JSON.stringify(tVal)) {
-      if (oVal !== undefined) mergedMap[key] = oVal;
-      continue;
-    }
-    if (JSON.stringify(oVal) === JSON.stringify(bVal)) {
-      if (tVal !== undefined) mergedMap[key] = tVal;
-      continue;
-    }
-    if (JSON.stringify(tVal) === JSON.stringify(bVal)) {
-      if (oVal !== undefined) mergedMap[key] = oVal;
-      continue;
-    }
-
-    if (key === "scopes") {
-      const bArr = Array.isArray(bVal) ? bVal.map(String) : [];
-      const oArr = Array.isArray(oVal) ? oVal.map(String) : [];
-      const tArr = Array.isArray(tVal) ? tVal.map(String) : [];
-      mergedMap[key] = mergeStringSet3Way(bArr, oArr, tArr);
-      continue;
-    }
-    if (key === "links" && typeof oVal === "object" && oVal !== null && typeof tVal === "object" && tVal !== null) {
-      const bLinks = (typeof bVal === "object" && bVal !== null ? bVal : {}) as Record<string, unknown>;
-      const oLinks = oVal as Record<string, unknown>;
-      const tLinks = tVal as Record<string, unknown>;
-      const verbs = [...new Set([...Object.keys(bLinks), ...Object.keys(oLinks), ...Object.keys(tLinks)])];
-      const mergedLinks: Record<string, readonly string[]> = {};
-      for (const verb of verbs) {
-        const bV = Array.isArray(bLinks[verb]) ? (bLinks[verb] as unknown[]).map(String) : [];
-        const oV = Array.isArray(oLinks[verb]) ? (oLinks[verb] as unknown[]).map(String) : [];
-        const tV = Array.isArray(tLinks[verb]) ? (tLinks[verb] as unknown[]).map(String) : [];
-        const mV = mergeStringSet3Way(bV, oV, tV);
-        if (mV.length > 0) {
-          mergedLinks[verb] = mV;
-        }
-      }
-      mergedMap[key] = mergedLinks;
-      continue;
-    }
-
-    hasConflict = true;
-    if (oVal !== undefined) {
-      mergedMap[key] = oVal;
-    }
-  }
-
-  if (hasConflict) {
-    return { conflict: true, frontmatterRaw: oursRaw };
-  }
-
-  const lines: string[] = [];
-  for (const [key, val] of Object.entries(mergedMap)) {
-    if (Array.isArray(val)) {
-      if (key === "owners") {
-        lines.push(`${key}: [${val.map((v) => String(v)).join(", ")}]`);
-      } else {
-        lines.push(`${key}:`);
-        for (const item of val) {
-          lines.push(`  - ${String(item)}`);
-        }
-      }
-    } else if (typeof val === "object" && val !== null) {
-      lines.push(`${key}:`);
-      for (const [subKey, subVal] of Object.entries(val as Record<string, unknown>)) {
-        if (Array.isArray(subVal)) {
-          lines.push(`  ${subKey}:`);
-          for (const item of subVal) {
-            lines.push(`    - ${String(item)}`);
-          }
-        } else {
-          lines.push(`  ${subKey}: ${String(subVal)}`);
-        }
-      }
-    } else {
-      lines.push(`${key}: ${String(val)}`);
-    }
-  }
-  return { conflict: false, frontmatterRaw: lines.join("\n") };
-}
-
-export interface MarkdownConflictSection {
-  readonly key: string;
-  readonly heading: string;
-  readonly oursText: string;
-  readonly theirsText: string;
-  readonly baseText: string | null;
-}
-
-export interface ThreeWayMergeResult {
-  readonly clean: boolean;
-  readonly mergedMarkdown: string;
-  readonly theirsPreferredMarkdown: string;
-  readonly conflictingSections: readonly MarkdownConflictSection[];
-  readonly autoMergedSectionCount: number;
-  readonly frontmatterConflict: boolean;
-}
-
-/**
- * Deterministic 3-way frontmatter (`scopes`, `links`) + heading-section Markdown merge (`D018` §5).
- * Never emits Git `<<<<<<<` conflict markers (`sync_never_writes_git_conflict_markers: true`).
- */
-export function threeWayMergeMarkdown(
-  baseMarkdown: string | null,
-  oursMarkdown: string,
-  theirsMarkdown: string,
-): ThreeWayMergeResult {
-  if (oursMarkdown === theirsMarkdown) {
-    return {
-      clean: true,
-      mergedMarkdown: oursMarkdown,
-      theirsPreferredMarkdown: theirsMarkdown,
-      conflictingSections: [],
-      autoMergedSectionCount: 0,
-      frontmatterConflict: false,
-    };
-  }
-  if (baseMarkdown !== null && oursMarkdown === baseMarkdown) {
-    return {
-      clean: true,
-      mergedMarkdown: theirsMarkdown,
-      theirsPreferredMarkdown: theirsMarkdown,
-      conflictingSections: [],
-      autoMergedSectionCount: 0,
-      frontmatterConflict: false,
-    };
-  }
-  if (baseMarkdown !== null && theirsMarkdown === baseMarkdown) {
-    return {
-      clean: true,
-      mergedMarkdown: oursMarkdown,
-      theirsPreferredMarkdown: oursMarkdown,
-      conflictingSections: [],
-      autoMergedSectionCount: 0,
-      frontmatterConflict: false,
-    };
-  }
-
-  const baseParts = baseMarkdown !== null ? splitMarkdownForMerge(baseMarkdown) : { frontmatterRaw: null, bodySections: [] };
-  const oursParts = splitMarkdownForMerge(oursMarkdown);
-  const theirsParts = splitMarkdownForMerge(theirsMarkdown);
-
-  const fmMerge = mergeFrontmatter3Way(
-    baseParts.frontmatterRaw,
-    oursParts.frontmatterRaw,
-    theirsParts.frontmatterRaw,
-  );
-
-  const baseMap = new Map(baseParts.bodySections.map((s) => [s.key, s]));
-  const oursMap = new Map(oursParts.bodySections.map((s) => [s.key, s]));
-  const theirsMap = new Map(theirsParts.bodySections.map((s) => [s.key, s]));
-
-  const orderedKeys: string[] = [];
-  const seenKeys = new Set<string>();
-  for (const s of [...oursParts.bodySections, ...theirsParts.bodySections]) {
-    if (!seenKeys.has(s.key)) {
-      seenKeys.add(s.key);
-      orderedKeys.push(s.key);
-    }
-  }
-
-  const conflictingSections: MarkdownConflictSection[] = [];
-  const mergedOursBlocks: string[] = [];
-  const mergedTheirsBlocks: string[] = [];
-  let autoMergedSectionCount = 0;
-
-  for (const key of orderedKeys) {
-    const bSec = baseMap.get(key);
-    const oSec = oursMap.get(key);
-    const tSec = theirsMap.get(key);
-    const bText = bSec?.text ?? null;
-    const oText = oSec?.text ?? null;
-    const tText = tSec?.text ?? null;
-    const heading = oSec?.heading || tSec?.heading || bSec?.heading || "";
-
-    const render = (text: string | null): string | null => {
-      if (text === null) return null;
-      return heading.length > 0 ? (text.length > 0 ? `${heading}\n\n${text}` : heading) : text;
-    };
-
-    if (oText === tText) {
-      const rendered = render(oText);
-      if (rendered !== null) {
-        mergedOursBlocks.push(rendered);
-        mergedTheirsBlocks.push(rendered);
-      }
-      continue;
-    }
-    if (bText !== null && oText === bText) {
-      const rendered = render(tText);
-      if (rendered !== null) {
-        mergedOursBlocks.push(rendered);
-        mergedTheirsBlocks.push(rendered);
-      }
-      autoMergedSectionCount += 1;
-      continue;
-    }
-    if (bText !== null && tText === bText) {
-      const rendered = render(oText);
-      if (rendered !== null) {
-        mergedOursBlocks.push(rendered);
-        mergedTheirsBlocks.push(rendered);
-      }
-      autoMergedSectionCount += 1;
-      continue;
-    }
-    // Also auto-merge cleanly if one side added a section that wasn't in base or the other side.
-    if (bText === null && oText === null && tText !== null) {
-      const rendered = render(tText);
-      if (rendered !== null) {
-        mergedOursBlocks.push(rendered);
-        mergedTheirsBlocks.push(rendered);
-      }
-      autoMergedSectionCount += 1;
-      continue;
-    }
-    if (bText === null && tText === null && oText !== null) {
-      const rendered = render(oText);
-      if (rendered !== null) {
-        mergedOursBlocks.push(rendered);
-        mergedTheirsBlocks.push(rendered);
-      }
-      autoMergedSectionCount += 1;
-      continue;
-    }
-
-    conflictingSections.push({
-      key,
-      heading: heading || "(document header)",
-      oursText: oText ?? "",
-      theirsText: tText ?? "",
-      baseText: bText,
-    });
-    const oursRendered = render(oText);
-    if (oursRendered !== null) {
-      mergedOursBlocks.push(oursRendered);
-    }
-    const theirsRendered = render(tText);
-    if (theirsRendered !== null) {
-      mergedTheirsBlocks.push(theirsRendered);
-    }
-  }
-
-  const assemble = (fm: string | null, blocks: readonly string[]): string => {
-    const body = blocks.join("\n\n");
-    if (fm !== null) {
-      return body.length > 0 ? `---\n${fm}\n---\n\n${body}\n` : `---\n${fm}\n---\n`;
-    }
-    return body.length > 0 ? `${body}\n` : "";
-  };
-
-  return {
-    clean: !fmMerge.conflict && conflictingSections.length === 0,
-    mergedMarkdown: assemble(fmMerge.frontmatterRaw, mergedOursBlocks),
-    theirsPreferredMarkdown: assemble(
-      fmMerge.conflict ? theirsParts.frontmatterRaw : fmMerge.frontmatterRaw,
-      mergedTheirsBlocks,
-    ),
-    conflictingSections,
-    autoMergedSectionCount,
-    frontmatterConflict: fmMerge.conflict,
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Status & Configure & MoveLocation
@@ -1389,6 +1091,119 @@ function listGitTreeMarkdownPaths(
     .sort();
 }
 
+function listDiffChangedMarkdownPaths(
+  repoRoot: string,
+  baseSha: string,
+  targetSha: string,
+  subPrefix: string,
+): string[] | null {
+  const out = tryGit(repoRoot, [
+    "diff",
+    "--name-only",
+    "-z",
+    baseSha,
+    targetSha,
+    "--",
+    subPrefix,
+  ]);
+  if (out === null) {
+    return null;
+  }
+  return out
+    .split("\u0000")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.endsWith(".md"))
+    .sort();
+}
+
+async function readHeadShaAsync(repoRoot: string): Promise<string | null> {
+  return tryGitAsync(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+}
+
+async function readCommitAuthorMetaAsync(
+  repoRoot: string,
+  ref: string,
+): Promise<{ readonly email: string; readonly name: string; readonly timestampSec: number }> {
+  const raw = await tryGitAsync(repoRoot, ["log", "-1", "--format=%ae%n%an%n%ct", ref]);
+  if (raw === null) {
+    return { email: "", name: "", timestampSec: 0 };
+  }
+  const [email = "", name = "", ts = "0"] = raw.split(/\r?\n/u);
+  const parsedTs = Number.parseInt(ts, 10);
+  return {
+    email: email.trim().toLowerCase(),
+    name: name.trim(),
+    timestampSec: Number.isFinite(parsedTs) ? parsedTs : 0,
+  };
+}
+
+async function readGitBlobOrNullAsync(
+  repoRoot: string,
+  ref: string,
+  repoRelativePath: string,
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-C", repoRoot, "show", `${ref}:${repoRelativePath}`],
+      {
+        encoding: "utf8",
+        timeout: GIT_SYNC_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
+
+async function listGitTreeMarkdownPathsAsync(
+  repoRoot: string,
+  ref: string,
+  subPrefix: string,
+): Promise<string[]> {
+  const out = await tryGitAsync(repoRoot, ["ls-tree", "-r", "--name-only", "-z", ref, "--", subPrefix]);
+  if (out === null) {
+    return [];
+  }
+  return out
+    .split("\u0000")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.endsWith(".md"))
+    .sort();
+}
+
+async function listDiffChangedMarkdownPathsAsync(
+  repoRoot: string,
+  baseSha: string,
+  targetSha: string,
+  subPrefix: string,
+): Promise<string[] | null> {
+  const out = await tryGitAsync(repoRoot, [
+    "diff",
+    "--name-only",
+    "-z",
+    baseSha,
+    targetSha,
+    "--",
+    subPrefix,
+  ]);
+  if (out === null) {
+    return null;
+  }
+  return out
+    .split("\u0000")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.endsWith(".md"))
+    .sort();
+}
+
 interface ReconcileOutcome {
   readonly conflictProposalIds: readonly string[];
   readonly stashedChangeIds: readonly string[];
@@ -1676,83 +1491,95 @@ function syncManagedVaultWithUnifiedBackup(input: {
   const syncState = readSyncState(input.vaultRoot);
   const vaultPrefixInClone = `vaults/${vaultSlug}`;
 
-  // 1. Pull & 3-way reconcile against remote if present
-  if (input.pull && remoteHeadSha !== null) {
-    const baseSha = syncState.lastSyncedRemoteSha ?? null;
-    const basePaths =
+  // 1. Pull & 3-way reconcile against remote if present (short-circuit when remote is unchanged).
+  const baseSha = syncState.lastSyncedRemoteSha ?? null;
+  if (input.pull && remoteHeadSha !== null && remoteHeadSha !== baseSha) {
+    const subPrefix = `${vaultPrefixInClone}/${nodesDir}`;
+    const prefix = `${vaultPrefixInClone}/`;
+    const diffPaths =
       baseSha !== null
-        ? listGitTreeMarkdownPaths(cloneDir, baseSha, `${vaultPrefixInClone}/${nodesDir}`)
-        : [];
-    const remotePaths = listGitTreeMarkdownPaths(
-      cloneDir,
-      remoteHeadSha,
-      `${vaultPrefixInClone}/${nodesDir}`,
-    );
-    const localPaths = listMarkdownRelativePaths(input.vaultRoot, nodesDir);
+        ? listDiffChangedMarkdownPaths(cloneDir, baseSha, remoteHeadSha, subPrefix)
+        : null;
 
-    const allRelPaths = new Set<string>(localPaths);
-    for (const p of [...basePaths, ...remotePaths]) {
-      const prefix = `${vaultPrefixInClone}/`;
-      if (p.startsWith(prefix)) {
-        allRelPaths.add(p.slice(prefix.length));
+    const allRelPaths = new Set<string>();
+    if (diffPaths !== null) {
+      for (const p of diffPaths) {
+        if (p.startsWith(prefix)) {
+          allRelPaths.add(p.slice(prefix.length));
+        }
       }
-    }
-
-    const oursAuthor = readCommitAuthorMeta(input.vaultRoot, "HEAD");
-    const theirsAuthor = readCommitAuthorMeta(cloneDir, remoteHeadSha);
-    const updatedPaths: string[] = [];
-
-    for (const relPath of [...allRelPaths].sort()) {
-      const cloneRelPath = `${vaultPrefixInClone}/${relPath}`;
-      const baseMarkdown =
-        baseSha !== null ? readGitBlobOrNull(cloneDir, baseSha, cloneRelPath) : null;
-      const theirsMarkdown = readGitBlobOrNull(cloneDir, remoteHeadSha, cloneRelPath);
-      const localAbs = path.join(input.vaultRoot, ...relPath.split("/"));
-      const oursMarkdown = fs.existsSync(localAbs) ? fs.readFileSync(localAbs, "utf8") : null;
-
-      if (theirsMarkdown === null && oursMarkdown === null) {
-        continue;
+    } else {
+      const basePaths =
+        baseSha !== null ? listGitTreeMarkdownPaths(cloneDir, baseSha, subPrefix) : [];
+      const remotePaths = listGitTreeMarkdownPaths(cloneDir, remoteHeadSha, subPrefix);
+      const localPaths = listMarkdownRelativePaths(input.vaultRoot, nodesDir);
+      for (const p of localPaths) {
+        allRelPaths.add(p);
       }
-
-      const reconciled = reconcileDivergedMarkdownFile({
-        vaultRoot: input.vaultRoot,
-        manifest: input.manifest,
-        relativePath: relPath,
-        baseMarkdown,
-        oursMarkdown,
-        theirsMarkdown,
-        oursAuthor,
-        theirsAuthor,
-        remoteCommitSha: remoteHeadSha,
-        stagingDbPath,
-      });
-      if (reconciled.stashedChangeId !== undefined) {
-        stashedChangeIds.push(reconciled.stashedChangeId);
-      }
-      if (reconciled.conflictProposalId !== undefined) {
-        conflictProposalIds.push(reconciled.conflictProposalId);
-      }
-      if (reconciled.finalMarkdown !== oursMarkdown) {
-        updatedPaths.push(relPath);
-        if (reconciled.finalMarkdown === null) {
-          fs.rmSync(localAbs, { force: true });
-        } else {
-          fs.mkdirSync(path.dirname(localAbs), { recursive: true });
-          fs.writeFileSync(localAbs, reconciled.finalMarkdown, "utf8");
+      for (const p of [...basePaths, ...remotePaths]) {
+        if (p.startsWith(prefix)) {
+          allRelPaths.add(p.slice(prefix.length));
         }
       }
     }
 
-    if (updatedPaths.length > 0) {
-      // Commit only the pulled/merged updates inside the vault locally.
-      const mergedCommit = commitWikiChanges({
-        workspacePath: input.vaultRoot,
-        manifest: input.manifest,
-        paths: updatedPaths,
-        message: "wiki: sync merged updates from unified backup",
-        ...(input.author !== undefined ? { author: input.author } : {}),
-      });
-      void mergedCommit;
+    if (allRelPaths.size > 0) {
+      const oursAuthor = readCommitAuthorMeta(input.vaultRoot, "HEAD");
+      const theirsAuthor = readCommitAuthorMeta(cloneDir, remoteHeadSha);
+      const updatedPaths: string[] = [];
+
+      for (const relPath of [...allRelPaths].sort()) {
+        const cloneRelPath = `${vaultPrefixInClone}/${relPath}`;
+        const baseMarkdown =
+          baseSha !== null ? readGitBlobOrNull(cloneDir, baseSha, cloneRelPath) : null;
+        const theirsMarkdown = readGitBlobOrNull(cloneDir, remoteHeadSha, cloneRelPath);
+        const localAbs = path.join(input.vaultRoot, ...relPath.split("/"));
+        const oursMarkdown = fs.existsSync(localAbs) ? fs.readFileSync(localAbs, "utf8") : null;
+
+        if (theirsMarkdown === null && oursMarkdown === null) {
+          continue;
+        }
+
+        const reconciled = reconcileDivergedMarkdownFile({
+          vaultRoot: input.vaultRoot,
+          manifest: input.manifest,
+          relativePath: relPath,
+          baseMarkdown,
+          oursMarkdown,
+          theirsMarkdown,
+          oursAuthor,
+          theirsAuthor,
+          remoteCommitSha: remoteHeadSha,
+          stagingDbPath,
+        });
+        if (reconciled.stashedChangeId !== undefined) {
+          stashedChangeIds.push(reconciled.stashedChangeId);
+        }
+        if (reconciled.conflictProposalId !== undefined) {
+          conflictProposalIds.push(reconciled.conflictProposalId);
+        }
+        if (reconciled.finalMarkdown !== oursMarkdown) {
+          updatedPaths.push(relPath);
+          if (reconciled.finalMarkdown === null) {
+            fs.rmSync(localAbs, { force: true });
+          } else {
+            fs.mkdirSync(path.dirname(localAbs), { recursive: true });
+            fs.writeFileSync(localAbs, reconciled.finalMarkdown, "utf8");
+          }
+        }
+      }
+
+      if (updatedPaths.length > 0) {
+        // Commit only the pulled/merged updates inside the vault locally.
+        const mergedCommit = commitWikiChanges({
+          workspacePath: input.vaultRoot,
+          manifest: input.manifest,
+          paths: updatedPaths,
+          message: "wiki: sync merged updates from unified backup",
+          ...(input.author !== undefined ? { author: input.author } : {}),
+        });
+        void mergedCommit;
+      }
     }
   }
 
@@ -1880,48 +1707,63 @@ function syncVaultWithDedicatedBackup(input: {
 
     if (mergeBaseSha !== remoteHeadSha) {
       // Remote has commits local doesn't have: 3-way merge without writing `<<<<<<<` markers!
-      const basePaths =
-        mergeBaseSha !== null
-          ? listGitTreeMarkdownPaths(input.vaultRoot, mergeBaseSha, nodesDir)
-          : [];
       const remotePaths = listGitTreeMarkdownPaths(input.vaultRoot, remoteHeadSha, nodesDir);
       const localPaths = listMarkdownRelativePaths(input.vaultRoot, nodesDir);
-      const allPaths = [...new Set([...basePaths, ...remotePaths, ...localPaths])].sort();
+      const diffPaths =
+        mergeBaseSha !== null
+          ? listDiffChangedMarkdownPaths(input.vaultRoot, mergeBaseSha, remoteHeadSha, nodesDir)
+          : null;
+      const allPaths =
+        diffPaths !== null
+          ? diffPaths
+          : [
+              ...new Set([
+                ...(mergeBaseSha !== null
+                  ? listGitTreeMarkdownPaths(input.vaultRoot, mergeBaseSha, nodesDir)
+                  : []),
+                ...remotePaths,
+                ...localPaths,
+              ]),
+            ].sort();
 
-      const oursAuthor = readCommitAuthorMeta(input.vaultRoot, "HEAD");
-      const theirsAuthor = readCommitAuthorMeta(input.vaultRoot, remoteHeadSha);
+      if (allPaths.length > 0) {
+        const oursAuthor = readCommitAuthorMeta(input.vaultRoot, "HEAD");
+        const theirsAuthor = readCommitAuthorMeta(input.vaultRoot, remoteHeadSha);
 
-      for (const relPath of allPaths) {
-        const baseMarkdown =
-          mergeBaseSha !== null ? readGitBlobOrNull(input.vaultRoot, mergeBaseSha, relPath) : null;
-        const theirsMarkdown = readGitBlobOrNull(input.vaultRoot, remoteHeadSha, relPath);
-        const localAbs = path.join(input.vaultRoot, ...relPath.split("/"));
-        const oursMarkdown = fs.existsSync(localAbs) ? fs.readFileSync(localAbs, "utf8") : null;
+        for (const relPath of allPaths) {
+          const baseMarkdown =
+            mergeBaseSha !== null
+              ? readGitBlobOrNull(input.vaultRoot, mergeBaseSha, relPath)
+              : null;
+          const theirsMarkdown = readGitBlobOrNull(input.vaultRoot, remoteHeadSha, relPath);
+          const localAbs = path.join(input.vaultRoot, ...relPath.split("/"));
+          const oursMarkdown = fs.existsSync(localAbs) ? fs.readFileSync(localAbs, "utf8") : null;
 
-        const reconciled = reconcileDivergedMarkdownFile({
-          vaultRoot: input.vaultRoot,
-          manifest: input.manifest,
-          relativePath: relPath,
-          baseMarkdown,
-          oursMarkdown,
-          theirsMarkdown,
-          oursAuthor,
-          theirsAuthor,
-          remoteCommitSha: remoteHeadSha,
-          stagingDbPath,
-        });
-        if (reconciled.stashedChangeId !== undefined) {
-          stashedChangeIds.push(reconciled.stashedChangeId);
-        }
-        if (reconciled.conflictProposalId !== undefined) {
-          conflictProposalIds.push(reconciled.conflictProposalId);
-        }
-        if (reconciled.finalMarkdown !== oursMarkdown) {
-          if (reconciled.finalMarkdown === null) {
-            fs.rmSync(localAbs, { force: true });
-          } else {
-            fs.mkdirSync(path.dirname(localAbs), { recursive: true });
-            fs.writeFileSync(localAbs, reconciled.finalMarkdown, "utf8");
+          const reconciled = reconcileDivergedMarkdownFile({
+            vaultRoot: input.vaultRoot,
+            manifest: input.manifest,
+            relativePath: relPath,
+            baseMarkdown,
+            oursMarkdown,
+            theirsMarkdown,
+            oursAuthor,
+            theirsAuthor,
+            remoteCommitSha: remoteHeadSha,
+            stagingDbPath,
+          });
+          if (reconciled.stashedChangeId !== undefined) {
+            stashedChangeIds.push(reconciled.stashedChangeId);
+          }
+          if (reconciled.conflictProposalId !== undefined) {
+            conflictProposalIds.push(reconciled.conflictProposalId);
+          }
+          if (reconciled.finalMarkdown !== oursMarkdown) {
+            if (reconciled.finalMarkdown === null) {
+              fs.rmSync(localAbs, { force: true });
+            } else {
+              fs.mkdirSync(path.dirname(localAbs), { recursive: true });
+              fs.writeFileSync(localAbs, reconciled.finalMarkdown, "utf8");
+            }
           }
         }
       }
@@ -2293,6 +2135,715 @@ export function storageSyncNow(
   }
 }
 
+async function ensureUnifiedCloneReadyAsync(
+  homeDir: string,
+  remoteUrl: string,
+  branch: string,
+  author?: { readonly name: string; readonly email: string },
+): Promise<{ readonly cloneDir: string; readonly remoteHeadSha: string | null }> {
+  const remoteKey = normalizeGitRemoteUrl(remoteUrl) || remoteUrl;
+  const cloneHash = createHash("sha256").update(remoteKey).digest("hex").slice(0, 12);
+  const cloneDir = path.join(homeDir, "backups", "unified", cloneHash);
+
+  if (!fs.existsSync(path.join(cloneDir, ".git"))) {
+    fs.mkdirSync(path.dirname(cloneDir), { recursive: true });
+    try {
+      await runGitAsync(path.dirname(cloneDir), ["clone", "-q", remoteUrl, cloneDir]);
+    } catch {
+      fs.mkdirSync(cloneDir, { recursive: true });
+      ensureManagedVaultGitRepo(cloneDir, { author });
+      await runGitAsync(cloneDir, ["remote", "add", "origin", remoteUrl]);
+    }
+  } else {
+    const existingRemote = await tryGitAsync(cloneDir, ["remote", "get-url", "origin"]);
+    if (existingRemote === null) {
+      await runGitAsync(cloneDir, ["remote", "add", "origin", remoteUrl]);
+    } else if (existingRemote !== remoteUrl) {
+      await runGitAsync(cloneDir, ["remote", "set-url", "origin", remoteUrl]);
+    }
+  }
+
+  ensureManagedVaultGitRepo(cloneDir, { author });
+
+  // Fetch remote branch asynchronously so concurrent UI reads are never blocked.
+  try {
+    await runGitAsync(cloneDir, ["fetch", "-q", "origin", branch]);
+  } catch {
+    // Empty remote repository without branch yet is normal on first sync.
+  }
+
+  const remoteRef = `refs/remotes/origin/${branch}`;
+  const remoteHeadSha = await tryGitAsync(cloneDir, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${remoteRef}^{commit}`,
+  ]);
+  const localBranchRef = `refs/heads/${branch}`;
+  const localHeadSha = await tryGitAsync(cloneDir, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${localBranchRef}^{commit}`,
+  ]);
+
+  if (remoteHeadSha !== null) {
+    if (localHeadSha === null) {
+      await runGitAsync(cloneDir, ["checkout", "-q", "-B", branch, remoteHeadSha]);
+    } else if (localHeadSha !== remoteHeadSha) {
+      const isAncestor = await tryGitAsync(cloneDir, [
+        "merge-base",
+        "--is-ancestor",
+        localHeadSha,
+        remoteHeadSha,
+      ]);
+      if (isAncestor === null) {
+        const remoteIsAncestor = await tryGitAsync(cloneDir, [
+          "merge-base",
+          "--is-ancestor",
+          remoteHeadSha,
+          localHeadSha,
+        ]);
+        if (remoteIsAncestor === null) {
+          await runGitAsync(cloneDir, ["checkout", "-q", "-B", branch, remoteHeadSha]);
+        }
+      } else {
+        await runGitAsync(cloneDir, ["checkout", "-q", "-B", branch, remoteHeadSha]);
+      }
+    }
+  } else if (localHeadSha === null) {
+    await tryGitAsync(cloneDir, ["checkout", "-q", "-B", branch]);
+  }
+
+  return { cloneDir, remoteHeadSha };
+}
+
+async function syncManagedVaultWithUnifiedBackupAsync(input: {
+  readonly vaultRoot: string;
+  readonly projectRoot: string;
+  readonly manifest: WorkspaceManifest;
+  readonly backup: WorkspaceBackupConfig;
+  readonly pull: boolean;
+  readonly push: boolean;
+  readonly homeDir: string;
+  readonly author?: { readonly name: string; readonly email: string };
+}): Promise<{
+  readonly commitSha: string | null;
+  readonly pulledCommitSha: string | null;
+  readonly pushed: boolean;
+  readonly conflictProposalIds: readonly string[];
+  readonly stashedChangeIds: readonly string[];
+  readonly message: string;
+}> {
+  const remoteUrl = input.backup.remoteUrl!;
+  const branch = input.backup.branch || "main";
+  const nodesDir = input.manifest.workspace.nodesDir;
+  const vaultSlug = input.backup.vaultSlug || path.basename(input.vaultRoot);
+  const stagingDbPath = path.join(input.vaultRoot, ".wikiwiz", "staging.sqlite");
+
+  const { cloneDir, remoteHeadSha } = await ensureUnifiedCloneReadyAsync(
+    input.homeDir,
+    remoteUrl,
+    branch,
+    input.author,
+  );
+
+  const conflictProposalIds: string[] = [];
+  const stashedChangeIds: string[] = [];
+  const syncState = readSyncState(input.vaultRoot);
+  const vaultPrefixInClone = `vaults/${vaultSlug}`;
+
+  // 1. Pull & 3-way reconcile against remote if present (short-circuit when remote is unchanged).
+  const baseSha = syncState.lastSyncedRemoteSha ?? null;
+  if (input.pull && remoteHeadSha !== null && remoteHeadSha !== baseSha) {
+    const subPrefix = `${vaultPrefixInClone}/${nodesDir}`;
+    const prefix = `${vaultPrefixInClone}/`;
+    const diffPaths =
+      baseSha !== null
+        ? await listDiffChangedMarkdownPathsAsync(cloneDir, baseSha, remoteHeadSha, subPrefix)
+        : null;
+
+    const allRelPaths = new Set<string>();
+    if (diffPaths !== null) {
+      for (const p of diffPaths) {
+        if (p.startsWith(prefix)) {
+          allRelPaths.add(p.slice(prefix.length));
+        }
+      }
+    } else {
+      const basePaths =
+        baseSha !== null
+          ? await listGitTreeMarkdownPathsAsync(cloneDir, baseSha, subPrefix)
+          : [];
+      const remotePaths = await listGitTreeMarkdownPathsAsync(cloneDir, remoteHeadSha, subPrefix);
+      const localPaths = listMarkdownRelativePaths(input.vaultRoot, nodesDir);
+      for (const p of localPaths) {
+        allRelPaths.add(p);
+      }
+      for (const p of [...basePaths, ...remotePaths]) {
+        if (p.startsWith(prefix)) {
+          allRelPaths.add(p.slice(prefix.length));
+        }
+      }
+    }
+
+    if (allRelPaths.size > 0) {
+      const oursAuthor = await readCommitAuthorMetaAsync(input.vaultRoot, "HEAD");
+      const theirsAuthor = await readCommitAuthorMetaAsync(cloneDir, remoteHeadSha);
+      const updatedPaths: string[] = [];
+
+      for (const relPath of [...allRelPaths].sort()) {
+        const cloneRelPath = `${vaultPrefixInClone}/${relPath}`;
+        const baseMarkdown =
+          baseSha !== null
+            ? await readGitBlobOrNullAsync(cloneDir, baseSha, cloneRelPath)
+            : null;
+        const theirsMarkdown = await readGitBlobOrNullAsync(cloneDir, remoteHeadSha, cloneRelPath);
+        const localAbs = path.join(input.vaultRoot, ...relPath.split("/"));
+        const oursMarkdown = fs.existsSync(localAbs) ? fs.readFileSync(localAbs, "utf8") : null;
+
+        if (theirsMarkdown === null && oursMarkdown === null) {
+          continue;
+        }
+
+        const reconciled = reconcileDivergedMarkdownFile({
+          vaultRoot: input.vaultRoot,
+          manifest: input.manifest,
+          relativePath: relPath,
+          baseMarkdown,
+          oursMarkdown,
+          theirsMarkdown,
+          oursAuthor,
+          theirsAuthor,
+          remoteCommitSha: remoteHeadSha,
+          stagingDbPath,
+        });
+        if (reconciled.stashedChangeId !== undefined) {
+          stashedChangeIds.push(reconciled.stashedChangeId);
+        }
+        if (reconciled.conflictProposalId !== undefined) {
+          conflictProposalIds.push(reconciled.conflictProposalId);
+        }
+        if (reconciled.finalMarkdown !== oursMarkdown) {
+          updatedPaths.push(relPath);
+          if (reconciled.finalMarkdown === null) {
+            fs.rmSync(localAbs, { force: true });
+          } else {
+            fs.mkdirSync(path.dirname(localAbs), { recursive: true });
+            fs.writeFileSync(localAbs, reconciled.finalMarkdown, "utf8");
+          }
+        }
+      }
+
+      if (updatedPaths.length > 0) {
+        const mergedCommit = commitWikiChanges({
+          workspacePath: input.vaultRoot,
+          manifest: input.manifest,
+          paths: updatedPaths,
+          message: "wiki: sync merged updates from unified backup",
+          ...(input.author !== undefined ? { author: input.author } : {}),
+        });
+        void mergedCommit;
+      }
+    }
+  }
+
+  // 2. Mirror local vault + flipped-pointer address book into unified clone and push
+  let pushed = false;
+  if (input.push && conflictProposalIds.length === 0) {
+    const destVaultDir = path.join(cloneDir, "vaults", vaultSlug);
+    const destNodesDir = path.join(destVaultDir, nodesDir);
+    fs.rmSync(destNodesDir, { recursive: true, force: true });
+    copyTreeFiltered(path.join(input.vaultRoot, nodesDir), destNodesDir);
+    const localConfig = path.join(input.vaultRoot, WORKSPACE_MANIFEST_RELATIVE_PATH);
+    if (fs.existsSync(localConfig)) {
+      fs.mkdirSync(path.join(destVaultDir, ".wikiwiz"), { recursive: true });
+      fs.copyFileSync(localConfig, path.join(destVaultDir, WORKSPACE_MANIFEST_RELATIVE_PATH));
+    }
+
+    const fingerprint = computeProjectFingerprint(input.projectRoot);
+    const book = readUnifiedAddressBook(cloneDir);
+    const entry: UnifiedAddressBookEntry = {
+      vaultSlug,
+      workspaceId: input.manifest.workspace.id,
+      workspaceName: input.manifest.workspace.name,
+      ...(fingerprint.normalizedRemoteUrl !== undefined
+        ? { normalizedRemoteUrl: fingerprint.normalizedRemoteUrl }
+        : {}),
+      ...(fingerprint.rootCommitSha !== undefined
+        ? { rootCommitSha: fingerprint.rootCommitSha }
+        : {}),
+      folderBasename: fingerprint.folderBasename,
+      isGitRepo: fingerprint.isGitRepo,
+      updatedAt: new Date().toISOString(),
+    };
+    writeUnifiedAddressBook(cloneDir, {
+      version: 1,
+      vaults: [...book.vaults.filter((v) => v.vaultSlug !== vaultSlug), entry],
+    });
+
+    await runGitAsync(cloneDir, ["add", "-A"]);
+    const cloneDirty = await tryGitAsync(cloneDir, ["status", "--porcelain"]);
+    if (cloneDirty !== null) {
+      await runGitAsync(cloneDir, [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        `wiki: backup ${vaultSlug}`,
+      ]);
+    }
+    const cloneHead = await readHeadShaAsync(cloneDir);
+    if (cloneHead !== null) {
+      await runGitAsync(cloneDir, ["push", "-q", "origin", `HEAD:refs/heads/${branch}`]);
+      pushed = true;
+      writeSyncState(input.vaultRoot, { lastSyncedRemoteSha: cloneHead });
+    }
+  } else if (remoteHeadSha !== null && conflictProposalIds.length === 0) {
+    if (syncState.lastSyncedRemoteSha !== remoteHeadSha) {
+      writeSyncState(input.vaultRoot, { lastSyncedRemoteSha: remoteHeadSha });
+    }
+  }
+
+  return {
+    commitSha: await readHeadShaAsync(input.vaultRoot),
+    pulledCommitSha: remoteHeadSha,
+    pushed,
+    conflictProposalIds,
+    stashedChangeIds,
+    message:
+      conflictProposalIds.length > 0
+        ? `Sync paused: ${conflictProposalIds.length} multi-author conflict(s) staged in Inbox.`
+        : stashedChangeIds.length > 0
+          ? `Synced with ${stashedChangeIds.length} solo conflict(s) resolved (newest kept; older stashed in Recent changes).`
+          : "Synced with unified backup.",
+  };
+}
+
+async function syncVaultWithDedicatedBackupAsync(input: {
+  readonly vaultRoot: string;
+  readonly manifest: WorkspaceManifest;
+  readonly backup: WorkspaceBackupConfig;
+  readonly pull: boolean;
+  readonly push: boolean;
+  readonly author?: { readonly name: string; readonly email: string };
+}): Promise<{
+  readonly commitSha: string | null;
+  readonly pulledCommitSha: string | null;
+  readonly pushed: boolean;
+  readonly conflictProposalIds: readonly string[];
+  readonly stashedChangeIds: readonly string[];
+  readonly message: string;
+}> {
+  const remoteUrl = input.backup.remoteUrl!;
+  const branch = input.backup.branch || "main";
+  const nodesDir = input.manifest.workspace.nodesDir;
+  const stagingDbPath = path.join(input.vaultRoot, ".wikiwiz", "staging.sqlite");
+
+  const existingRemote = await tryGitAsync(input.vaultRoot, ["remote", "get-url", "wikiwiz-backup"]);
+  if (existingRemote === null) {
+    await runGitAsync(input.vaultRoot, ["remote", "add", "wikiwiz-backup", remoteUrl]);
+  } else if (existingRemote !== remoteUrl) {
+    await runGitAsync(input.vaultRoot, ["remote", "set-url", "wikiwiz-backup", remoteUrl]);
+  }
+
+  const trackingRef = `refs/wikiwiz-backup/${branch}`;
+  try {
+    await runGitAsync(input.vaultRoot, ["fetch", "-q", "wikiwiz-backup", `${branch}:${trackingRef}`]);
+  } catch {
+    // Empty remote repository without target branch yet.
+  }
+
+  const remoteHeadSha = await tryGitAsync(input.vaultRoot, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${trackingRef}^{commit}`,
+  ]);
+  const localHeadSha = await readHeadShaAsync(input.vaultRoot);
+  const conflictProposalIds: string[] = [];
+  const stashedChangeIds: string[] = [];
+
+  if (input.pull && remoteHeadSha !== null && remoteHeadSha !== localHeadSha) {
+    const mergeBaseSha =
+      localHeadSha !== null
+        ? await tryGitAsync(input.vaultRoot, ["merge-base", localHeadSha, remoteHeadSha])
+        : null;
+
+    if (mergeBaseSha !== remoteHeadSha) {
+      const remotePaths = await listGitTreeMarkdownPathsAsync(
+        input.vaultRoot,
+        remoteHeadSha,
+        nodesDir,
+      );
+      const localPaths = listMarkdownRelativePaths(input.vaultRoot, nodesDir);
+      const diffPaths =
+        mergeBaseSha !== null
+          ? await listDiffChangedMarkdownPathsAsync(
+              input.vaultRoot,
+              mergeBaseSha,
+              remoteHeadSha,
+              nodesDir,
+            )
+          : null;
+      const allPaths =
+        diffPaths !== null
+          ? diffPaths
+          : [
+              ...new Set([
+                ...(mergeBaseSha !== null
+                  ? await listGitTreeMarkdownPathsAsync(input.vaultRoot, mergeBaseSha, nodesDir)
+                  : []),
+                ...remotePaths,
+                ...localPaths,
+              ]),
+            ].sort();
+
+      if (allPaths.length > 0) {
+        const oursAuthor = await readCommitAuthorMetaAsync(input.vaultRoot, "HEAD");
+        const theirsAuthor = await readCommitAuthorMetaAsync(input.vaultRoot, remoteHeadSha);
+
+        for (const relPath of allPaths) {
+          const baseMarkdown =
+            mergeBaseSha !== null
+              ? await readGitBlobOrNullAsync(input.vaultRoot, mergeBaseSha, relPath)
+              : null;
+          const theirsMarkdown = await readGitBlobOrNullAsync(
+            input.vaultRoot,
+            remoteHeadSha,
+            relPath,
+          );
+          const localAbs = path.join(input.vaultRoot, ...relPath.split("/"));
+          const oursMarkdown = fs.existsSync(localAbs) ? fs.readFileSync(localAbs, "utf8") : null;
+
+          const reconciled = reconcileDivergedMarkdownFile({
+            vaultRoot: input.vaultRoot,
+            manifest: input.manifest,
+            relativePath: relPath,
+            baseMarkdown,
+            oursMarkdown,
+            theirsMarkdown,
+            oursAuthor,
+            theirsAuthor,
+            remoteCommitSha: remoteHeadSha,
+            stagingDbPath,
+          });
+          if (reconciled.stashedChangeId !== undefined) {
+            stashedChangeIds.push(reconciled.stashedChangeId);
+          }
+          if (reconciled.conflictProposalId !== undefined) {
+            conflictProposalIds.push(reconciled.conflictProposalId);
+          }
+          if (reconciled.finalMarkdown !== oursMarkdown) {
+            if (reconciled.finalMarkdown === null) {
+              fs.rmSync(localAbs, { force: true });
+            } else {
+              fs.mkdirSync(path.dirname(localAbs), { recursive: true });
+              fs.writeFileSync(localAbs, reconciled.finalMarkdown, "utf8");
+            }
+          }
+        }
+      }
+
+      if (conflictProposalIds.length === 0) {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wikiwiz-sync-merge-"));
+        try {
+          const indexPath = path.join(tempRoot, "index");
+          const env: Record<string, string | undefined> = {
+            GIT_INDEX_FILE: indexPath,
+            ...(input.author !== undefined
+              ? {
+                  GIT_AUTHOR_NAME: input.author.name,
+                  GIT_AUTHOR_EMAIL: input.author.email,
+                  GIT_COMMITTER_NAME: input.author.name,
+                  GIT_COMMITTER_EMAIL: input.author.email,
+                }
+              : {}),
+          };
+          if (localHeadSha !== null) {
+            await runGitAsync(input.vaultRoot, ["read-tree", `${localHeadSha}^{tree}`], env);
+          }
+          const mergedPaths = [...new Set([...remotePaths, ...localPaths])].sort();
+          for (const relPath of mergedPaths) {
+            const absPath = path.join(input.vaultRoot, ...relPath.split("/"));
+            if (!fs.existsSync(absPath)) {
+              await tryGitAsync(input.vaultRoot, ["update-index", "--force-remove", "--", relPath], env);
+              continue;
+            }
+            const blobSha = await runGitAsync(input.vaultRoot, ["hash-object", "-w", "--", absPath]);
+            await runGitAsync(
+              input.vaultRoot,
+              ["update-index", "--add", "--replace", "--cacheinfo", `100644,${blobSha},${relPath}`],
+              env,
+            );
+          }
+          const mergedTree = await runGitAsync(input.vaultRoot, ["write-tree"], env);
+          const parents =
+            localHeadSha !== null
+              ? ["-p", localHeadSha, "-p", remoteHeadSha]
+              : ["-p", remoteHeadSha];
+          const mergeCommit = await runGitAsync(
+            input.vaultRoot,
+            ["commit-tree", mergedTree, ...parents, "-m", "wiki: sync 3-way merge"],
+            env,
+          );
+          const attachedBranch = await tryGitAsync(input.vaultRoot, [
+            "symbolic-ref",
+            "--quiet",
+            "HEAD",
+          ]);
+          const targetRef = attachedBranch ?? "HEAD";
+          await runGitAsync(input.vaultRoot, ["update-ref", targetRef, mergeCommit]);
+          for (const relPath of mergedPaths) {
+            const absPath = path.join(input.vaultRoot, ...relPath.split("/"));
+            if (fs.existsSync(absPath)) {
+              await tryGitAsync(input.vaultRoot, ["update-index", "--add", "--remove", "--", relPath]);
+            } else {
+              await tryGitAsync(input.vaultRoot, ["update-index", "--force-remove", "--", relPath]);
+            }
+          }
+        } finally {
+          fs.rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }
+    }
+  }
+
+  let pushed = false;
+  if (input.push && conflictProposalIds.length === 0) {
+    await runGitAsync(input.vaultRoot, ["push", "-q", "wikiwiz-backup", `HEAD:refs/heads/${branch}`]);
+    pushed = true;
+  }
+
+  return {
+    commitSha: await readHeadShaAsync(input.vaultRoot),
+    pulledCommitSha: remoteHeadSha,
+    pushed,
+    conflictProposalIds,
+    stashedChangeIds,
+    message:
+      conflictProposalIds.length > 0
+        ? `Sync paused: ${conflictProposalIds.length} multi-author conflict(s) staged in Inbox.`
+        : stashedChangeIds.length > 0
+          ? `Synced with ${stashedChangeIds.length} solo conflict(s) resolved (newest kept; older stashed in Recent changes).`
+          : "Synced with dedicated backup.",
+  };
+}
+
+/**
+ * Non-blocking async `storage.syncNow` guarded by a per-vault async serialization mutex.
+ * Used by all RPC handlers (`createStorageRpcHandlers`) and background flush push timers so
+ * remote Git fetches/pushes never block concurrent UI reads.
+ */
+export async function storageSyncNowAsync(
+  target: WorkspaceRuntime | string | undefined,
+  params: StorageSyncNowParams,
+  signal?: AbortSignal,
+  options: StorageServiceOptions = {},
+): Promise<StorageSyncNowResult> {
+  assertNotAborted(signal);
+  const requested = resolveRuntimeOrPath(target, params?.workspacePath);
+  const location = resolveVaultLocation(requested, options);
+  const manifest = readManifestFromVault(location.vaultRoot);
+
+  if (manifest === null) {
+    throw validationError(
+      "storage.syncNow requires an initialized WikiWiz vault (.wikiwiz/config.yaml).",
+      { workspacePath: location.projectRoot, vaultPath: location.vaultRoot },
+    );
+  }
+
+  return withVaultSyncLock(location.vaultRoot, async () => {
+    assertNotAborted(signal);
+    const queue = options.queue ?? getSharedBackgroundCommitQueue();
+    const flushed = queue.flush(location.vaultRoot);
+    if (flushed.status === "deferred" || flushed.status === "failed") {
+      updateBindingSyncMetadata(
+        location.canonicalProjectKey,
+        location.projectRoot,
+        { syncHealth: "paused", syncMessage: flushed.message },
+        options,
+      );
+      return {
+        synced: false,
+        syncHealth: "paused",
+        commitSha: null,
+        message: flushed.message,
+        status: buildStatusResult(location.projectRoot, options),
+      };
+    }
+
+    let localCommitSha: string | null = flushed.commitSha;
+    const inRepoHistoryMode =
+      location.binding?.inRepoHistoryMode ??
+      readManifestExtendedFields(location.vaultRoot).storageConfig?.inRepoHistoryMode;
+
+    if (
+      localCommitSha === null &&
+      (location.mode === "managed-separate" || inRepoHistoryMode === "auto-background")
+    ) {
+      let wikiWizPaths: readonly string[] | undefined;
+      let uncommittedChangeIds: readonly string[] = [];
+      const stagingDbPath = path.resolve(
+        location.vaultRoot,
+        manifest.storage.stagingStore || ".wikiwiz/staging.sqlite",
+      );
+
+      if (location.mode === "in-repo") {
+        const recentStore = openRecentChangesStore(stagingDbPath);
+        try {
+          const pendingReceipts: readonly RecentChangeReceipt[] = recentStore
+            .listChanges({ limit: 500, includeUndone: false })
+            .filter((r) => r.gitCommitSha === null && r.relativePath.trim().length > 0);
+          wikiWizPaths = [...new Set(pendingReceipts.map((r) => r.relativePath))];
+          uncommittedChangeIds = pendingReceipts.map((r) => r.changeId);
+        } finally {
+          recentStore.close();
+        }
+      }
+
+      if (wikiWizPaths === undefined || wikiWizPaths.length > 0) {
+        const safety = inspectGitCommitSafety(location.vaultRoot);
+        if (!safety.safe) {
+          updateBindingSyncMetadata(
+            location.canonicalProjectKey,
+            location.projectRoot,
+            { syncHealth: "paused", syncMessage: safety.message },
+            options,
+          );
+          return {
+            synced: false,
+            syncHealth: "paused",
+            commitSha: null,
+            message: safety.message,
+            status: buildStatusResult(location.projectRoot, options),
+          };
+        }
+        const commitRes = commitWikiChanges({
+          workspacePath: location.vaultRoot,
+          manifest,
+          ...(wikiWizPaths !== undefined ? { paths: wikiWizPaths } : {}),
+          includeExploratory: true,
+          ...(options.author !== undefined ? { author: options.author } : {}),
+        });
+        localCommitSha = commitRes.commitSha;
+        if (
+          commitRes.committed &&
+          commitRes.commitSha !== null &&
+          uncommittedChangeIds.length > 0
+        ) {
+          const attachStore = openRecentChangesStore(stagingDbPath);
+          try {
+            attachStore.attachCommitSha(uncommittedChangeIds, commitRes.commitSha);
+          } finally {
+            attachStore.close();
+          }
+        }
+      }
+    }
+
+    const backup =
+      location.binding?.backup ??
+      readManifestExtendedFields(location.vaultRoot).storageConfig?.backup;
+
+    if (backup === undefined || backup === null || !backup.enabled || !backup.remoteUrl) {
+      const nowIso = new Date().toISOString();
+      updateBindingSyncMetadata(
+        location.canonicalProjectKey,
+        location.projectRoot,
+        { syncHealth: "synced", syncMessage: null, lastSyncedAt: nowIso },
+        options,
+      );
+      return {
+        synced: true,
+        syncHealth: "synced",
+        commitSha: localCommitSha ?? (await readHeadShaAsync(location.vaultRoot)),
+        pushed: false,
+        message:
+          localCommitSha !== null
+            ? "Committed pending wiki updates locally."
+            : "Vault is up to date.",
+        status: buildStatusResult(location.projectRoot, options),
+      };
+    }
+
+    const pull = params.pull !== false;
+    const push = params.push !== false;
+    const homeDir = resolveStorageHomeDir(options);
+
+    try {
+      const remoteResult =
+        backup.scope === "unified"
+          ? await syncManagedVaultWithUnifiedBackupAsync({
+              vaultRoot: location.vaultRoot,
+              projectRoot: location.projectRoot,
+              manifest,
+              backup,
+              pull,
+              push,
+              homeDir,
+              author: options.author,
+            })
+          : await syncVaultWithDedicatedBackupAsync({
+              vaultRoot: location.vaultRoot,
+              manifest,
+              backup,
+              pull,
+              push,
+              author: options.author,
+            });
+
+      const syncHealth: SyncHealthState =
+        remoteResult.conflictProposalIds.length > 0 ? "conflict" : "synced";
+      const nowIso = new Date().toISOString();
+      updateBindingSyncMetadata(
+        location.canonicalProjectKey,
+        location.projectRoot,
+        {
+          syncHealth,
+          syncMessage: remoteResult.conflictProposalIds.length > 0 ? remoteResult.message : null,
+          ...(syncHealth === "synced" ? { lastSyncedAt: nowIso } : {}),
+        },
+        options,
+      );
+      options.refreshRuntime?.(location.vaultRoot);
+
+      return {
+        synced: remoteResult.conflictProposalIds.length === 0,
+        syncHealth,
+        commitSha: remoteResult.commitSha ?? localCommitSha,
+        pulledCommitSha: remoteResult.pulledCommitSha,
+        pushed: remoteResult.pushed,
+        ...(remoteResult.conflictProposalIds.length > 0
+          ? { conflictProposalIds: remoteResult.conflictProposalIds }
+          : {}),
+        ...(remoteResult.stashedChangeIds.length > 0
+          ? { stashedChangeIds: remoteResult.stashedChangeIds }
+          : {}),
+        message: remoteResult.message,
+        status: buildStatusResult(location.projectRoot, options),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      updateBindingSyncMetadata(
+        location.canonicalProjectKey,
+        location.projectRoot,
+        { syncHealth: "paused", syncMessage: message },
+        options,
+      );
+      return {
+        synced: false,
+        syncHealth: "paused",
+        commitSha: localCommitSha,
+        pushed: false,
+        message,
+        status: buildStatusResult(location.projectRoot, options),
+      };
+    }
+  });
+}
+
 /** Factory returning typed RPC handlers ready for `WOS-138` wiring in `service/index.ts`. */
 export function createStorageRpcHandlers(
   runtimeFor: (params: { readonly workspacePath?: string }) => WorkspaceRuntime,
@@ -2309,6 +2860,6 @@ export function createStorageRpcHandlers(
     "storage.moveLocation": (params, context) =>
       storageMoveLocation(runtimeFor(params), params, context.signal, options),
     "storage.syncNow": (params, context) =>
-      storageSyncNow(runtimeFor(params), params, context.signal, options),
+      storageSyncNowAsync(runtimeFor(params), params, context.signal, options),
   };
 }

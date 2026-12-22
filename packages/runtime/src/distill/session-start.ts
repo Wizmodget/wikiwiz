@@ -19,6 +19,7 @@ import { formatStaticTurn1TripwireMap } from "../prompts.js";
 import type { SessionStartHookDecision } from "../contracts.js";
 import { HOST_TOOL_READ_MODE, openWorkspaceRuntime, resolveCanonicalWorkspaceRoot } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
+import { hasWikiWizManifest, resolveVaultLocation } from "../vault.js";
 
 /** Locked `D008` ceiling for the SessionStart map (`<= 250` tokens, hard cap `<= 350`). */
 export const SESSION_START_TRIPWIRE_MAX_TOKENS = 250 as const;
@@ -49,10 +50,12 @@ export interface SessionStartTripwireMap {
 export function formatSessionStartTripwireMap(
   catalog: WikiWizTripwireCatalog,
   maxTokens: number = SESSION_START_TRIPWIRE_MAX_TOKENS,
+  workspacePath?: string,
 ): SessionStartTripwireMap {
   const map = formatStaticTurn1TripwireMap({
     workspaceId: catalog.workspaceId,
     workspaceName: catalog.workspaceName,
+    ...(workspacePath !== undefined && workspacePath.trim().length > 0 ? { workspacePath } : {}),
     scopeCounts: [...catalog.scopeCounts],
     totalGuardrailCount: catalog.totalGuardrailCount,
     totalLandmineCount: catalog.totalLandmineCount,
@@ -72,6 +75,37 @@ export function formatSessionStartTripwireMap(
 }
 
 /**
+ * Resolves the canonical WikiWiz vault root for a `SessionStart` hook candidate directory.
+ *
+ * Checks in-repo canonical resolution first (`D008`), then falls back to `D018` `managed-separate`
+ * vaults via `resolveVaultLocation` (verifying `hasWikiWizManifest`). Returns `null` outside any
+ * initialized WikiWiz vault so the hook fails open with zero side effects and zero network calls.
+ */
+function resolveSessionStartVaultRoot(
+  candidate: string | undefined,
+  resolveCanonicalVaultRoot?: CanonicalVaultRootResolver,
+): string | null {
+  const canonical = resolveCanonicalWorkspaceRoot(candidate, {
+    ...(resolveCanonicalVaultRoot !== undefined ? { resolveCanonicalVaultRoot } : {}),
+  });
+  if (canonical !== null) {
+    return canonical;
+  }
+  if (typeof candidate !== "string" || candidate.trim().length === 0) {
+    return null;
+  }
+  try {
+    const location = resolveVaultLocation(candidate.trim());
+    if (location.mode === "managed-separate" && hasWikiWizManifest(location.vaultRoot)) {
+      return location.vaultRoot;
+    }
+  } catch {
+    // Best-effort lookup; fail open on unreachable managed vaults.
+  }
+  return null;
+}
+
+/**
  * Resolves the canonical workspace from the hook's `cwd`/`workspacePath` and renders the static
  * tripwire map, or returns `noop` outside a WikiWiz vault.
  *
@@ -81,11 +115,10 @@ export function evaluateSessionStartTripwire(
   input: SessionStartTripwireInput = {},
 ): SessionStartHookDecision {
   const candidate = input.workspacePath ?? input.cwd;
-  const workspacePath = resolveCanonicalWorkspaceRoot(candidate, {
-    ...(input.resolveCanonicalVaultRoot !== undefined
-      ? { resolveCanonicalVaultRoot: input.resolveCanonicalVaultRoot }
-      : {}),
-  });
+  const workspacePath = resolveSessionStartVaultRoot(
+    candidate,
+    input.resolveCanonicalVaultRoot,
+  );
   if (workspacePath === null) {
     return { kind: "noop", reason: "outside-wikiwiz-vault" };
   }
@@ -103,6 +136,7 @@ export function evaluateSessionStartTripwire(
     const decision = formatSessionStartTripwireMap(
       catalog,
       input.maxTokens ?? SESSION_START_TRIPWIRE_MAX_TOKENS,
+      workspacePath,
     );
     return { ...decision, workspacePath };
   } catch {

@@ -1,8 +1,9 @@
 /**
- * Zero-Dependency Model Context Protocol (MCP) JSON-RPC 2.0 Stdio Contracts (`D013`, `WOS-86`).
+ * Zero-Dependency Model Context Protocol (MCP) JSON-RPC 2.0 Stdio Contracts (`D013`, `WOS-86`, `WOS-170`).
  *
  * Locked upstream by `WOS-86` (`[Frontier]`) for `WOS-90` (`@wikiwiz/mcp`) and
- * `WOS-92` (`@wikiwiz/cli` `wikiwiz mcp` command).
+ * `WOS-92` (`@wikiwiz/cli` `wikiwiz mcp` command), and audited by `WOS-170` (`[Frontier]`)
+ * for full wire-contract compliance across `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
  */
 
 import type { WorkspacePickFolderHooks } from "@wikiwiz/runtime";
@@ -16,7 +17,16 @@ import type {
 
 export const JSONRPC_VERSION = "2.0" as const;
 
-export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
+/**
+ * Supported MCP protocol revisions in descending preference order (latest first, matching
+ * `@modelcontextprotocol/sdk` v1 `SUPPORTED_PROTOCOL_VERSIONS`, audited in `WOS-170`).
+ */
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
 export type McpProtocolVersion = (typeof MCP_SUPPORTED_PROTOCOL_VERSIONS)[number];
 export const DEFAULT_MCP_PROTOCOL_VERSION: McpProtocolVersion = MCP_SUPPORTED_PROTOCOL_VERSIONS[0];
 
@@ -118,7 +128,7 @@ export function createJsonRpcError(
 
 export const WIKIWIZ_MCP_SERVER_NAME = "wikiwiz-mcp" as const;
 export const WIKIWIZ_MCP_SERVER_TITLE = "WikiWiz by Wizmodget" as const;
-export const WIKIWIZ_MCP_SERVER_VERSION = "1.0.0" as const;
+export const WIKIWIZ_MCP_SERVER_VERSION = "1.0.1" as const;
 
 export const MCP_CANONICAL_PROMPT_NAMES = [
   "wikiwiz-tripwire",
@@ -179,13 +189,14 @@ export const WIKIWIZ_MCP_APP_MAX_IN_FLIGHT_CALLS = 16 as const;
 export const MCP_UI_APPS_MODES = ["auto", "always", "never"] as const;
 export type McpUiAppsMode = (typeof MCP_UI_APPS_MODES)[number];
 
-/** Exhaustive read-only vs mutating classification of all 46 `WikiWizRpcMethod` endpoints. */
+/** Exhaustive read-only vs mutating classification of all 47 `WikiWizRpcMethod` endpoints. */
 export const WIKIWIZ_UI_RPC_ACCESS_BY_METHOD = {
   "workspace.status": "query",
   "nodes.list": "query",
   "nodes.get": "query",
   "atlas.saveNode": "mutate",
   "proposals.list": "query",
+  "proposals.getRevision": "query",
   "proposals.submit": "mutate",
   "proposals.review": "mutate",
   "graph.impact": "query",
@@ -411,6 +422,7 @@ export interface McpToolDescriptor {
   readonly title?: string;
   readonly description: string;
   readonly inputSchema: WikiWizJsonSchemaNode;
+  readonly outputSchema?: WikiWizJsonSchemaNode;
   readonly annotations?: McpToolAnnotations;
   readonly _meta?: Readonly<Record<string, unknown>>;
 }
@@ -434,6 +446,7 @@ export interface McpCallToolResult {
   readonly content: readonly McpTextContent[];
   readonly isError?: boolean;
   readonly structuredContent?: Readonly<Record<string, unknown>>;
+  readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface McpPromptArgument {
@@ -444,8 +457,10 @@ export interface McpPromptArgument {
 
 export interface McpPromptDescriptor {
   readonly name: string;
+  readonly title?: string;
   readonly description?: string;
   readonly arguments?: readonly McpPromptArgument[];
+  readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface McpPromptMessage {
@@ -466,6 +481,7 @@ export interface McpGetPromptResult {
 export interface McpResourceDescriptor {
   readonly uri: string;
   readonly name: string;
+  readonly title?: string;
   readonly description?: string;
   readonly mimeType?: string;
   readonly _meta?: Readonly<Record<string, unknown>>;
@@ -474,8 +490,10 @@ export interface McpResourceDescriptor {
 export interface McpResourceTemplateDescriptor {
   readonly uriTemplate: string;
   readonly name: string;
+  readonly title?: string;
   readonly description?: string;
   readonly mimeType?: string;
+  readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface McpResourceContents {

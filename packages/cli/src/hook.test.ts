@@ -692,6 +692,129 @@ describe("wikiwiz hook pre-tool-use — Two-Horizon tracker gate", () => {
       { decision: "allow" },
     );
   });
+
+  it("WOS-188: triggers Two-Horizon gate for direct CreateIssue (mcp__ and mcp_) and wrapped call_mcp_tool CreateIssue", (t) => {
+    // 1. Direct `mcp__linear__CreateIssue` (Claude Code / canonical MCP naming)
+    const vaultDouble = seedVault(t, {
+      nodes: {
+        "wiki/architecture/federated-seam.md": TWO_HORIZON_SEAM,
+        "wiki/decisions/D009-two-horizon.md": TWO_HORIZON_DECISION,
+      },
+    });
+    const directDouble = claudePayload(
+      vaultDouble,
+      "mcp__linear__CreateIssue",
+      { team: "WizOS", title: "[Triage] Direct double underscore" },
+      "wos188-direct-double",
+    );
+    const firstDouble = runHook(directDouble);
+    assert.equal(firstDouble.status, 0);
+    assert.equal(
+      parseJsonLine<{ hookSpecificOutput: { permissionDecision: string } }>(
+        firstDouble.stdout,
+        "mcp__linear__CreateIssue deny",
+      ).hookSpecificOutput.permissionDecision,
+      "deny",
+    );
+    const secondDouble = runHook(directDouble);
+    assert.equal(secondDouble.status, 0);
+    assert.equal(secondDouble.stdout, "");
+
+    // 2. Direct `mcp_linear_linear_CreateIssue` (single-underscore naming)
+    const vaultSingle = seedVault(t, {
+      nodes: {
+        "wiki/architecture/federated-seam.md": TWO_HORIZON_SEAM,
+        "wiki/decisions/D009-two-horizon.md": TWO_HORIZON_DECISION,
+      },
+    });
+    const directSingle = claudePayload(
+      vaultSingle,
+      "mcp_linear_linear_CreateIssue",
+      { team: "WizOS", title: "[Triage] Direct single underscore" },
+      "wos188-direct-single",
+    );
+    const firstSingle = runHook(directSingle);
+    assert.equal(firstSingle.status, 0);
+    assert.equal(
+      parseJsonLine<{ hookSpecificOutput: { permissionDecision: string } }>(
+        firstSingle.stdout,
+        "mcp_linear_linear_CreateIssue deny",
+      ).hookSpecificOutput.permissionDecision,
+      "deny",
+    );
+    const secondSingle = runHook(directSingle);
+    assert.equal(secondSingle.status, 0);
+    assert.equal(secondSingle.stdout, "");
+
+    // 3. Antigravity `call_mcp_tool` wrapped `linear_linear` / `CreateIssue`
+    const vaultWrapped = seedVault(t, {
+      nodes: {
+        "wiki/architecture/federated-seam.md": TWO_HORIZON_SEAM,
+        "wiki/decisions/D009-two-horizon.md": TWO_HORIZON_DECISION,
+      },
+    });
+    const agyCreateIssue = JSON.stringify({
+      hookEventName: "PreToolUse",
+      conversationId: "wos188-agy-createissue",
+      workspacePaths: [vaultWrapped],
+      cwd: vaultWrapped,
+      toolCall: {
+        id: "tc-linear-create-1",
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "linear_linear",
+          ToolName: "CreateIssue",
+          Arguments: { team: "WizOS", title: "[Triage] Wrapped CreateIssue" },
+        },
+      },
+    });
+    const firstWrapped = runHook(agyCreateIssue, { args: ["--harness", "antigravity"] });
+    assert.equal(firstWrapped.status, 0);
+    const wrappedDecision = parseJsonLine<{ decision: string; reason: string }>(
+      firstWrapped.stdout,
+      "antigravity CreateIssue deny",
+    );
+    assert.equal(wrappedDecision.decision, "deny");
+    assert.match(wrappedDecision.reason, /Two-Horizon/u);
+
+    const secondWrapped = runHook(agyCreateIssue, { args: ["--harness", "antigravity"] });
+    assert.equal(secondWrapped.status, 0);
+    assert.deepEqual(
+      parseJsonLine(secondWrapped.stdout, "antigravity CreateIssue second allow"),
+      { decision: "allow" },
+    );
+
+    // 4. Read-only `ListIssues` passes straight through without tripping the gate.
+    const vaultRead = seedVault(t, {
+      nodes: {
+        "wiki/architecture/federated-seam.md": TWO_HORIZON_SEAM,
+        "wiki/decisions/D009-two-horizon.md": TWO_HORIZON_DECISION,
+      },
+    });
+    const listIssues = runHook(
+      JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: "wos188-agy-listissues",
+        workspacePaths: [vaultRead],
+        cwd: vaultRead,
+        toolCall: {
+          id: "tc-linear-list-1",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "linear_linear",
+            ToolName: "ListIssues",
+            Arguments: { team: "WizOS" },
+          },
+        },
+      }),
+      { args: ["--harness", "antigravity"] },
+    );
+    assert.equal(listIssues.status, 0);
+    assert.deepEqual(
+      parseJsonLine(listIssues.stdout, "antigravity ListIssues allow"),
+      { decision: "allow" },
+    );
+  });
 });
 
 describe("wikiwiz hook — multi-root workspace resolution (WOS-107)", () => {
@@ -935,5 +1058,230 @@ describe("WOS-109: native PreToolUse wire contracts for grok-build, vscode, wind
     assert.equal(kiroDeny.status, 2);
     assert.equal(kiroDeny.stdout, "");
     assert.match(kiroDeny.stderr, /wikiwiz_check/u);
+  });
+});
+
+/* -------------------------------------------------------------------------------------------- */
+/* Per-worktree commit-gate isolation (`WOS-174`)                                                */
+/* -------------------------------------------------------------------------------------------- */
+
+describe("WOS-174: wikiwiz hook pre-tool-use — multi-worktree commit-gate scoping", () => {
+  function seedWithTwoWorktrees(t: TestContext): {
+    readonly primary: string;
+    readonly wtA: string;
+    readonly wtB: string;
+    readonly isolatedEnv: NodeJS.ProcessEnv;
+  } {
+    const primary = seedVault(t, {
+      nodes: { "wiki/landmines/guarded.md": GUARDED_LANDMINE },
+      files: { "src/app.ts": "export const value = 1;\n" },
+    });
+    const fakeHome = makeTempRoot(t);
+    const wikiwizHome = path.join(fakeHome, ".wikiwiz");
+    const wtA = path.join(primary, ".worktrees", "wt-a");
+    const wtB = path.join(primary, ".worktrees", "wt-b");
+    execFileSync("git", ["-C", primary, "worktree", "add", "-q", "-b", "feat/wt-a", wtA, "main"], {
+      encoding: "utf8",
+    });
+    execFileSync("git", ["-C", primary, "worktree", "add", "-q", "-b", "feat/wt-b", wtB, "main"], {
+      encoding: "utf8",
+    });
+    return {
+      primary: fs.realpathSync(primary),
+      wtA: fs.realpathSync(wtA),
+      wtB: fs.realpathSync(wtB),
+      isolatedEnv: { HOME: fakeHome, WIKIWIZ_HOME: wikiwizHome },
+    };
+  }
+
+  function runHookWithEnv(
+    payload: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+  ): CliRunResult {
+    return runCli(["hook", "pre-tool-use"], { cwd, input: payload, env });
+  }
+
+  it("isolates edits in Worktree A from Worktree B, handles git -C / cd, and unlocks across processes", (t) => {
+    const { primary, wtA, wtB, isolatedEnv } = seedWithTwoWorktrees(t);
+
+    // Unlock pre-edit guardrail via MCP `wikiwiz_check`.
+    runCli(["mcp", "--workspace", primary], {
+      cwd: primary,
+      env: isolatedEnv,
+      input: [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            clientInfo: { name: "wos174-cli-test", version: "1.0.0" },
+            _meta: { sessionId: MCP_SESSION_ID },
+          },
+        }),
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "wikiwiz_check",
+            arguments: {
+              paths: ["src/**"],
+              plan_summary: "Initial check for multi-worktree commit-gate test.",
+            },
+            _meta: { sessionId: MCP_SESSION_ID },
+          },
+        }),
+      ]
+        .join("\n")
+        .concat("\n"),
+    });
+
+    // Edit an absolute path inside Worktree A while cwd is the primary checkout:
+    // pending edit must be tagged to Worktree A, NOT primary!
+    const editAFromPrimary = runHookWithEnv(
+      editPayload(primary, path.join(wtA, "src", "app.ts")),
+      primary,
+      isolatedEnv,
+    );
+    assert.equal(editAFromPrimary.status, 0);
+    assert.equal(editAFromPrimary.stdout, "");
+
+    // Commit in Worktree A is denied.
+    const commitADenied = runHookWithEnv(
+      claudePayload(wtA, "Bash", { command: "git commit -m 'wt-a'" }),
+      wtA,
+      isolatedEnv,
+    );
+    assert.equal(commitADenied.status, 0);
+    assert.equal(
+      parseJsonLine<{ hookSpecificOutput: { permissionDecision: string } }>(
+        commitADenied.stdout,
+        "wtA commit denied",
+      ).hookSpecificOutput.permissionDecision,
+      "deny",
+    );
+
+    // Commit in sibling Worktree B is allowed.
+    const commitBAllowed = runHookWithEnv(
+      claudePayload(wtB, "Bash", { command: "git commit -m 'wt-b'" }),
+      wtB,
+      isolatedEnv,
+    );
+    assert.equal(commitBAllowed.status, 0);
+    assert.equal(commitBAllowed.stdout, "");
+
+    // Commit in primary checkout is allowed (edit was attributed to Worktree A, not primary).
+    const commitPrimaryAllowed = runHookWithEnv(
+      claudePayload(primary, "Bash", { command: "git commit -m 'primary'" }),
+      primary,
+      isolatedEnv,
+    );
+    assert.equal(commitPrimaryAllowed.status, 0);
+    assert.equal(commitPrimaryAllowed.stdout, "");
+
+    // `git -C <wtB> commit` and `cd <wtB> && git commit` invoked from Worktree A's cwd are allowed!
+    const gitCToB = runHookWithEnv(
+      claudePayload(wtA, "Bash", { command: `git -C "${wtB}" commit -m 'wt-b'` }),
+      wtA,
+      isolatedEnv,
+    );
+    assert.equal(gitCToB.status, 0);
+    assert.equal(gitCToB.stdout, "");
+
+    const cdToB = runHookWithEnv(
+      claudePayload(wtA, "Bash", { command: `cd "${wtB}" && git commit -m 'wt-b'` }),
+      wtA,
+      isolatedEnv,
+    );
+    assert.equal(cdToB.status, 0);
+    assert.equal(cdToB.stdout, "");
+
+    // `git -C <wtA> commit` invoked from Worktree B's cwd is denied (targets Worktree A)!
+    const gitCToA = runHookWithEnv(
+      claudePayload(wtB, "Bash", { command: `git -C "${wtA}" commit -m 'wt-a'` }),
+      wtB,
+      isolatedEnv,
+    );
+    assert.equal(gitCToA.status, 0);
+    assert.equal(
+      parseJsonLine<{ hookSpecificOutput: { permissionDecision: string } }>(
+        gitCToA.stdout,
+        "git -C wtA commit denied",
+      ).hookSpecificOutput.permissionDecision,
+      "deny",
+    );
+
+    // Edit `src/app.ts` in Worktree B too so both worktrees hold pending edits on `src/app.ts`.
+    const editB = runHookWithEnv(
+      editPayload(wtB, "src/app.ts"),
+      wtB,
+      isolatedEnv,
+    );
+    assert.equal(editB.status, 0);
+    assert.equal(editB.stdout, "");
+
+    // Cross-process `wikiwiz mcp` `wikiwiz_check` targeting Worktree A's absolute path clears
+    // Worktree A WITHOUT clearing Worktree B!
+    const mcpClearA = runCli(["mcp", "--workspace", primary], {
+      cwd: primary,
+      env: isolatedEnv,
+      input: [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            clientInfo: { name: "wos174-cli-test", version: "1.0.0" },
+            _meta: { sessionId: MCP_SESSION_ID },
+          },
+        }),
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "wikiwiz_check",
+            arguments: {
+              paths: [path.join(wtA, "src", "app.ts")],
+              plan_summary: "Post-edit check for Worktree A.",
+              changes_summary: "Updated src/app.ts in Worktree A.",
+            },
+            _meta: { sessionId: MCP_SESSION_ID },
+          },
+        }),
+      ]
+        .join("\n")
+        .concat("\n"),
+    });
+    assert.equal(mcpClearA.status, 0, mcpClearA.stderr);
+
+    // Worktree A commit is now allowed.
+    const commitAAllowed = runHookWithEnv(
+      claudePayload(wtA, "Bash", { command: "git commit -m 'wt-a'" }),
+      wtA,
+      isolatedEnv,
+    );
+    assert.equal(commitAAllowed.status, 0);
+    assert.equal(commitAAllowed.stdout, "");
+
+    // Worktree B commit is still denied!
+    const commitBStillDenied = runHookWithEnv(
+      claudePayload(wtB, "Bash", { command: "git commit -m 'wt-b'" }),
+      wtB,
+      isolatedEnv,
+    );
+    assert.equal(commitBStillDenied.status, 0);
+    assert.equal(
+      parseJsonLine<{ hookSpecificOutput: { permissionDecision: string } }>(
+        commitBStillDenied.stdout,
+        "wtB commit still denied",
+      ).hookSpecificOutput.permissionDecision,
+      "deny",
+    );
   });
 });

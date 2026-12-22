@@ -801,10 +801,29 @@ describe("WikiWizSpine — Home row, drag resize & closed-by-default folders (`W
     mounted.unmount();
   });
 
-  it("flattens a single-subcategory chapter and renders folders only when two or more exist (`D010`)", async () => {
+  it("flattens a single-subcategory or all-singleton chapter and renders folders only when multi-doc topics exist (`D010`, `WOS-199`)", async () => {
+    const multiDocCatalog: readonly NodeCatalogItem[] = [
+      ...CATCHUP_BASE_CATALOG,
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "D001-hybrid-git-markdown-storage")!,
+        id: "D002-core-engine-index",
+        title: "D002: Core Engine Index",
+        topic: "Core engine",
+        relativePath: "wiki/decisions/D002-core-engine-index.md",
+      },
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "D004-spine-first-left-sidebar-surface")!,
+        id: "D005-calm-two-mode-spine",
+        title: "D005: Calm Two-Mode Spine",
+        topic: "Interface",
+        status: "ratified-decision",
+        relativePath: "wiki/decisions/D005-calm-two-mode-spine.md",
+      },
+    ];
     const mounted = mountTestComponent(
       WikiWizSpine,
       baseProps({
+        catalogItems: multiDocCatalog,
         expandedChapterIds: ["why-we-build", "decisions", "live-systems", "guardrails"],
       }),
     );
@@ -858,9 +877,36 @@ describe("WikiWizSpine — Home row, drag resize & closed-by-default folders (`W
   it("keys subcategory expansion per chapter so a same-named folder never opens in another chapter (`D010`)", async () => {
     const topicToggles: string[] = [];
     const expandedChanges: Array<readonly string[]> = [];
+    const multiCoreEngineCatalog: readonly NodeCatalogItem[] = [
+      ...CATCHUP_BASE_CATALOG,
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "D001-hybrid-git-markdown-storage")!,
+        id: "D002-core-engine-index",
+        title: "D002: Core Engine Index",
+        topic: "Core engine",
+        relativePath: "wiki/decisions/D002-core-engine-index.md",
+      },
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "D004-spine-first-left-sidebar-surface")!,
+        id: "D005-calm-two-mode-spine",
+        title: "D005: Calm Two-Mode Spine",
+        topic: "Interface",
+        status: "ratified-decision",
+        relativePath: "wiki/decisions/D005-calm-two-mode-spine.md",
+      },
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "spec-sqlite-ddl-v1")!,
+        id: "arch-core-engine-runtime",
+        title: "Architecture: Core Engine Runtime",
+        type: "architecture",
+        topic: "Core engine",
+        relativePath: "wiki/architecture/arch-core-engine-runtime.md",
+      },
+    ];
     const mounted = mountTestComponent(
       WikiWizSpine,
       baseProps({
+        catalogItems: multiCoreEngineCatalog,
         expandedChapterIds: ["decisions", "live-systems"],
         expandedTopicIds: [],
         onToggleTopicId: (topicKey: string) => topicToggles.push(topicKey),
@@ -904,6 +950,7 @@ describe("WikiWizSpine — Home row, drag resize & closed-by-default folders (`W
     // Opening a scoped key reveals only that chapter's folder.
     mounted.rerender(
       baseProps({
+        catalogItems: multiCoreEngineCatalog,
         expandedChapterIds: ["decisions", "live-systems"],
         expandedTopicIds: ["decisions/topic:core-engine"],
       }),
@@ -927,6 +974,7 @@ describe("WikiWizSpine — Home row, drag resize & closed-by-default folders (`W
     // Sprint 6 legacy unscoped ids still work, but only for the first owning chapter (`live-systems`).
     mounted.rerender(
       baseProps({
+        catalogItems: multiCoreEngineCatalog,
         expandedChapterIds: ["live-systems", "decisions"],
         expandedTopicIds: ["topic:core-engine"],
       }),
@@ -951,6 +999,7 @@ describe("WikiWizSpine — Home row, drag resize & closed-by-default folders (`W
     const uncontrolled = mountTestComponent(
       WikiWizSpine,
       baseProps({
+        catalogItems: multiCoreEngineCatalog,
         expandedChapterIds: ["decisions"],
         expandedTopicIds: [],
         onExpandedTopicIdsChange: (next: readonly string[]) => expandedChanges.push(next),
@@ -1072,9 +1121,39 @@ describe("WikiWizSpine - Sprint 7 bubbled dots, Sweeper & Background AI popover 
   }
 
   it("bubbles the 6px pending dot onto collapsed categories and subcategories (`D010`)", async () => {
+    const multiCoreEngineCatalog: readonly NodeCatalogItem[] = [
+      ...CATCHUP_BASE_CATALOG,
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "D001-hybrid-git-markdown-storage")!,
+        id: "D002-core-engine-index",
+        title: "D002: Core Engine Index",
+        topic: "Core engine",
+        relativePath: "wiki/decisions/D002-core-engine-index.md",
+      },
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "D004-spine-first-left-sidebar-surface")!,
+        id: "D005-calm-two-mode-spine",
+        title: "D005: Calm Two-Mode Spine",
+        topic: "Interface",
+        status: "ratified-decision",
+        relativePath: "wiki/decisions/D005-calm-two-mode-spine.md",
+      },
+      {
+        ...CATCHUP_BASE_CATALOG.find((item) => item.id === "spec-sqlite-ddl-v1")!,
+        id: "arch-core-engine-runtime",
+        title: "Architecture: Core Engine Runtime",
+        type: "architecture",
+        topic: "Core engine",
+        relativePath: "wiki/architecture/arch-core-engine-runtime.md",
+      },
+    ];
     const mounted = mountTestComponent(
       WikiWizSpine,
-      sprint7Props({ expandedChapterIds: [], expandedTopicIds: [] }),
+      sprint7Props({
+        catalogItems: multiCoreEngineCatalog,
+        expandedChapterIds: [],
+        expandedTopicIds: [],
+      }),
     );
 
     // 1. Everything is closed: only the chapter that owns the pending document bubbles.
@@ -1113,7 +1192,11 @@ describe("WikiWizSpine - Sprint 7 bubbled dots, Sweeper & Background AI popover 
 
     // 2. Expanding the chapter moves the dot down to the collapsed subcategory.
     mounted.rerender(
-      sprint7Props({ expandedChapterIds: ["live-systems"], expandedTopicIds: [] }),
+      sprint7Props({
+        catalogItems: multiCoreEngineCatalog,
+        expandedChapterIds: ["live-systems"],
+        expandedTopicIds: [],
+      }),
     );
     assert.equal(
       mounted.findAll((el) => el.props["data-spine-chapter-proposal-dot"] === "true").length,
@@ -1142,6 +1225,7 @@ describe("WikiWizSpine - Sprint 7 bubbled dots, Sweeper & Background AI popover 
     // 3. Expanding the subcategory reveals the target row and hides the parent bubble.
     mounted.rerender(
       sprint7Props({
+        catalogItems: multiCoreEngineCatalog,
         expandedChapterIds: ["live-systems"],
         expandedTopicIds: ["live-systems/topic:core-engine"],
       }),
@@ -1164,6 +1248,74 @@ describe("WikiWizSpine - Sprint 7 bubbled dots, Sweeper & Background AI popover 
       ),
       true,
       "the deepest visible container is the pending document itself",
+    );
+
+    mounted.unmount();
+  });
+
+  it("folds singleton topics into direct chapter rows and graduates shipped strategic bets to Foundations (`WOS-193`)", async () => {
+    const shippedBet: NodeCatalogItem = {
+      ...CATCHUP_BASE_CATALOG[0]!,
+      id: "bet-shipped-onboarding",
+      title: "Strategic Bet: Existing-project onboarding",
+      navTitle: "Existing-project onboarding",
+      type: "strategic-bet",
+      layer: "choices",
+      status: "active-truth",
+      delivery: "shipped",
+      topic: "Strategy & mission",
+      relativePath: "wiki/strategic-bets/bet-shipped-onboarding.md",
+    };
+
+    const mounted = mountTestComponent(
+      WikiWizSpine,
+      sprint7Props({
+        catalogItems: [...CATCHUP_BASE_CATALOG, shippedBet],
+        expandedChapterIds: ["why-we-build", "live-systems"],
+        expandedTopicIds: [],
+      }),
+    );
+
+    // 1. Shipped strategic bet sits in Foundations with zero badges, and Future direction hides.
+    assert.equal(
+      mounted.findByAttr("data-spine-chapter", "future-direction"),
+      null,
+      "Future direction hides when only shipped strategic bets exist",
+    );
+    const shippedRow = mounted.findByAttr("data-spine-doc", "bet-shipped-onboarding");
+    assert.ok(shippedRow, "shipped strategic bet must render inside Foundations");
+    assert.equal(shippedRow.props["data-settled-baseline"], "true");
+    assert.equal(
+      shippedRow.children.filter(
+        (child) =>
+          typeof child !== "string" &&
+          child.props.className === "ww-spine-doc-signals",
+      ).length,
+      0,
+      "shipped strategic bet wears zero badges under Dark-Cockpit rules",
+    );
+
+    // 2. Singleton `Core engine` (1 doc) in `Live systems` folds directly out of a 1-item folder
+    //    while multi-doc `Interface` (2 docs) stays a collapsed folder, and the singleton's
+    //    pending-proposal dot renders directly once `Live systems` opens.
+    assert.equal(
+      mounted.findByAttr("data-spine-topic-toggle-key", "live-systems/topic:core-engine"),
+      null,
+      "1-document topic alongside multi-doc folder must not render a noisy 1-item folder",
+    );
+    assert.ok(
+      mounted.findByAttr("data-spine-topic-toggle-key", "live-systems/topic:interface"),
+      "multi-doc Interface folder stays collapsible",
+    );
+    const directSingletonRow = mounted.findByAttr("data-spine-doc", "spec-sqlite-ddl-v1");
+    assert.ok(
+      directSingletonRow,
+      "folded singleton renders directly under Live systems without an extra folder click",
+    );
+    assert.equal(
+      subtreeHasAttr(directSingletonRow, "data-spine-proposal-dot", "true"),
+      true,
+      "folded singleton row still displays its 6px pending-proposal dot",
     );
 
     mounted.unmount();

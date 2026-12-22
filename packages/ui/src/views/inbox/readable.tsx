@@ -970,46 +970,234 @@ export interface ProposalStaleBannerProps {
   readonly onDismissOutdated: () => void;
   readonly onEditAgainstCurrent: () => void;
   readonly submitting?: boolean;
+  readonly missingAncestor?: boolean;
+  readonly autoMergedSectionCount?: number;
+  readonly conflictSectionCount?: number;
+  readonly keepBothMarkdown?: string | null;
+  readonly onKeepBoth?: () => void;
+  readonly onDraftCombined?: () => void;
 }
 
 /**
- * Amber guard for `proposal.baseFreshness === "stale-base"` (`D007`, `WOS-47`): the draft was
- * written against an older document revision, so blind one-click certification is disabled.
+ * Normalizes prose for duplicate-summary checks (lowercase, strip Markdown syntax/punctuation/spaces).
+ */
+export function normalizeProseForDedup(raw: string): string {
+  return toPlainSummaryText(stripCaptureProvenanceFooter(raw))
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/**
+ * Returns `true` when the card/hunk summary sentence already appears identically in the proposed
+ * prose body so we never print the exact same sentence twice on screen.
+ */
+export function isDuplicateSummaryProse(summary: string, proposedBody: string): boolean {
+  const normSummary = normalizeProseForDedup(summary);
+  if (normSummary.length < 16) {
+    return false;
+  }
+  const normBody = normalizeProseForDedup(proposedBody);
+  if (normBody.length === 0) {
+    return false;
+  }
+  return normBody === normSummary || normBody.includes(normSummary);
+}
+
+/**
+ * Composes a safe, marker-free fallback combined Markdown when `item.keepBothMarkdown` is absent
+ * on a diverged draft (`WOS-192`).
+ */
+export function buildKeepBothFallbackMarkdown(
+  currentMarkdown: string,
+  proposedMarkdown: string,
+): string {
+  const current = currentMarkdown.trimEnd();
+  const proposedBody = stripCaptureProvenanceFooter(
+    proposedMarkdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/u, ""),
+  ).trim();
+  if (current.length === 0) {
+    return proposedMarkdown;
+  }
+  if (proposedBody.length === 0) {
+    return currentMarkdown;
+  }
+  if (current.includes(proposedBody)) {
+    return currentMarkdown;
+  }
+  return `${current}\n\n---\n\n**Alternative proposed note:**\n\n${proposedBody}\n`;
+}
+
+/**
+ * Calm neutral overlap notice for diverged drafts (`WOS-192`, `D007` Sprint 18 amendment):
+ * subtle warm tint, NO thick left border, zero Git jargon, never says "outdated".
  */
 export function ProposalStaleBanner({
   t,
   onDismissOutdated,
   onEditAgainstCurrent,
   submitting = false,
+  missingAncestor = false,
+  autoMergedSectionCount = 0,
+  conflictSectionCount = 0,
+  keepBothMarkdown,
+  onKeepBoth,
+  onDraftCombined,
 }: ProposalStaleBannerProps): JSX.Element {
+  const [keepBothPreviewOpen, setKeepBothPreviewOpen] = useState<boolean>(false);
+  const [readyOpen, setReadyOpen] = useState<boolean>(false);
+
+  const summaryParts: string[] = [];
+  if (conflictSectionCount > 0) {
+    summaryParts.push(
+      conflictSectionCount === 1
+        ? t("overlapConflictCountOne")
+        : t("overlapConflictCountMany", { count: conflictSectionCount }),
+    );
+  }
+  if (autoMergedSectionCount > 0) {
+    summaryParts.push(
+      autoMergedSectionCount === 1
+        ? t("overlapReadyCountOne")
+        : t("overlapReadyCountMany", { count: autoMergedSectionCount }),
+    );
+  }
+
   return (
     <div
-      className="ww-ds-callout ww-ds-callout-caution ww-inline-hunk-stale"
+      className="ww-overlap-notice ww-inline-hunk-stale"
       role="note"
       data-inline-stale-banner="true"
     >
-      <div className="ww-ds-callout-title">{t("staleProposalTitle")}</div>
-      <div className="ww-ds-callout-body">{t("staleProposalBody")}</div>
-      <div className="ww-inline-hunk-stale-actions">
-        <button
-          type="button"
-          className="ww-btn"
-          data-action="inline-dismiss-outdated"
-          disabled={submitting}
-          onClick={onDismissOutdated}
-        >
-          {t("staleProposalDismissAction")}
-        </button>
-        <button
-          type="button"
-          className="ww-btn"
-          data-action="inline-edit-against-current"
-          disabled={submitting}
-          onClick={onEditAgainstCurrent}
-        >
-          {t("staleProposalEditAction")}
-        </button>
+      <div className="ww-overlap-notice-title">{t("staleProposalTitle")}</div>
+      <div className="ww-overlap-notice-body">
+        {missingAncestor ? t("staleProposalMissingAncestorBody") : t("staleProposalBody")}
       </div>
+
+      {summaryParts.length > 0 ? (
+        <div className="ww-overlap-section-meta">
+          <span>{summaryParts.join(" · ")}</span>
+          {autoMergedSectionCount > 0 ? (
+            <button
+              type="button"
+              className="ww-overlap-link-btn"
+              data-action="toggle-ready-sections"
+              aria-expanded={readyOpen}
+              onClick={() => setReadyOpen((open) => !open)}
+            >
+              {readyOpen ? t("overlapHideReady") : t("overlapShowReady")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {readyOpen && autoMergedSectionCount > 0 ? (
+        <div className="ww-overlap-ready-note" data-overlap-ready-sections="true">
+          {t("teamConflictAutoMergedNote", { count: autoMergedSectionCount })}
+        </div>
+      ) : null}
+
+      {keepBothPreviewOpen && typeof keepBothMarkdown === "string" && keepBothMarkdown.trim().length > 0 ? (
+        <div className="ww-overlap-keepboth-preview" data-overlap-keepboth-preview="true">
+          <div className="ww-overlap-keepboth-head">
+            <span>{t("overlapKeepBothPreviewHeading")}</span>
+            <button
+              type="button"
+              className="ww-overlap-link-btn"
+              onClick={() => setKeepBothPreviewOpen(false)}
+            >
+              {t("overlapBackAction")}
+            </button>
+          </div>
+          <div className="ww-overlap-keepboth-body">
+            <div className="ww-overlap-keepboth-label">{t("overlapKeepBothCombinedLabel")}</div>
+            <RichMarkdownArticle
+              markdown={stripCaptureProvenanceFooter(
+                keepBothMarkdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/u, ""),
+              )}
+              stripLeadingH1={false}
+            />
+          </div>
+          {onKeepBoth ? (
+            <div className="ww-inline-hunk-stale-actions">
+              <button
+                type="button"
+                className="ww-btn ww-btn-primary"
+                data-action="apply-keep-both"
+                disabled={submitting}
+                onClick={onKeepBoth}
+              >
+                {t("overlapApplyKeepBothAction")}
+              </button>
+              <button
+                type="button"
+                className="ww-btn"
+                disabled={submitting}
+                onClick={() => setKeepBothPreviewOpen(false)}
+              >
+                {t("actionCancel")}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div
+          className="ww-inline-hunk-stale-actions ww-overlap-actions"
+          data-overlap-actions="true"
+          data-overlap-has-ai={onDraftCombined ? "true" : "false"}
+        >
+          <div className="ww-overlap-actions-primary">
+            {onKeepBoth ? (
+              <button
+                type="button"
+                className="ww-btn ww-btn-primary"
+                data-action="inline-keep-both"
+                disabled={submitting}
+                onClick={() => {
+                  if (typeof keepBothMarkdown === "string" && keepBothMarkdown.trim().length > 0) {
+                    setKeepBothPreviewOpen(true);
+                    return;
+                  }
+                  onKeepBoth();
+                }}
+              >
+                {t("overlapKeepBothAction")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ww-btn"
+              data-action="inline-edit-against-current"
+              disabled={submitting}
+              onClick={onEditAgainstCurrent}
+            >
+              {t("staleProposalEditAction")}
+            </button>
+            {onDraftCombined ? (
+              <button
+                type="button"
+                className="ww-btn"
+                data-action="inline-draft-combined"
+                disabled={submitting}
+                onClick={onDraftCombined}
+              >
+                {t("teamConflictDraftCombined")}
+              </button>
+            ) : null}
+          </div>
+          <div className="ww-overlap-actions-secondary">
+            <button
+              type="button"
+              className="ww-btn ww-btn-ghost ww-overlap-dismiss-btn"
+              data-action="inline-dismiss-outdated"
+              disabled={submitting}
+              onClick={onDismissOutdated}
+            >
+              {t("staleProposalDismissAction")}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

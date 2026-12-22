@@ -20,7 +20,7 @@
  * declared unconditionally before any early `return`.
  */
 
-import { type JSX, useEffect, useMemo, useRef, useState } from "react";
+import { type JSX, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   AI_API_KEY_PROVIDERS,
   type AiApiKeyProvider,
@@ -67,6 +67,9 @@ import {
   createPlanningDraft,
   type PlanningDraft,
 } from "./workspace-boundary.js";
+
+/** Canonical public homepage URL for quiet Settings footer attribution (`D017`). */
+export const WIKIWIZ_HOMEPAGE_URL = "https://wizmodget.com/wikiwiz" as const;
 
 export type LegacySettingsTabInput = WikiWizSettingsTabId | "sharing";
 
@@ -645,6 +648,7 @@ export interface SettingsModalProps {
   readonly onGlobalAiUpdated?: (settings: AiGlobalSettings) => void;
   readonly onUpdateChecked?: (result: AppCheckUpdateResult) => void;
   readonly onAddProject?: () => void | Promise<void>;
+  readonly openExternalUrl?: (url: string) => void | Promise<void>;
 }
 
 /**
@@ -674,6 +678,7 @@ export function SettingsModal({
   onGlobalAiUpdated,
   onUpdateChecked,
   onAddProject,
+  openExternalUrl,
 }: SettingsModalProps): JSX.Element | null {
   const isZh = detectZhLocale(t, locale);
   const compact = resolveInitialCompact(compactProp, viewportWidthPx);
@@ -1054,13 +1059,26 @@ export function SettingsModal({
   );
 
   const aiSourceOptions = useMemo<readonly CustomDropdownOption<BackgroundAiSource>[]>(() => {
-    const hostLabel = aiSettings.capabilities.hostLabel || (isZh ? "当前应用" : "Host");
+    const rawHostLabel = (aiSettings.capabilities.hostLabel ?? "").trim();
+    const normalizedHostLabel = rawHostLabel.toLowerCase();
+    const isGenericHostLabel =
+      rawHostLabel.length === 0 ||
+      normalizedHostLabel === "this app" ||
+      normalizedHostLabel === "host" ||
+      rawHostLabel === "当前应用";
+    const hostBuiltinLabel = isGenericHostLabel
+      ? isZh
+        ? "使用内置应用模型"
+        : "Use built-in app model"
+      : isZh
+        ? `使用 ${rawHostLabel}`
+        : `Use ${rawHostLabel}`;
     return BACKGROUND_AI_SOURCES.map((source) => {
       switch (source) {
         case "host-builtin":
           return {
             value: source,
-            label: isZh ? `使用 ${hostLabel}` : `Use ${hostLabel}`,
+            label: hostBuiltinLabel,
             description: isZh
               ? "使用当前宿主应用的内置模型或后台助手"
               : "Use your current app's built-in model or background assistant",
@@ -1810,6 +1828,26 @@ export function SettingsModal({
 
   const dialogTitle = isZh ? "设置" : "Settings";
 
+  const handleAttributionClick = (event: MouseEvent<HTMLAnchorElement>): void => {
+    if (typeof openExternalUrl === "function") {
+      event.preventDefault();
+      void openExternalUrl(WIKIWIZ_HOMEPAGE_URL);
+    }
+  };
+
+  const attributionLink = (
+    <a
+      className="ww-settings-attribution-link"
+      href={WIKIWIZ_HOMEPAGE_URL}
+      target="_blank"
+      rel="noopener noreferrer"
+      data-settings-action="open-attribution"
+      onClick={handleAttributionClick}
+    >
+      WikiWiz by Wizmodget ↗
+    </a>
+  );
+
   return (
     <div
       className="ww-settings-backdrop"
@@ -1865,7 +1903,7 @@ export function SettingsModal({
           >
             <div className="ww-settings-rail-group" data-settings-scope-group="project">
               <div className="ww-settings-rail-heading">
-                {isZh ? `当前项目（${activeName}）` : `This project (${activeName})`}
+                {isZh ? "当前项目" : "This project"}
               </div>
               {WIKIWIZ_SETTINGS_PROJECT_TAB_IDS.map((tabId) => {
                 const active = activeTab === tabId;
@@ -1908,6 +1946,10 @@ export function SettingsModal({
                 );
               })}
             </div>
+
+            <footer className="ww-settings-rail-footer" data-settings-attribution="true">
+              {attributionLink}
+            </footer>
           </aside>
         )}
 
@@ -2805,7 +2847,7 @@ export function SettingsModal({
                               void handleUpdateGlobalAi({ source: "ollama" });
                             }}
                           >
-                            {isZh ? "切换到本地模型" : "Switch to local model"}
+                            {isZh ? "本地模型" : "Local model"}
                           </button>
                           <button
                             type="button"
@@ -2816,7 +2858,18 @@ export function SettingsModal({
                               void handleUpdateGlobalAi({ source: "api-key" });
                             }}
                           >
-                            {isZh ? "使用 API 密钥" : "Use an API key"}
+                            {isZh ? "API 密钥" : "API key"}
+                          </button>
+                          <button
+                            type="button"
+                            className="ww-boundary-ghost-btn"
+                            data-ai-action="test-connection"
+                            disabled={aiBusy}
+                            onClick={() => {
+                              void handleTestAiConnection();
+                            }}
+                          >
+                            {isZh ? "测试连接" : "Test connection"}
                           </button>
                         </div>
                       ) : null}
@@ -3092,7 +3145,8 @@ export function SettingsModal({
                   </div>
                 ) : null}
 
-                {aiSettings.source !== "off" ? (
+                {aiSettings.source !== "off" &&
+                !(aiSettings.source === "host-builtin" && !aiSettings.capabilities.hostBuiltinAvailable) ? (
                   <div className="ww-settings-inline-actions">
                     <button
                       type="button"
@@ -3245,6 +3299,12 @@ export function SettingsModal({
               </div>
             ) : null}
           </div>
+
+          {compact ? (
+            <footer className="ww-settings-sheet-footer" data-settings-attribution="true">
+              {attributionLink}
+            </footer>
+          ) : null}
         </div>
       </div>
     </div>

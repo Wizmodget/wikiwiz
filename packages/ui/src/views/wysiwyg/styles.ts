@@ -29,17 +29,75 @@ export const WYSIWYG_VIEW_CSS = `
 .ww-wy-props {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
+}
+
+.ww-wy-props-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 6px;
+  font-size: 12.5px;
+  font-weight: var(--ww-weight-regular, 400);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-wy-props-summary-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ww-wy-props-toggle {
+  appearance: none;
+  flex: none;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 6px;
+  margin-inline-start: -6px;
+  border-radius: var(--ww-radius-control, 10px);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: var(--ww-weight-medium, 500);
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ww-wy-props-toggle:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.ww-wy-props-toggle:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline-offset: 1px;
+}
+
+.ww-wy-props-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   padding: 14px;
   border-radius: var(--ww-radius-panel, 14px);
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 1px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-layer-1);
 }
 
 .ww-wy-props-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 10px;
+}
+
+.ww-wy-props-advanced {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l3);
 }
 
 .ww-wy-title-row {
@@ -51,17 +109,24 @@ export const WYSIWYG_VIEW_CSS = `
 
 .ww-wy-title-input {
   flex: 1 1 320px;
+  width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: 8px 10px;
-  border-radius: var(--ww-radius-control, 10px);
-  border: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-base);
+  padding: 4px 0;
+  border: 0;
+  border-radius: var(--ww-radius-chip, 6px);
+  background: transparent;
   color: var(--dsw-alias-label-primary);
   font-family: inherit;
-  font-size: 18px;
+  font-size: 22px;
   font-weight: var(--ww-weight-medium, 500);
-  line-height: 1.3;
+  letter-spacing: -0.02em;
+  line-height: 1.28;
+}
+
+.ww-wy-title-input:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline-offset: 2px;
 }
 
 .ww-wy-prop-field {
@@ -163,35 +228,50 @@ export const WYSIWYG_VIEW_CSS = `
   top: -20px;
   z-index: 6;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   margin-top: 4px;
-  padding: 6px 8px;
+  padding: 4px 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: var(--ww-radius-panel, 14px);
   border: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-base);
   box-shadow: 0 -2px 0 2px var(--dsw-alias-bg-layer-page, var(--dsw-alias-bg-base));
 }
 
+.ww-wy-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.ww-wy-tool-slot {
+  display: contents;
+}
+
 .ww-wy-tool-sep {
+  flex: none;
   width: 1px;
-  height: 18px;
-  margin: 0 4px;
+  height: 16px;
+  margin: 0 3px;
   background: var(--dsw-alias-border-l2);
 }
 
 .ww-wy-tool {
   box-sizing: border-box;
-  min-width: 30px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--ww-radius-control, 10px);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  border-radius: var(--ww-radius-chip, 6px);
   border: 1px solid transparent;
   background: none;
   color: var(--dsw-alias-label-secondary);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: var(--ww-weight-medium, 500);
   line-height: 1;
   cursor: pointer;

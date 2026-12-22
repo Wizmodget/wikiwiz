@@ -110,6 +110,15 @@ export interface ZeroProjectWelcomeViewProps {
   readonly onOpenHelp?: () => void;
 }
 
+export interface ActiveHandoffSession {
+  readonly projectName: string;
+  readonly storageMode: StorageMode;
+  readonly mode: "direct-chat" | "clipboard-prompt";
+  readonly hostLabel: string;
+  readonly copyablePrompt: string;
+  readonly copiedToClipboard: boolean;
+}
+
 export interface PrimerOnboardingViewProps {
   readonly rpc: WikiWizRpcClient;
   readonly scope: WikiWebActiveScope;
@@ -122,6 +131,8 @@ export interface PrimerOnboardingViewProps {
   ) => void | Promise<AiHandoffActionResult | void>;
   readonly globalAiSettings?: AiGlobalSettings | null;
   readonly supportsCodingAgentHandoff?: boolean;
+  readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
+  readonly onHandoffInitiated?: (session: ActiveHandoffSession) => void;
   readonly onReconnectBackup?: (vaultSlug: string) => void | Promise<void>;
 }
 
@@ -148,8 +159,10 @@ export interface HomeViewExtendedProps extends HomeViewProps {
   ) => void | Promise<AiHandoffActionResult | void>;
   /** Optional cross-vault jump handler (`D021` §3; wired from `WikiWebShell` in `WOS-159`). */
   readonly onJumpToWorkspace?: (workspacePath: string, nodeId?: string) => void;
-  /** Optional explicit flag enabling closed-API `"Draft with your coding agent"` handoff (`D023`). */
+  /** Optional explicit flag enabling closed-API coding-agent handoff (`D023`). */
   readonly supportsCodingAgentHandoff?: boolean;
+  /** Optional Plane A coding-agent handoff delivery mode (`D023` §1, `WOS-182`). */
+  readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
   /** Optional callback to reconnect a matched backup (`D018` / `D022`). */
   readonly onReconnectBackup?: (vaultSlug: string) => void | Promise<void>;
 }
@@ -246,6 +259,113 @@ function DisclosureChevron(): JSX.Element {
   );
 }
 
+function FolderIcon(): JSX.Element {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2 4.5 A1.5 1.5 0 0 1 3.5 3 H6.2 L7.6 4.5 H12.5 A1.5 1.5 0 0 1 14 6 V11.5 A1.5 1.5 0 0 1 12.5 13 H3.5 A1.5 1.5 0 0 1 2 11.5 Z" />
+    </svg>
+  );
+}
+
+function CopyIcon(): JSX.Element {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.8" />
+      <path d="M10.5 5.5 V3.8 A1.3 1.3 0 0 0 9.2 2.5 H3.8 A1.3 1.3 0 0 0 2.5 3.8 V9.2 A1.3 1.3 0 0 0 3.8 10.5 H5.5" />
+    </svg>
+  );
+}
+
+function CheckIcon(): JSX.Element {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.2 8.4 L6.4 11.6 L12.8 4.8" />
+    </svg>
+  );
+}
+
+function ArrowLeftIcon(): JSX.Element {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M10.5 3.5 L6 8 L10.5 12.5" />
+    </svg>
+  );
+}
+
+function SparkIcon(): JSX.Element {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 1.5 L9.5 6.5 L14.5 8 L9.5 9.5 L8 14.5 L6.5 9.5 L1.5 8 L6.5 6.5 Z" />
+    </svg>
+  );
+}
+
+function folderSlugFromPath(folderPath: string | undefined | null): string {
+  if (typeof folderPath !== "string") {
+    return "";
+  }
+  const clean = folderPath.trim().replace(/[\\/]+$/u, "");
+  if (clean.length === 0) {
+    return "";
+  }
+  const parts = clean.split(/[\\/]+/u).filter((p) => p.length > 0);
+  return parts.at(-1) ?? "";
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    const nav = globalThis.navigator as
+      | { readonly clipboard?: { readonly writeText?: (value: string) => Promise<void> } }
+      | undefined;
+    if (typeof nav?.clipboard?.writeText === "function") {
+      await nav.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Ignore clipboard restrictions in headless or sandboxed environments.
+  }
+  return false;
+}
+
 /**
  * Calm zero-project welcome screen (`D022` §3) shown when no folder or workspace is active.
  * Replaces VS Code's dormant error banner with host-open folders (`Open in this window`) and
@@ -259,7 +379,6 @@ export function ZeroProjectWelcomeView({
   supportsNativePicker: propSupportsNativePicker,
   onFolderSelected,
   onWorkspaceRegistered,
-  onOpenHelp,
 }: ZeroProjectWelcomeViewProps): JSX.Element {
   useEffect(() => mountHomeViewStyles(), []);
 
@@ -402,35 +521,73 @@ export function ZeroProjectWelcomeView({
 
         {folders.length > 0 ? (
           <div className="ww-welcome-section" data-welcome-open-folders="true">
-            <p className="ww-welcome-section-label">{tr("welcomeOpenInWindow")}</p>
+            <div className="ww-onb-field-head">
+              <p className="ww-welcome-section-label">{tr("welcomeOpenInWindow")}</p>
+              <span className="ww-onb-muted">
+                {tr("welcomeFoldersCount", { count: folders.length })}
+              </span>
+            </div>
             <div className="ww-welcome-folder-list">
-              {folders.map((folder) => (
-                <div
-                  key={folder.folderPath}
-                  className="ww-welcome-folder-row"
-                  data-welcome-folder-row={folder.folderPath}
-                >
-                  <span className="ww-welcome-folder-meta">
-                    <span className="ww-welcome-folder-name">{folder.displayName}</span>
-                    {folder.matchedBackupVaultSlug ? (
-                      <span className="ww-welcome-backup-chip">{tr("welcomeBackupFound")}</span>
-                    ) : null}
-                  </span>
-                  <button
-                    type="button"
-                    className="ww-welcome-open-btn"
-                    data-welcome-open-folder={folder.folderPath}
-                    disabled={busy}
-                    onClick={() => {
-                      void openFolderPath(folder.folderPath, folder.displayName);
-                    }}
+              {folders.map((folder) => {
+                const slug = folderSlugFromPath(folder.folderPath);
+                const isReady = folder.alreadyInitialized === true;
+                const hasBackup = !isReady && Boolean(folder.matchedBackupVaultSlug);
+                const subtitle = isReady
+                  ? tr("welcomeStatusReady")
+                  : hasBackup
+                    ? tr("welcomeStatusBackup")
+                    : slug.length > 0
+                      ? `${tr("welcomeStatusExisting")} · ${slug}`
+                      : tr("welcomeStatusExisting");
+                const actionLabel = isReady
+                  ? tr("welcomeOpenFolderAction")
+                  : hasBackup
+                    ? tr("welcomeReconnectAction")
+                    : tr("welcomeSetupFolderAction");
+                return (
+                  <div
+                    key={folder.folderPath}
+                    className="ww-welcome-folder-row"
+                    data-welcome-folder-row={folder.folderPath}
                   >
-                    {folder.alreadyInitialized
-                      ? tr("welcomeOpenFolderAction")
-                      : tr("welcomeSetupFolderAction")}
-                  </button>
-                </div>
-              ))}
+                    <span className="ww-welcome-folder-meta">
+                      <span className="ww-welcome-folder-icon">
+                        <FolderIcon />
+                      </span>
+                      <span className="ww-welcome-folder-text">
+                        <span className="ww-welcome-folder-name-line">
+                          <span className="ww-welcome-folder-name">{folder.displayName}</span>
+                          {isReady ? (
+                            <span className="ww-onb-pill" data-welcome-status="ready">
+                              {tr("welcomeReadyBadge")}
+                            </span>
+                          ) : null}
+                          {hasBackup ? (
+                            <span
+                              className="ww-onb-pill ww-onb-pill-success"
+                              data-welcome-status="backup"
+                            >
+                              {tr("welcomeBackupFound")}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="ww-welcome-folder-sub">{subtitle}</span>
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="ww-welcome-open-btn"
+                      data-welcome-open-folder={folder.folderPath}
+                      disabled={busy}
+                      onClick={() => {
+                        void openFolderPath(folder.folderPath, folder.displayName);
+                      }}
+                    >
+                      {actionLabel}
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -446,7 +603,8 @@ export function ZeroProjectWelcomeView({
                 void handleChooseFolder();
               }}
             >
-              {picking ? tr("welcomeChoosingFolder") : tr("welcomeChooseFolder")}
+              <FolderIcon />
+              <span>{picking ? tr("welcomeChoosingFolder") : tr("welcomeChooseFolder")}</span>
             </button>
           </div>
         ) : (
@@ -487,6 +645,7 @@ export function ZeroProjectWelcomeView({
                 {busy ? tr("welcomeOpeningPath") : tr("welcomeOpenPathAction")}
               </button>
             </div>
+            <p className="ww-welcome-remote-note">{tr("welcomeRemoteFallbackNote")}</p>
           </div>
         )}
 
@@ -494,19 +653,6 @@ export function ZeroProjectWelcomeView({
           <p className="ww-home-onboarding-error" role="alert" data-welcome-error="true">
             {errorText}
           </p>
-        ) : null}
-
-        {onOpenHelp ? (
-          <div className="ww-home-empty-links">
-            <button
-              type="button"
-              className="ww-home-empty-link"
-              data-home-action="open-help"
-              onClick={onOpenHelp}
-            >
-              {tr("homeEmptyHowItWorks")}
-            </button>
-          </div>
         ) : null}
       </section>
     </article>
@@ -526,6 +672,8 @@ export function PrimerOnboardingView({
   onHandoffAction,
   globalAiSettings: propGlobalAiSettings,
   supportsCodingAgentHandoff,
+  codingAgentHandoffMode: propHandoffMode,
+  onHandoffInitiated,
   onReconnectBackup,
 }: PrimerOnboardingViewProps): JSX.Element {
   useEffect(() => mountHomeViewStyles(), []);
@@ -540,6 +688,8 @@ export function PrimerOnboardingView({
   });
   const [onboardingRetryNonce, setOnboardingRetryNonce] = useState<number>(0);
 
+  // Calm two-step progressive setup for existing folders (`WOS-182`).
+  const [setupStep, setSetupStep] = useState<1 | 2>(1);
   // D022 §4: editable project name derived strictly from folder basename (ignoring package.json)
   const [projectNameInput, setProjectNameInput] = useState<string>(() =>
     humanizeFolderBasename(scope.workspacePath),
@@ -549,7 +699,7 @@ export function PrimerOnboardingView({
   const [inRepoHistoryMode, setInRepoHistoryMode] = useState<InRepoHistoryMode>("with-project");
   // D022 §4: CustomDropdown starter-draft model selector defaulting to best available
   const [selectedStarterModelId, setSelectedStarterModelId] = useState<string | null>(null);
-  // D022 §4: optional task tracker disclosure collapsed by default
+  // D022 §4: optional task tracker / more setup options disclosure collapsed by default
   const [plannerExpanded, setPlannerExpanded] = useState<boolean>(false);
   const [onboardingPlanningDraft, setOnboardingPlanningDraft] = useState<PlanningDraft>(() =>
     createPlanningDraft(null),
@@ -564,12 +714,28 @@ export function PrimerOnboardingView({
   >({ status: "idle" });
 
   const mountedRef = useRef<boolean>(true);
+  const onboardingRootRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
   }, []);
+
+  // Scroll the stage back to top when switching between Step 1 and Step 2 so compact sidebars
+  // never clip the step bar or Back button under the header (`WOS-183` visual review).
+  useEffect(() => {
+    let cursor: HTMLElement | null = onboardingRootRef.current ?? null;
+    while (cursor !== null && cursor !== undefined) {
+      if (typeof cursor.scrollTop === "number" && cursor.scrollTop > 0) {
+        cursor.scrollTop = 0;
+      }
+      cursor = cursor.parentElement ?? null;
+    }
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo(0, 0);
+    }
+  }, [setupStep]);
 
   // Zero-LLM source scan + live model disclosure before a single token is spent (`D011` / `D022`).
   useEffect(() => {
@@ -669,6 +835,14 @@ export function PrimerOnboardingView({
     [tr],
   );
 
+  const effectiveHandoffMode: "direct-chat" | "clipboard-prompt" =
+    propHandoffMode ?? "direct-chat";
+  const effectiveHostLabel =
+    effectiveGlobalAi?.capabilities?.hostLabel?.trim() || "coding assistant";
+  const folderSlug = folderSlugFromPath(
+    onboardingPreviewData?.workspacePath ?? scope.workspacePath,
+  );
+
   const showCodingAgentHandoff = useMemo(() => {
     if (availableStarterModels.length > 0) {
       return false;
@@ -682,6 +856,57 @@ export function PrimerOnboardingView({
     return effectiveGlobalAi?.capabilities?.planeA === "coding-agent-handoff";
   }, [availableStarterModels.length, effectiveGlobalAi, supportsCodingAgentHandoff]);
 
+  const executeVaultInitialize = useCallback(
+    async (
+      mode: OnboardingRunMode,
+      options?: { readonly includePlanning?: boolean },
+    ): Promise<OnboardingRunResult> => {
+      const cleanName = projectNameInput.trim();
+      const planning =
+        options?.includePlanning === true
+          ? buildWorkspacePlanningConfig(onboardingPlanningDraft)
+          : undefined;
+      const payload: OnboardingInitializeParams = {
+        mode,
+        storageMode,
+        ...(scope.workspacePath !== undefined
+          ? { workspacePath: scope.workspacePath }
+          : {}),
+        ...(cleanName.length > 0 ? { projectName: cleanName } : {}),
+        ...(storageMode === "in-repo" && isGitRepo ? { inRepoHistoryMode } : {}),
+        ...(mode === "starter-pack" && selectedStarterModelId !== null
+          ? { starterModelId: selectedStarterModelId }
+          : {}),
+        ...(planning !== undefined ? { planning } : {}),
+      };
+
+      if (typeof rpc.initializeOnboarding === "function") {
+        try {
+          return await rpc.initializeOnboarding(payload);
+        } catch (initErr) {
+          if (!isUnsupportedRpcMethodError(initErr) || typeof rpc.runOnboarding !== "function") {
+            throw initErr;
+          }
+          return await rpc.runOnboarding(payload);
+        }
+      }
+      if (typeof rpc.runOnboarding === "function") {
+        return await rpc.runOnboarding(payload);
+      }
+      throw new Error("onboarding.initialize is unavailable");
+    },
+    [
+      inRepoHistoryMode,
+      isGitRepo,
+      onboardingPlanningDraft,
+      projectNameInput,
+      rpc,
+      scope.workspacePath,
+      selectedStarterModelId,
+      storageMode,
+    ],
+  );
+
   const handleOnboardingSubmit = useCallback(
     (mode: OnboardingRunMode, options?: { readonly includePlanning?: boolean }) => {
       if (onboardingRun.status === "loading") {
@@ -690,41 +915,7 @@ export function PrimerOnboardingView({
       setOnboardingRun({ status: "loading", mode });
       void (async () => {
         try {
-          const cleanName = projectNameInput.trim();
-          const planning =
-            options?.includePlanning === true
-              ? buildWorkspacePlanningConfig(onboardingPlanningDraft)
-              : undefined;
-          const payload: OnboardingInitializeParams = {
-            mode,
-            storageMode,
-            ...(scope.workspacePath !== undefined
-              ? { workspacePath: scope.workspacePath }
-              : {}),
-            ...(cleanName.length > 0 ? { projectName: cleanName } : {}),
-            ...(storageMode === "in-repo" && isGitRepo ? { inRepoHistoryMode } : {}),
-            ...(mode === "starter-pack" && selectedStarterModelId !== null
-              ? { starterModelId: selectedStarterModelId }
-              : {}),
-            ...(planning !== undefined ? { planning } : {}),
-          };
-
-          let result: OnboardingRunResult;
-          if (typeof rpc.initializeOnboarding === "function") {
-            try {
-              result = await rpc.initializeOnboarding(payload);
-            } catch (initErr) {
-              if (!isUnsupportedRpcMethodError(initErr) || typeof rpc.runOnboarding !== "function") {
-                throw initErr;
-              }
-              result = await rpc.runOnboarding(payload);
-            }
-          } else if (typeof rpc.runOnboarding === "function") {
-            result = await rpc.runOnboarding(payload);
-          } else {
-            throw new Error("onboarding.initialize is unavailable");
-          }
-
+          const result = await executeVaultInitialize(mode, options);
           if (!mountedRef.current) {
             return;
           }
@@ -737,18 +928,7 @@ export function PrimerOnboardingView({
         }
       })();
     },
-    [
-      inRepoHistoryMode,
-      isGitRepo,
-      onboardingPlanningDraft,
-      onboardingRun.status,
-      onOnboardingCompleted,
-      projectNameInput,
-      rpc,
-      scope.workspacePath,
-      selectedStarterModelId,
-      storageMode,
-    ],
+    [executeVaultInitialize, onboardingRun.status, onOnboardingCompleted],
   );
 
   const handleHandoff = useCallback(() => {
@@ -756,32 +936,77 @@ export function PrimerOnboardingView({
       return;
     }
     const cleanName = titleProjectName || "this project";
+    const workspaceLabel = scope.workspacePath ? ` (workspace: ${scope.workspacePath})` : "";
+    const defaultPrompt = `/wikiwiz-onboard\nDraft a starter knowledge base for ${cleanName}${workspaceLabel} and stage the drafts in Inbox for review.`;
     const handoffParams: AiHandoffActionParams = {
       action: "onboard-starter-pack",
       ...(scope.workspacePath !== undefined ? { workspacePath: scope.workspacePath } : {}),
       skillName: "wikiwiz-onboard",
-      prompt: `Set up a starter knowledge base for ${cleanName} (${storageMode}) and stage drafts in Inbox.`,
+      prompt: defaultPrompt,
       target: "new",
     };
     setHandoffState({ status: "loading" });
     void (async () => {
       try {
-        let message = tr("onboardingHandoffDone");
+        // Vault-first handoff (`WOS-182`, `D018`, `D023` §1):
+        // Persist user's explicit storage mode & project name first (0 LLM calls).
+        let initResult: OnboardingRunResult | null = null;
+        if (
+          typeof rpc.initializeOnboarding === "function" ||
+          typeof rpc.runOnboarding === "function"
+        ) {
+          initResult = await executeVaultInitialize("empty-vault", {
+            includePlanning: onboardingPlanningDraft.mode === "external-tracker",
+          });
+        }
+
+        let res: AiHandoffActionResult | void;
         if (typeof onHandoffAction === "function") {
-          const res = await onHandoffAction(handoffParams);
-          if (res && typeof res.message === "string" && res.message.trim().length > 0) {
-            message = res.message.trim();
-          }
+          res = await onHandoffAction(handoffParams);
         } else if (typeof rpc.handoffAiAction === "function") {
-          const res = await rpc.handoffAiAction(handoffParams);
-          if (res.message.trim().length > 0) {
-            message = res.message.trim();
-          }
+          res = await rpc.handoffAiAction(handoffParams);
         } else {
           throw new Error("ai.handoffAction is unavailable");
         }
+
+        const copyablePrompt =
+          res && typeof res.copyablePrompt === "string" && res.copyablePrompt.trim().length > 0
+            ? res.copyablePrompt.trim()
+            : defaultPrompt;
+        const resolvedMode: "direct-chat" | "clipboard-prompt" =
+          effectiveHandoffMode === "clipboard-prompt" ||
+          !res ||
+          res.dispatched === false ||
+          res.mode === "clipboard-fallback" ||
+          res.mode === "unsupported"
+            ? "clipboard-prompt"
+            : "direct-chat";
+
+        let copiedToClipboard = false;
+        if (resolvedMode === "clipboard-prompt") {
+          copiedToClipboard = await copyTextToClipboard(copyablePrompt);
+        }
+
+        const message =
+          res && typeof res.message === "string" && res.message.trim().length > 0
+            ? res.message.trim()
+            : resolvedMode === "clipboard-prompt"
+              ? tr("handoffBadgePromptCopied")
+              : tr("onboardingHandoffDone");
+
         if (mountedRef.current) {
           setHandoffState({ status: "done", message });
+        }
+        onHandoffInitiated?.({
+          projectName: cleanName,
+          storageMode,
+          mode: resolvedMode,
+          hostLabel: effectiveHostLabel,
+          copyablePrompt,
+          copiedToClipboard,
+        });
+        if (initResult !== null) {
+          await onOnboardingCompleted?.(initResult);
         }
       } catch {
         if (mountedRef.current) {
@@ -789,7 +1014,21 @@ export function PrimerOnboardingView({
         }
       }
     })();
-  }, [handoffState.status, onHandoffAction, rpc, scope.workspacePath, storageMode, titleProjectName, tr]);
+  }, [
+    effectiveHandoffMode,
+    effectiveHostLabel,
+    executeVaultInitialize,
+    handoffState.status,
+    onHandoffAction,
+    onHandoffInitiated,
+    onOnboardingCompleted,
+    onboardingPlanningDraft.mode,
+    rpc,
+    scope.workspacePath,
+    storageMode,
+    titleProjectName,
+    tr,
+  ]);
 
   const handleOnboardingRetry = useCallback(() => {
     setOnboardingRetryNonce((nonce) => nonce + 1);
@@ -801,7 +1040,7 @@ export function PrimerOnboardingView({
     <div className="ww-home-onboarding-storage" data-onboarding-storage="true">
       <p className="ww-home-onboarding-field-label">{tr("onboardingStorageLabel")}</p>
       <div
-        className="ww-home-onboarding-radio-group"
+        className="ww-onb-radio-stack"
         role="radiogroup"
         aria-label={tr("onboardingStorageLabel")}
         data-onboarding-storage-group="true"
@@ -809,40 +1048,52 @@ export function PrimerOnboardingView({
         <button
           type="button"
           role="radio"
-          className="ww-home-onboarding-radio-card"
+          className="ww-home-onboarding-radio-card ww-onb-radio-card-row"
           aria-checked={storageMode === "managed-separate" ? "true" : "false"}
           data-onboarding-storage-mode="managed-separate"
           data-active={storageMode === "managed-separate" ? "true" : "false"}
           onClick={() => setStorageMode("managed-separate")}
         >
-          <span className="ww-home-onboarding-radio-title">
-            {tr("onboardingStorageSeparateTitle")}
+          <span className="ww-onb-radio-ring" aria-hidden="true">
+            <span className="ww-onb-radio-dot" />
           </span>
-          <span className="ww-home-onboarding-radio-desc">
-            {tr("onboardingStorageSeparateDesc")}
+          <span className="ww-onb-radio-body">
+            <span className="ww-home-onboarding-radio-title">
+              {tr("onboardingStorageSeparateTitle")}
+            </span>
+            <span className="ww-home-onboarding-radio-desc">
+              {tr("onboardingStorageSeparateDesc")}
+            </span>
+            <span className="ww-onb-radio-note">{tr("onboardingStorageSeparateNote")}</span>
           </span>
         </button>
 
         <button
           type="button"
           role="radio"
-          className="ww-home-onboarding-radio-card"
+          className="ww-home-onboarding-radio-card ww-onb-radio-card-row"
           aria-checked={storageMode === "in-repo" ? "true" : "false"}
           data-onboarding-storage-mode="in-repo"
           data-active={storageMode === "in-repo" ? "true" : "false"}
           onClick={() => setStorageMode("in-repo")}
         >
-          <span className="ww-home-onboarding-radio-title">
-            {tr("onboardingStorageInRepoTitle")}
+          <span className="ww-onb-radio-ring" aria-hidden="true">
+            <span className="ww-onb-radio-dot" />
           </span>
-          <span className="ww-home-onboarding-radio-desc">
-            {tr("onboardingStorageInRepoDesc")}
+          <span className="ww-onb-radio-body">
+            <span className="ww-home-onboarding-radio-title">
+              {tr("onboardingStorageInRepoTitle")}
+            </span>
+            <span className="ww-home-onboarding-radio-desc">
+              {tr("onboardingStorageInRepoDesc")}
+            </span>
+            <span className="ww-onb-radio-note">{tr("onboardingStorageInRepoNote")}</span>
           </span>
         </button>
       </div>
 
       {storageMode === "in-repo" && isGitRepo ? (
-        <div className="ww-home-onboarding-storage" data-onboarding-history-group="true">
+        <div className="ww-onb-nested-panel" data-onboarding-history-group="true">
           <p className="ww-home-onboarding-field-label">{tr("onboardingHistoryLabel")}</p>
           <div
             className="ww-home-onboarding-radio-group"
@@ -852,34 +1103,44 @@ export function PrimerOnboardingView({
             <button
               type="button"
               role="radio"
-              className="ww-home-onboarding-radio-card"
+              className="ww-home-onboarding-radio-card ww-onb-radio-card-row"
               aria-checked={inRepoHistoryMode === "with-project" ? "true" : "false"}
               data-onboarding-history-mode="with-project"
               data-active={inRepoHistoryMode === "with-project" ? "true" : "false"}
               onClick={() => setInRepoHistoryMode("with-project")}
             >
-              <span className="ww-home-onboarding-radio-title">
-                {tr("onboardingHistoryWithProjectTitle")}
+              <span className="ww-onb-radio-ring" aria-hidden="true">
+                <span className="ww-onb-radio-dot" />
               </span>
-              <span className="ww-home-onboarding-radio-desc">
-                {tr("onboardingHistoryWithProjectDesc")}
+              <span className="ww-onb-radio-body">
+                <span className="ww-home-onboarding-radio-title">
+                  {tr("onboardingHistoryWithProjectTitle")}
+                </span>
+                <span className="ww-home-onboarding-radio-desc">
+                  {tr("onboardingHistoryWithProjectDesc")}
+                </span>
               </span>
             </button>
 
             <button
               type="button"
               role="radio"
-              className="ww-home-onboarding-radio-card"
+              className="ww-home-onboarding-radio-card ww-onb-radio-card-row"
               aria-checked={inRepoHistoryMode === "auto-background" ? "true" : "false"}
               data-onboarding-history-mode="auto-background"
               data-active={inRepoHistoryMode === "auto-background" ? "true" : "false"}
               onClick={() => setInRepoHistoryMode("auto-background")}
             >
-              <span className="ww-home-onboarding-radio-title">
-                {tr("onboardingHistoryAutoTitle")}
+              <span className="ww-onb-radio-ring" aria-hidden="true">
+                <span className="ww-onb-radio-dot" />
               </span>
-              <span className="ww-home-onboarding-radio-desc">
-                {tr("onboardingHistoryAutoDesc")}
+              <span className="ww-onb-radio-body">
+                <span className="ww-home-onboarding-radio-title">
+                  {tr("onboardingHistoryAutoTitle")}
+                </span>
+                <span className="ww-home-onboarding-radio-desc">
+                  {tr("onboardingHistoryAutoDesc")}
+                </span>
               </span>
             </button>
           </div>
@@ -887,6 +1148,135 @@ export function PrimerOnboardingView({
       ) : null}
     </div>
   );
+
+  const renderPlannerFields = (): JSX.Element => (
+    <div data-home-onboarding-planner-body="true">
+      <p className="ww-home-onboarding-planner-body">{tr("onboardingPlannerBody")}</p>
+      <div
+        className="ww-home-onboarding-planner-choices"
+        role="group"
+        aria-label={tr("onboardingPlannerTitle")}
+      >
+        <button
+          type="button"
+          className="ww-home-onboarding-planner-choice"
+          data-home-onboarding-planner-mode="external-tracker"
+          data-selected={
+            onboardingPlanningDraft.mode === "external-tracker" ? "true" : "false"
+          }
+          aria-pressed={onboardingPlanningDraft.mode === "external-tracker"}
+          onClick={() =>
+            setOnboardingPlanningDraft((prev) =>
+              applyPlanningPreset(prev, prev.preset === "none" ? "linear" : prev.preset),
+            )
+          }
+        >
+          {tr("onboardingPlannerConnect")}
+        </button>
+        <button
+          type="button"
+          className="ww-home-onboarding-planner-choice"
+          data-home-onboarding-planner-mode="knowledge-only"
+          data-selected={
+            onboardingPlanningDraft.mode === "knowledge-only" ? "true" : "false"
+          }
+          aria-pressed={onboardingPlanningDraft.mode === "knowledge-only"}
+          onClick={() =>
+            setOnboardingPlanningDraft((prev) => ({
+              ...prev,
+              mode: "knowledge-only",
+              adapter: "none",
+            }))
+          }
+        >
+          {tr("onboardingPlannerKnowledgeOnly")}
+        </button>
+      </div>
+      {onboardingPlanningDraft.mode === "external-tracker" ? (
+        <div
+          className="ww-home-onboarding-planner-presets"
+          data-home-onboarding-planner-presets="true"
+        >
+          <CustomDropdown<OnboardingPlannerPreset>
+            size="sm"
+            value={
+              ONBOARDING_PLANNER_PRESETS.some(
+                (preset) => preset.id === onboardingPlanningDraft.preset,
+              )
+                ? (onboardingPlanningDraft.preset as OnboardingPlannerPreset)
+                : "linear"
+            }
+            options={plannerPresetOptions}
+            onChange={(preset) =>
+              setOnboardingPlanningDraft((prev) => applyPlanningPreset(prev, preset))
+            }
+            aria-label={tr("onboardingPlannerPresetSelectLabel")}
+            data-testid="onboarding-planner-preset-dropdown"
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const renderBackupBanner = (): JSX.Element | null =>
+    matchedBackupSlug !== null ? (
+      <div className="ww-onb-callout ww-onb-callout-success" data-onboarding-backup-match="true">
+        <div className="ww-onb-callout-row">
+          <div>
+            <p className="ww-onb-callout-title">{tr("onboardingBackupMatchedTitle")}</p>
+            <p className="ww-onb-callout-desc">{tr("onboardingBackupMatchedBody")}</p>
+          </div>
+          {onReconnectBackup ? (
+            <button
+              type="button"
+              className="ww-home-onboarding-handoff-btn"
+              data-home-onboarding-action="reconnect-backup"
+              onClick={() => {
+                void onReconnectBackup(matchedBackupSlug);
+              }}
+            >
+              {tr("onboardingBackupReconnectAction")}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    ) : null;
+
+  const renderStepHeader = (): JSX.Element => (
+    <div className="ww-onb-step-bar" data-onboarding-step-bar="true">
+      <div className="ww-onb-step-pills" role="tablist" aria-label={tr("onboardingAriaLabel")}>
+        <button
+          type="button"
+          className="ww-onb-step-pill"
+          data-onboarding-step-pill="1"
+          data-active={setupStep === 1 ? "true" : "false"}
+          data-done={setupStep === 2 ? "true" : "false"}
+          aria-pressed={setupStep === 1}
+          onClick={() => setSetupStep(1)}
+        >
+          {tr("onboardingStep1Label")}
+        </button>
+        <span className="ww-onb-step-sep" aria-hidden="true">
+          {"\u203a"}
+        </span>
+        <button
+          type="button"
+          className="ww-onb-step-pill"
+          data-onboarding-step-pill="2"
+          data-active={setupStep === 2 ? "true" : "false"}
+          aria-pressed={setupStep === 2}
+          onClick={() => setSetupStep(2)}
+        >
+          {tr("onboardingStep2Label")}
+        </button>
+      </div>
+    </div>
+  );
+
+  const isClipboardHandoff = effectiveHandoffMode === "clipboard-prompt";
+  const disclosureLabel = showCodingAgentHandoff
+    ? tr("onboardingMoreOptionsToggle")
+    : tr("onboardingPlannerToggle");
 
   return (
     <article
@@ -897,32 +1287,41 @@ export function PrimerOnboardingView({
       aria-label={tr("onboardingAriaLabel")}
     >
       <section
+        ref={onboardingRootRef}
         className="ww-home-onboarding"
         data-home-onboarding="true"
         data-onboarding-folder-kind={isEmptyFolder ? "empty" : "existing"}
+        data-onboarding-step={isEmptyFolder ? "1" : String(setupStep)}
         aria-labelledby="ww-home-onboarding-title"
       >
-        <h1
-          className="ww-home-onboarding-title"
-          id="ww-home-onboarding-title"
-          data-home-onboarding-title="true"
-        >
-          {titleProjectName.length > 0
-            ? tr("onboardingTitle", { project: titleProjectName })
-            : tr("onboardingTitleNoName")}
-        </h1>
-        <p className="ww-home-onboarding-lede">
-          {isEmptyFolder ? tr("onboardingEmptyLede") : tr("onboardingLede")}
-        </p>
-
         {onboardingPreview.status === "loading" ? (
-          <p className="ww-home-state" role="status" data-home-onboarding-state="loading">
-            {tr("onboardingLoading")}
-          </p>
+          <>
+            <h1
+              className="ww-home-onboarding-title"
+              id="ww-home-onboarding-title"
+              data-home-onboarding-title="true"
+            >
+              {titleProjectName.length > 0
+                ? tr("onboardingStep1Title", { project: titleProjectName })
+                : tr("onboardingStep1TitleNoName")}
+            </h1>
+            <p className="ww-home-state" role="status" data-home-onboarding-state="loading">
+              {tr("onboardingLoading")}
+            </p>
+          </>
         ) : null}
 
         {onboardingPreview.status === "error" ? (
           <div className="ww-home-onboarding-error" data-home-onboarding-state="error">
+            <h1
+              className="ww-home-onboarding-title"
+              id="ww-home-onboarding-title"
+              data-home-onboarding-title="true"
+            >
+              {titleProjectName.length > 0
+                ? tr("onboardingStep1Title", { project: titleProjectName })
+                : tr("onboardingStep1TitleNoName")}
+            </h1>
             <p role="alert">{tr("onboardingPreviewError")}</p>
             <div className="ww-home-onboarding-error-actions">
               <button
@@ -937,11 +1336,31 @@ export function PrimerOnboardingView({
           </div>
         ) : null}
 
-        {onboardingPreview.status === "ready" ? (
+        {onboardingPreview.status === "ready" && isEmptyFolder ? (
           <>
+            <h1
+              className="ww-home-onboarding-title"
+              id="ww-home-onboarding-title"
+              data-home-onboarding-title="true"
+            >
+              {titleProjectName.length > 0
+                ? tr("onboardingStep1Title", { project: titleProjectName })
+                : tr("onboardingStep1TitleNoName")}
+            </h1>
+            <p className="ww-home-onboarding-lede">{tr("onboardingEmptyFolderLede")}</p>
+
+            {renderBackupBanner()}
+
             <label className="ww-home-onboarding-field">
-              <span className="ww-home-onboarding-field-label">
-                {tr("onboardingProjectNameLabel")}
+              <span className="ww-onb-field-head">
+                <span className="ww-home-onboarding-field-label">
+                  {tr("onboardingProjectNameLabel")}
+                </span>
+                {folderSlug.length > 0 ? (
+                  <span className="ww-onb-muted">
+                    {tr("onboardingFolderLabel", { slug: folderSlug })}
+                  </span>
+                ) : null}
               </span>
               <input
                 type="text"
@@ -954,241 +1373,272 @@ export function PrimerOnboardingView({
               />
             </label>
 
-            {matchedBackupSlug !== null ? (
-              <div className="ww-home-onboarding-backup-banner" data-onboarding-backup-match="true">
-                <span>{tr("onboardingBackupMatchedNotice")}</span>
-                {onReconnectBackup ? (
-                  <button
-                    type="button"
-                    className="ww-home-onboarding-link-btn"
-                    data-home-onboarding-action="reconnect-backup"
-                    onClick={() => {
-                      void onReconnectBackup(matchedBackupSlug);
-                    }}
-                  >
-                    {tr("onboardingBackupReconnectAction")}
-                  </button>
+            {renderStorageSelector()}
+
+            <div className="ww-home-onboarding-actions">
+              <button
+                type="button"
+                className="ww-home-onboarding-primary"
+                data-home-onboarding-action="empty-vault"
+                disabled={onboardingRun.status === "loading"}
+                onClick={() => handleOnboardingSubmit("empty-vault", { includePlanning: false })}
+              >
+                {onboardingRunMode === "empty-vault" && onboardingRun.status === "loading"
+                  ? tr("onboardingEmptyLoading")
+                  : tr("onboardingCreateKnowledgeBase")}
+              </button>
+            </div>
+          </>
+        ) : null}
+
+        {onboardingPreview.status === "ready" && !isEmptyFolder && setupStep === 1 ? (
+          <>
+            {renderStepHeader()}
+
+            <h1
+              className="ww-home-onboarding-title"
+              id="ww-home-onboarding-title"
+              data-home-onboarding-title="true"
+            >
+              {titleProjectName.length > 0
+                ? tr("onboardingStep1Title", { project: titleProjectName })
+                : tr("onboardingStep1TitleNoName")}
+            </h1>
+            <p className="ww-home-onboarding-lede">{tr("onboardingStep1Lede")}</p>
+
+            {renderBackupBanner()}
+
+            <label className="ww-home-onboarding-field">
+              <span className="ww-onb-field-head">
+                <span className="ww-home-onboarding-field-label">
+                  {tr("onboardingProjectNameLabel")}
+                </span>
+                {folderSlug.length > 0 ? (
+                  <span className="ww-onb-muted">
+                    {tr("onboardingFolderLabel", { slug: folderSlug })}
+                  </span>
                 ) : null}
-              </div>
-            ) : null}
+              </span>
+              <input
+                type="text"
+                className="ww-home-onboarding-input"
+                data-home-onboarding-name-input="true"
+                autoComplete="off"
+                placeholder={tr("onboardingProjectNamePlaceholder")}
+                value={projectNameInput}
+                onChange={(event) => setProjectNameInput(event.currentTarget.value)}
+              />
+            </label>
 
             {renderStorageSelector()}
 
-            {isEmptyFolder ? (
-              <div className="ww-home-onboarding-actions">
-                <button
-                  type="button"
-                  className="ww-home-onboarding-primary"
-                  data-home-onboarding-action="empty-vault"
-                  disabled={onboardingRun.status === "loading"}
-                  onClick={() => handleOnboardingSubmit("empty-vault", { includePlanning: false })}
-                >
-                  {onboardingRunMode === "empty-vault" && onboardingRun.status === "loading"
-                    ? tr("onboardingEmptyLoading")
-                    : tr("onboardingCreateKnowledgeBase")}
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="ww-home-onboarding-sources" data-home-onboarding-sources="true">
-                  <p className="ww-home-onboarding-sources-label">
-                    {tr("onboardingSourcesLabel")}
-                  </p>
-                  {onboardingChips.length > 0 || onboardingCommitCount > 0 ? (
-                    <ul className="ww-home-onboarding-chips">
-                      {onboardingChips.map((chip) => (
-                        <li
-                          key={chip.kind}
-                          className="ww-home-onboarding-chip"
-                          data-home-onboarding-source={chip.kind}
-                          data-home-onboarding-source-count={String(chip.count)}
-                        >
-                          <span>{tr(ONBOARDING_SOURCE_LABEL_KEYS[chip.kind])}</span>
-                          <span className="ww-home-onboarding-chip-count">{chip.count}</span>
-                        </li>
-                      ))}
-                      {onboardingCommitCount > 0 ? (
-                        <li
-                          className="ww-home-onboarding-chip"
-                          data-home-onboarding-source="commits"
-                          data-home-onboarding-source-count={String(onboardingCommitCount)}
-                        >
-                          <span>
-                            {tr("onboardingCommits", { count: onboardingCommitCount })}
-                          </span>
-                        </li>
-                      ) : null}
-                    </ul>
-                  ) : (
-                    <p className="ww-home-onboarding-sources-empty">
-                      {tr("onboardingSourcesEmpty")}
-                    </p>
-                  )}
-                </div>
+            <div className="ww-home-onboarding-actions">
+              <button
+                type="button"
+                className="ww-home-onboarding-primary"
+                data-home-onboarding-action="continue-step-2"
+                onClick={() => setSetupStep(2)}
+              >
+                <span>{tr("onboardingContinueAction")}</span>
+                <span aria-hidden="true">{"\u2192"}</span>
+              </button>
+            </div>
+          </>
+        ) : null}
 
-                {availableStarterModels.length > 0 ? (
-                  <div
-                    className="ww-home-onboarding-field"
-                    data-home-onboarding-model="model"
-                  >
+        {onboardingPreview.status === "ready" && !isEmptyFolder && setupStep === 2 ? (
+          <>
+            {renderStepHeader()}
+
+            <div className="ww-onb-back-row">
+              <button
+                type="button"
+                className="ww-onb-back-btn"
+                data-home-onboarding-action="back-to-storage"
+                onClick={() => setSetupStep(1)}
+              >
+                <ArrowLeftIcon />
+                <span>{tr("onboardingBackToStorage")}</span>
+              </button>
+            </div>
+
+            <h1
+              className="ww-home-onboarding-title"
+              id="ww-home-onboarding-title"
+              data-home-onboarding-title="true"
+            >
+              {tr("onboardingStep2Title")}
+            </h1>
+
+            <div className="ww-home-onboarding-sources" data-home-onboarding-sources="true">
+              {onboardingChips.length > 0 || onboardingCommitCount > 0 ? (
+                <>
+                  <span className="ww-home-onboarding-sources-label">
+                    {tr("onboardingSourcesInlineLabel")}
+                  </span>
+                  <ul className="ww-home-onboarding-chips">
+                    {onboardingChips.map((chip) => (
+                      <li
+                        key={chip.kind}
+                        className="ww-home-onboarding-chip"
+                        data-home-onboarding-source={chip.kind}
+                        data-home-onboarding-source-count={String(chip.count)}
+                      >
+                        <span>{tr(ONBOARDING_SOURCE_LABEL_KEYS[chip.kind])}</span>
+                        <span className="ww-home-onboarding-chip-count">{chip.count}</span>
+                      </li>
+                    ))}
+                    {onboardingCommitCount > 0 ? (
+                      <li
+                        className="ww-home-onboarding-chip"
+                        data-home-onboarding-source="commits"
+                        data-home-onboarding-source-count={String(onboardingCommitCount)}
+                      >
+                        <span>{tr("onboardingSourceHistory")}</span>
+                        <span className="ww-home-onboarding-chip-count">
+                          {onboardingCommitCount}
+                        </span>
+                      </li>
+                    ) : null}
+                  </ul>
+                </>
+              ) : (
+                <p className="ww-home-onboarding-sources-empty">
+                  {tr("onboardingSourcesEmpty")}
+                </p>
+              )}
+            </div>
+
+            {availableStarterModels.length > 0 ? (
+              <div className="ww-onb-callout" data-home-onboarding-model="model">
+                <div className="ww-home-onboarding-field">
+                  <span className="ww-onb-field-head">
                     <span className="ww-home-onboarding-field-label">
                       {tr("onboardingModelStarterLabel")}
                     </span>
-                    <CustomDropdown<string>
-                      value={selectedStarterModelId}
-                      options={modelDropdownOptions}
-                      onChange={(nextModel) => setSelectedStarterModelId(nextModel)}
-                      aria-label={tr("onboardingModelStarterLabel")}
-                      data-testid="onboarding-model-dropdown"
-                    />
-                  </div>
-                ) : (
-                  <div
-                    className="ww-home-onboarding-model"
-                    data-home-onboarding-model={onboardingModel.offline ? "offline" : "model"}
-                  >
-                    <span className="ww-home-onboarding-model-label">
-                      {tr("onboardingModelLabel")}
-                    </span>
-                    <div className="ww-home-onboarding-model-row">
-                      <span className="ww-home-onboarding-model-value">
-                        {onboardingModel.offline
-                          ? tr("onboardingModelOffline")
-                          : tr("onboardingModelLine", { model: onboardingModel.modelLabel })}
-                      </span>
-                      {onOpenAiSettings ? (
-                        <button
-                          type="button"
-                          className="ww-home-onboarding-link-btn"
-                          data-home-onboarding-action="configure-ai"
-                          onClick={onOpenAiSettings}
-                        >
-                          {tr("onboardingConfigureAiLink")}
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                )}
-
-                {showCodingAgentHandoff ? (
-                  <div
-                    className="ww-home-onboarding-field"
-                    data-home-onboarding-handoff="true"
-                  >
-                    <div className="ww-home-onboarding-actions">
-                      <button
-                        type="button"
-                        className="ww-home-onboarding-handoff-btn"
-                        data-home-onboarding-action="handoff-coding-agent"
-                        disabled={handoffState.status === "loading"}
-                        onClick={handleHandoff}
-                      >
-                        {handoffState.status === "loading"
-                          ? tr("onboardingHandoffLoading")
-                          : tr("onboardingHandoffAction")}
-                      </button>
-                    </div>
-                    {handoffState.status === "done" || handoffState.status === "error" ? (
-                      <p
-                        className="ww-home-onboarding-handoff-status"
-                        role={handoffState.status === "error" ? "alert" : "status"}
-                        data-home-onboarding-handoff-status={handoffState.status}
-                      >
-                        {handoffState.message}
-                      </p>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <div className="ww-home-onboarding-planner" data-home-onboarding-planner="true">
+                    <span className="ww-onb-muted">{tr("onboardingModelDefaultHint")}</span>
+                  </span>
+                  <CustomDropdown<string>
+                    value={selectedStarterModelId}
+                    options={modelDropdownOptions}
+                    onChange={(nextModel) => setSelectedStarterModelId(nextModel)}
+                    aria-label={tr("onboardingModelStarterLabel")}
+                    data-testid="onboarding-model-dropdown"
+                  />
+                </div>
+                <div className="ww-home-onboarding-actions">
                   <button
                     type="button"
-                    className="ww-home-onboarding-planner-toggle"
-                    data-home-onboarding-planner-toggle="true"
-                    aria-expanded={plannerExpanded ? "true" : "false"}
-                    onClick={() => setPlannerExpanded((prev) => !prev)}
+                    className="ww-home-onboarding-primary"
+                    data-home-onboarding-action="starter-pack"
+                    disabled={onboardingRun.status === "loading"}
+                    onClick={() =>
+                      handleOnboardingSubmit("starter-pack", { includePlanning: true })
+                    }
                   >
-                    <span className="ww-home-onboarding-planner-caret" aria-hidden="true">
-                      <DisclosureChevron />
+                    <SparkIcon />
+                    <span>
+                      {onboardingRunMode === "starter-pack" && onboardingRun.status === "loading"
+                        ? tr("onboardingStarterLoading")
+                        : tr("onboardingDirectDraftAction")}
                     </span>
-                    <span>{tr("onboardingPlannerToggle")}</span>
                   </button>
-
-                  {plannerExpanded ? (
-                    <div data-home-onboarding-planner-body="true">
-                      <p className="ww-home-onboarding-planner-body">
-                        {tr("onboardingPlannerBody")}
-                      </p>
-                      <div
-                        className="ww-home-onboarding-planner-choices"
-                        role="group"
-                        aria-label={tr("onboardingPlannerTitle")}
-                      >
-                        <button
-                          type="button"
-                          className="ww-home-onboarding-planner-choice"
-                          data-home-onboarding-planner-mode="external-tracker"
-                          data-selected={
-                            onboardingPlanningDraft.mode === "external-tracker" ? "true" : "false"
-                          }
-                          aria-pressed={onboardingPlanningDraft.mode === "external-tracker"}
-                          onClick={() =>
-                            setOnboardingPlanningDraft((prev) =>
-                              applyPlanningPreset(
-                                prev,
-                                prev.preset === "none" ? "linear" : prev.preset,
-                              ),
-                            )
-                          }
-                        >
-                          {tr("onboardingPlannerConnect")}
-                        </button>
-                        <button
-                          type="button"
-                          className="ww-home-onboarding-planner-choice"
-                          data-home-onboarding-planner-mode="knowledge-only"
-                          data-selected={
-                            onboardingPlanningDraft.mode === "knowledge-only" ? "true" : "false"
-                          }
-                          aria-pressed={onboardingPlanningDraft.mode === "knowledge-only"}
-                          onClick={() =>
-                            setOnboardingPlanningDraft((prev) => ({
-                              ...prev,
-                              mode: "knowledge-only",
-                              adapter: "none",
-                            }))
-                          }
-                        >
-                          {tr("onboardingPlannerKnowledgeOnly")}
-                        </button>
-                      </div>
-                      {onboardingPlanningDraft.mode === "external-tracker" ? (
-                        <div
-                          className="ww-home-onboarding-planner-presets"
-                          data-home-onboarding-planner-presets="true"
-                        >
-                          <CustomDropdown<OnboardingPlannerPreset>
-                            size="sm"
-                            value={
-                              ONBOARDING_PLANNER_PRESETS.some(
-                                (preset) => preset.id === onboardingPlanningDraft.preset,
-                              )
-                                ? (onboardingPlanningDraft.preset as OnboardingPlannerPreset)
-                                : "linear"
-                            }
-                            options={plannerPresetOptions}
-                            onChange={(preset) =>
-                              setOnboardingPlanningDraft((prev) => applyPlanningPreset(prev, preset))
-                            }
-                            aria-label={tr("onboardingPlannerPresetSelectLabel")}
-                            data-testid="onboarding-planner-preset-dropdown"
-                          />
-                        </div>
-                      ) : null}
-                    </div>
+                  <button
+                    type="button"
+                    className="ww-home-onboarding-secondary"
+                    data-home-onboarding-action="empty-vault"
+                    disabled={onboardingRun.status === "loading"}
+                    onClick={() =>
+                      handleOnboardingSubmit("empty-vault", { includePlanning: true })
+                    }
+                  >
+                    {onboardingRunMode === "empty-vault" && onboardingRun.status === "loading"
+                      ? tr("onboardingEmptyLoading")
+                      : tr("onboardingEmptyAction")}
+                  </button>
+                </div>
+              </div>
+            ) : showCodingAgentHandoff ? (
+              <div
+                className="ww-onb-callout ww-onb-callout-info"
+                data-home-onboarding-handoff="true"
+                data-onboarding-handoff-mode={effectiveHandoffMode}
+              >
+                <p className="ww-onb-callout-title">
+                  {isClipboardHandoff
+                    ? tr("onboardingHandoffCardTitleClipboard")
+                    : tr("onboardingHandoffCardTitleDirect", { host: effectiveHostLabel })}
+                </p>
+                <p className="ww-onb-callout-desc">
+                  {isClipboardHandoff
+                    ? tr("onboardingHandoffCardBodyClipboard")
+                    : tr("onboardingHandoffCardBodyDirect")}
+                </p>
+                <div className="ww-home-onboarding-actions">
+                  <button
+                    type="button"
+                    className="ww-home-onboarding-primary"
+                    data-home-onboarding-action="handoff-coding-agent"
+                    disabled={handoffState.status === "loading" || onboardingRun.status === "loading"}
+                    onClick={handleHandoff}
+                  >
+                    {isClipboardHandoff ? <CopyIcon /> : <SparkIcon />}
+                    <span>
+                      {handoffState.status === "loading"
+                        ? isClipboardHandoff
+                          ? tr("onboardingHandoffLoadingClipboard")
+                          : tr("onboardingHandoffLoadingDirect")
+                        : isClipboardHandoff
+                          ? tr("onboardingHandoffActionClipboard")
+                          : tr("onboardingHandoffActionDirectChat")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ww-home-onboarding-secondary"
+                    data-home-onboarding-action="empty-vault"
+                    disabled={onboardingRun.status === "loading" || handoffState.status === "loading"}
+                    onClick={() =>
+                      handleOnboardingSubmit("empty-vault", { includePlanning: true })
+                    }
+                  >
+                    {onboardingRunMode === "empty-vault" && onboardingRun.status === "loading"
+                      ? tr("onboardingEmptyLoading")
+                      : tr("onboardingEmptyAction")}
+                  </button>
+                </div>
+                {handoffState.status === "done" || handoffState.status === "error" ? (
+                  <p
+                    className="ww-home-onboarding-handoff-status"
+                    role={handoffState.status === "error" ? "alert" : "status"}
+                    data-home-onboarding-handoff-status={handoffState.status}
+                  >
+                    {handoffState.message}
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <div
+                className="ww-onb-callout"
+                data-home-onboarding-model={onboardingModel.offline ? "offline" : "model"}
+              >
+                <div className="ww-home-onboarding-model-row">
+                  <span className="ww-home-onboarding-model-value">
+                    {onboardingModel.offline
+                      ? tr("onboardingModelOffline")
+                      : tr("onboardingModelLine", { model: onboardingModel.modelLabel })}
+                  </span>
+                  {onOpenAiSettings ? (
+                    <button
+                      type="button"
+                      className="ww-home-onboarding-link-btn"
+                      data-home-onboarding-action="configure-ai"
+                      onClick={onOpenAiSettings}
+                    >
+                      {tr("onboardingConfigureAiLink")}
+                    </button>
                   ) : null}
                 </div>
-
                 <div className="ww-home-onboarding-actions">
                   <button
                     type="button"
@@ -1217,8 +1667,78 @@ export function PrimerOnboardingView({
                       : tr("onboardingEmptyAction")}
                   </button>
                 </div>
-              </>
+              </div>
             )}
+
+            <div className="ww-home-onboarding-planner" data-home-onboarding-planner="true">
+              <button
+                type="button"
+                className="ww-home-onboarding-planner-toggle"
+                data-home-onboarding-planner-toggle="true"
+                aria-expanded={plannerExpanded ? "true" : "false"}
+                onClick={() => setPlannerExpanded((prev) => !prev)}
+              >
+                <span className="ww-home-onboarding-planner-caret" aria-hidden="true">
+                  <DisclosureChevron />
+                </span>
+                <span>{disclosureLabel}</span>
+              </button>
+
+              {plannerExpanded ? (
+                <div className="ww-onb-disclosure-panel">
+                  {renderPlannerFields()}
+
+                  {showCodingAgentHandoff ? (
+                    <>
+                      <div className="ww-onb-disclosure-row">
+                        <div className="ww-onb-disclosure-inline">
+                          <div>
+                            <p className="ww-home-onboarding-planner-title">
+                              {tr("onboardingOfflineTemplateTitle")}
+                            </p>
+                            <p className="ww-onb-muted">
+                              {tr("onboardingOfflineTemplateDesc")}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            className="ww-home-onboarding-handoff-btn"
+                            data-home-onboarding-action="starter-pack"
+                            disabled={onboardingRun.status === "loading"}
+                            onClick={() =>
+                              handleOnboardingSubmit("starter-pack", { includePlanning: true })
+                            }
+                          >
+                            {tr("onboardingOfflineTemplateAction")}
+                          </button>
+                        </div>
+                      </div>
+
+                      {onOpenAiSettings ? (
+                        <div className="ww-onb-disclosure-row">
+                          <div className="ww-onb-disclosure-inline">
+                            <div>
+                              <p className="ww-home-onboarding-planner-title">
+                                {tr("onboardingDirectAiTitle")}
+                              </p>
+                              <p className="ww-onb-muted">{tr("onboardingDirectAiDesc")}</p>
+                            </div>
+                            <button
+                              type="button"
+                              className="ww-home-onboarding-link-btn"
+                              data-home-onboarding-action="configure-ai"
+                              onClick={onOpenAiSettings}
+                            >
+                              {tr("onboardingConfigureAiLink")}
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
           </>
         ) : null}
 
@@ -1259,6 +1779,7 @@ export function HomeView({
   globalAiSettings,
   onHandoffAction,
   supportsCodingAgentHandoff,
+  codingAgentHandoffMode,
   onReconnectBackup,
   onJumpToWorkspace,
 }: HomeViewExtendedProps): JSX.Element {
@@ -1273,6 +1794,9 @@ export function HomeView({
   const [bootstrapState, setBootstrapState] = useState<HomeBootstrapState>({
     status: "idle",
   });
+  const [activeHandoff, setActiveHandoff] = useState<ActiveHandoffSession | null>(null);
+  const [handoffPromptExpanded, setHandoffPromptExpanded] = useState<boolean>(true);
+  const [handoffCopiedFlash, setHandoffCopiedFlash] = useState<boolean>(false);
   const [peekState, setPeekState] = useState<HomeMarginPeekState | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1481,6 +2005,23 @@ export function HomeView({
     (catalogItems !== undefined && catalogItems.length > 0) ||
     (effectiveCatalogIndex !== undefined && effectiveCatalogIndex.size > 0);
 
+  const handleHandoffInitiated = useCallback((session: ActiveHandoffSession) => {
+    setActiveHandoff(session);
+    setHandoffPromptExpanded(session.mode === "clipboard-prompt");
+    setHandoffCopiedFlash(session.copiedToClipboard);
+  }, []);
+
+  const handleCopyActiveHandoffPrompt = useCallback(() => {
+    if (!activeHandoff) {
+      return;
+    }
+    void copyTextToClipboard(activeHandoff.copyablePrompt).then((copied) => {
+      if (copied && mountedRef.current) {
+        setHandoffCopiedFlash(true);
+      }
+    });
+  }, [activeHandoff]);
+
   if (noWorkspaceActive) {
     return (
       <ZeroProjectWelcomeView
@@ -1490,7 +2031,6 @@ export function HomeView({
         {...(discoveredFolders !== undefined ? { discoveredFolders } : {})}
         {...(supportsNativePicker !== undefined ? { supportsNativePicker } : {})}
         {...(onWorkspaceRegistered !== undefined ? { onWorkspaceRegistered } : {})}
-        {...(onOpenHelp !== undefined ? { onOpenHelp } : {})}
       />
     );
   }
@@ -1507,8 +2047,126 @@ export function HomeView({
         {...(onHandoffAction !== undefined ? { onHandoffAction } : {})}
         {...(globalAiSettings !== undefined ? { globalAiSettings } : {})}
         {...(supportsCodingAgentHandoff !== undefined ? { supportsCodingAgentHandoff } : {})}
+        {...(codingAgentHandoffMode !== undefined ? { codingAgentHandoffMode } : {})}
+        onHandoffInitiated={handleHandoffInitiated}
         {...(onReconnectBackup !== undefined ? { onReconnectBackup } : {})}
       />
+    );
+  }
+
+  if (activeHandoff !== null && homeNode === null) {
+    const isClipboard = activeHandoff.mode === "clipboard-prompt";
+    return (
+      <article
+        className="ww-home"
+        data-wikiweb-view="home"
+        data-home-view="true"
+        data-home-handoff-loop={unreadCount > 0 ? "arrived" : "listening"}
+        aria-label={tr("homeViewTitle")}
+      >
+        <section className="ww-home-onboarding">
+          {unreadCount > 0 ? (
+            <div className="ww-onb-callout ww-onb-callout-success" data-handoff-state="arrived">
+              <h1 className="ww-home-onboarding-title">
+                {tr("handoffArrivedTitle", { count: unreadCount })}
+              </h1>
+              <p className="ww-home-onboarding-lede">
+                {tr("handoffArrivedBody", { project: activeHandoff.projectName })}
+              </p>
+              <div className="ww-home-onboarding-actions">
+                <button
+                  type="button"
+                  className="ww-home-onboarding-primary"
+                  data-home-action="review-handoff-drafts"
+                  onClick={() => onOpenCatchUp()}
+                >
+                  <span>{tr("handoffArrivedAction")}</span>
+                  <span aria-hidden="true">{"\u2192"}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="ww-onb-callout ww-onb-callout-info" data-handoff-state="listening">
+              <span className="ww-onb-pulse-label">
+                <span className="ww-onb-pulse-dot" aria-hidden="true" />
+                <span>{tr("handoffListeningLabel")}</span>
+              </span>
+              <h1 className="ww-home-onboarding-title">
+                {isClipboard
+                  ? tr("handoffTitleClipboard")
+                  : tr("handoffTitleDirect", { host: activeHandoff.hostLabel })}
+              </h1>
+              <p className="ww-home-onboarding-lede">
+                {isClipboard
+                  ? tr("handoffBodyClipboard", { project: activeHandoff.projectName })
+                  : tr("handoffBodyDirect", { project: activeHandoff.projectName })}
+              </p>
+
+              {isClipboard ? (
+                <div className="ww-onb-prompt-card">
+                  <div className="ww-onb-prompt-header">
+                    <span className="ww-onb-prompt-label">{tr("handoffPromptLabel")}</span>
+                    <button
+                      type="button"
+                      className="ww-onb-prompt-copy-btn"
+                      data-home-action="copy-handoff-prompt"
+                      onClick={handleCopyActiveHandoffPrompt}
+                    >
+                      {handoffCopiedFlash ? <CheckIcon /> : <CopyIcon />}
+                      <span>
+                        {handoffCopiedFlash ? tr("handoffCopied") : tr("handoffCopyShort")}
+                      </span>
+                    </button>
+                  </div>
+                  <pre
+                    className="ww-onb-prompt-box ww-onb-prompt-box-embedded"
+                    data-home-handoff-prompt="true"
+                  >
+                    {activeHandoff.copyablePrompt}
+                  </pre>
+                </div>
+              ) : (
+                <div className="ww-onb-disclosure-panel">
+                  <div className="ww-onb-callout-row">
+                    <button
+                      type="button"
+                      className="ww-home-onboarding-planner-toggle"
+                      data-home-action="toggle-handoff-prompt"
+                      aria-expanded={handoffPromptExpanded ? "true" : "false"}
+                      onClick={() => setHandoffPromptExpanded((prev) => !prev)}
+                    >
+                      <span className="ww-home-onboarding-planner-caret" aria-hidden="true">
+                        <DisclosureChevron />
+                      </span>
+                      <span>
+                        {handoffPromptExpanded
+                          ? tr("handoffHidePrompt")
+                          : tr("handoffShowPrompt")}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ww-home-onboarding-handoff-btn"
+                      data-home-action="copy-handoff-prompt"
+                      onClick={handleCopyActiveHandoffPrompt}
+                    >
+                      {handoffCopiedFlash ? <CheckIcon /> : <CopyIcon />}
+                      <span>
+                        {handoffCopiedFlash ? tr("handoffCopied") : tr("handoffCopyPrompt")}
+                      </span>
+                    </button>
+                  </div>
+                  {handoffPromptExpanded ? (
+                    <pre className="ww-onb-prompt-box" data-home-handoff-prompt="true">
+                      {activeHandoff.copyablePrompt}
+                    </pre>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      </article>
     );
   }
 
@@ -1765,7 +2423,11 @@ export function HomeView({
                 data-home-unread-count={unreadCount}
                 onClick={() => onOpenCatchUp()}
               >
-                <span>{tr("catchUpLink", { count: unreadCount })}</span>
+                <span>
+                  {unreadCount === 1
+                    ? tr("catchUpLinkSingle", { count: unreadCount })
+                    : tr("catchUpLink", { count: unreadCount })}
+                </span>
                 <span aria-hidden="true">{"\u2192"}</span>
               </button>
             </footer>

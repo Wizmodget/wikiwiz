@@ -627,7 +627,8 @@ describe("wikiwiz_capture — live steering capture (`D007` / `D003`)", () => {
           typeof staged!.baseContentSha256 === "string" && staged!.baseContentSha256.length === 64,
           "staged proposal must record the canonical base SHA for stale-base detection",
         );
-        assert.match(staged!.proposedMarkdown, /## Captured working note/);
+        assert.match(staged!.proposedMarkdown, /## Keep highlights under four words/);
+        assert.equal(staged!.proposedMarkdown.includes("## Captured working note"), false);
         assert.match(staged!.proposedMarkdown, /never highlight more than four changed words/);
         assert.match(staged!.rationale, /Human ruling/);
       } finally {

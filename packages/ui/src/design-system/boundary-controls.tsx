@@ -334,14 +334,36 @@ export function WorkspaceSwitcherControls({
     return typeof rpc?.pickFolder === "function";
   }, [propSupportsNativePicker, discoveredSupportsNativePicker, rpc]);
 
-  const registeredPathKeys = useMemo(
-    () => new Set(flatWorkspaces.map((ws) => normalizePathKey(ws.workspacePath))),
-    [flatWorkspaces],
-  );
+  const registeredPathKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const ws of flatWorkspaces) {
+      keys.add(normalizePathKey(ws.workspacePath));
+      const storageConfig = ws.storageConfig as
+        | (NonNullable<WorkspaceSummary["storageConfig"]> & { readonly projectRoot?: string })
+        | undefined;
+      if (
+        typeof storageConfig?.projectRoot === "string" &&
+        storageConfig.projectRoot.trim().length > 0
+      ) {
+        keys.add(normalizePathKey(storageConfig.projectRoot));
+      }
+      if (
+        typeof storageConfig?.managedVaultPath === "string" &&
+        storageConfig.managedVaultPath.trim().length > 0
+      ) {
+        keys.add(normalizePathKey(storageConfig.managedVaultPath));
+      }
+    }
+    return keys;
+  }, [flatWorkspaces]);
 
   const openWindowFolders = useMemo(() => {
     const raw = propDiscoveredFolders ?? fetchedFolders;
-    return raw.filter((folder) => !registeredPathKeys.has(normalizePathKey(folder.folderPath)));
+    return raw.filter(
+      (folder) =>
+        folder.alreadyRegistered !== true &&
+        !registeredPathKeys.has(normalizePathKey(folder.folderPath)),
+    );
   }, [propDiscoveredFolders, fetchedFolders, registeredPathKeys]);
 
   // Reset transient row state when closing the menu.
@@ -428,6 +450,11 @@ export function WorkspaceSwitcherControls({
           setRowMenuPath(null);
           return;
         }
+        if (addingMode && flatWorkspaces.length > 0) {
+          setAddingMode(false);
+          setAddError(null);
+          return;
+        }
         closeMenu();
       }
     };
@@ -437,7 +464,7 @@ export function WorkspaceSwitcherControls({
       listenerHost.removeEventListener("mousedown", handleMouseDown as EventListener);
       listenerHost.removeEventListener("keydown", handleKeyDown as EventListener);
     };
-  }, [menuOpen, renamingPath, confirmRemovePath, rowMenuPath]);
+  }, [menuOpen, renamingPath, confirmRemovePath, rowMenuPath, addingMode, flatWorkspaces.length]);
 
   const openMenuAtActive = (): void => {
     const currentIndex = flatWorkspaces.findIndex(
@@ -473,11 +500,15 @@ export function WorkspaceSwitcherControls({
       }
       return;
     }
-    if (addingMode && !effectiveSupportsNativePicker) {
+    if (addingMode) {
       if (key === "Escape") {
         event.preventDefault?.();
-        setAddingMode(false);
-        setAddError(null);
+        if (flatWorkspaces.length > 0) {
+          setAddingMode(false);
+          setAddError(null);
+        } else {
+          closeMenu();
+        }
       }
       return;
     }
@@ -789,6 +820,20 @@ export function WorkspaceSwitcherControls({
     typeof onRenameWorkspace === "function" ||
     typeof onRemoveWorkspace === "function";
 
+  const reconnectLabel = (() => {
+    if (typeof t === "function") {
+      const translated = t("welcomeReconnectAction");
+      if (
+        typeof translated === "string" &&
+        translated.length > 0 &&
+        translated !== "welcomeReconnectAction"
+      ) {
+        return translated;
+      }
+    }
+    return isZh ? "重新连接" : "Reconnect";
+  })();
+
   const triggerLabel =
     activeWorkspace?.name ?? switcherCopy(t, isZh, "workspaceSwitcherEmpty");
 
@@ -832,415 +877,502 @@ export function WorkspaceSwitcherControls({
       </button>
 
       {menuOpen ? (
-        <div className="ww-project-switcher-menu" data-wikiweb-workspace-menu="true">
-          {flatWorkspaces.length > 0 ? (
-            <div
-              className="ww-project-switcher-listbox"
-              role="listbox"
-              aria-label={boundaryText(t, "workspaceSelectLabel")}
-              data-wikiweb-workspace-listbox="true"
-            >
-              {flatWorkspaces.map((workspace, flatIndex) => {
-                const isSelected = workspace.workspacePath === activeWorkspacePath;
-                const isHighlighted = flatIndex === highlightedIndex;
-                const isRowMenuOpen = rowMenuPath === workspace.workspacePath;
-                const isHovered = hoveredRowPath === workspace.workspacePath;
-                const isFocused = focusedRowPath === workspace.workspacePath;
-                const isRenaming = renamingPath === workspace.workspacePath;
-                const isConfirmingRemove = confirmRemovePath === workspace.workspacePath;
-                const showMoreOnActive = isHovered || isFocused || isRowMenuOpen;
-                const connIndicator = describeWorkspaceConnectionIndicator(
-                  workspace,
-                  flatWorkspaces,
-                  t,
-                );
-
-                if (isRenaming) {
-                  return (
-                    <div
-                      key={workspace.workspacePath}
-                      className="ww-project-switcher-rename-row"
-                      data-workspace-row={workspace.workspacePath}
-                      data-switcher-rename-row={workspace.workspacePath}
-                    >
-                      <input
-                        className="ww-boundary-input ww-project-switcher-rename-input"
-                        type="text"
-                        autoComplete="off"
-                        data-switcher-rename-input={workspace.workspacePath}
-                        aria-label={switcherCopy(t, isZh, "workspaceRenameLabel")}
-                        value={renameValue}
-                        disabled={renameBusy}
-                        onChange={(event) => {
-                          setRenameError(null);
-                          setRenameValue(event.currentTarget.value);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault?.();
-                            void handleRenameSubmit(workspace);
-                          } else if (event.key === "Escape") {
-                            event.preventDefault?.();
-                            setRenamingPath(null);
-                            setRenameError(null);
-                          }
-                        }}
-                      />
-                      <div className="ww-project-switcher-inline-actions">
-                        <button
-                          type="button"
-                          className="ww-boundary-secondary-btn"
-                          data-switcher-rename-cancel={workspace.workspacePath}
-                          disabled={renameBusy}
-                          onClick={() => {
-                            setRenamingPath(null);
-                            setRenameError(null);
-                          }}
-                        >
-                          {boundaryText(t, "boundaryCancel")}
-                        </button>
-                        <button
-                          type="button"
-                          className="ww-boundary-primary-btn"
-                          data-switcher-rename-save={workspace.workspacePath}
-                          disabled={renameBusy}
-                          onClick={() => {
-                            void handleRenameSubmit(workspace);
-                          }}
-                        >
-                          {switcherCopy(t, isZh, "workspaceRenameSave")}
-                        </button>
-                      </div>
-                      {renameError !== null ? (
-                        <p className="ww-boundary-error" role="alert" data-switcher-rename-error="true">
-                          {renameError}
-                        </p>
-                      ) : null}
-                    </div>
-                  );
-                }
-
-                return (
-                  <div
-                    key={workspace.workspacePath}
-                    className="ww-project-switcher-row-wrap"
-                    data-workspace-row={workspace.workspacePath}
-                    data-active={isSelected ? "true" : "false"}
-                    data-row-menu-open={isRowMenuOpen ? "true" : "false"}
-                    data-hovered={isHovered ? "true" : "false"}
-                    onMouseEnter={() => {
-                      setHoveredRowPath(workspace.workspacePath);
-                      setHighlightedIndex(flatIndex);
-                    }}
-                    onMouseLeave={() => {
-                      setHoveredRowPath((prev) =>
-                        prev === workspace.workspacePath ? null : prev,
-                      );
-                    }}
-                    onFocus={() => setFocusedRowPath(workspace.workspacePath)}
-                    onBlur={() => {
-                      setFocusedRowPath((prev) =>
-                        prev === workspace.workspacePath ? null : prev,
-                      );
+        <div
+          className={
+            addingMode
+              ? "ww-project-switcher-menu ww-project-switcher-menu-adding"
+              : "ww-project-switcher-menu"
+          }
+          data-wikiweb-workspace-menu="true"
+          data-switcher-view={addingMode ? "add-project" : "list"}
+        >
+          {addingMode ? (
+            <div className="ww-project-switcher-add-panel" data-add-project-panel="true">
+              <div className="ww-project-switcher-add-header">
+                <span className="ww-project-switcher-add-title">
+                  {switcherCopy(t, isZh, "workspaceAddProjectPanelTitle")}
+                </span>
+                {flatWorkspaces.length > 0 ? (
+                  <button
+                    type="button"
+                    className="ww-project-switcher-back-btn"
+                    data-switcher-action="add-project-back"
+                    onClick={() => {
+                      setAddingMode(false);
+                      setAddError(null);
                     }}
                   >
-                    <div className="ww-project-switcher-row">
-                      <button
-                        type="button"
-                        role="option"
-                        className="ww-project-switcher-option"
-                        aria-selected={isSelected}
-                        data-workspace-option={workspace.workspacePath}
-                        data-active={isSelected ? "true" : "false"}
-                        data-highlighted={isHighlighted ? "true" : "false"}
-                        onClick={() => selectWorkspaceAndClose(workspace.workspacePath)}
-                      >
-                        <span className="ww-project-switcher-option-main">
-                          <span className="ww-project-switcher-option-name">{workspace.name}</span>
-                          {connIndicator.connected ? (
-                            <ChainLinkIcon title={connIndicator.tooltip} />
-                          ) : null}
-                        </span>
-                      </button>
+                    {switcherCopy(t, isZh, "workspaceAddProjectBack")}
+                  </button>
+                ) : null}
+              </div>
 
-                      <span
-                        className="ww-project-switcher-row-trailing"
-                        data-switcher-row-trailing="true"
-                        data-active={isSelected ? "true" : "false"}
-                      >
-                        {isSelected && !showMoreOnActive ? (
-                          <span
-                            className="ww-project-switcher-check"
-                            data-switcher-row-check="true"
-                            aria-hidden="true"
-                          >
-                            ✓
+              {openWindowFolders.length > 0 ? (
+                <div
+                  className="ww-project-switcher-open-folders"
+                  data-open-in-window="true"
+                >
+                  <div className="ww-project-switcher-section-label">
+                    {switcherCopy(t, isZh, "workspaceFoundInEditorHeading")}
+                  </div>
+                  <div className="ww-project-switcher-folder-list">
+                    {openWindowFolders.map((folder) => {
+                      const isReady = folder.alreadyInitialized === true;
+                      const hasBackup = !isReady && Boolean(folder.matchedBackupVaultSlug);
+                      const subtitle = isReady
+                        ? switcherCopy(t, isZh, "workspaceFolderExistingDocs")
+                        : hasBackup
+                          ? switcherCopy(t, isZh, "workspaceFolderBackupFound")
+                          : switcherCopy(t, isZh, "workspaceFolderNotSetUp");
+                      const actionLabel = isReady
+                        ? switcherCopy(t, isZh, "workspaceOpenFolderOpen")
+                        : hasBackup
+                          ? reconnectLabel
+                          : switcherCopy(t, isZh, "workspaceOpenFolderSetup");
+                      return (
+                        <div
+                          key={folder.folderPath}
+                          className="ww-project-switcher-open-folder-row"
+                          data-open-folder-row={folder.folderPath}
+                        >
+                          <span className="ww-project-switcher-open-folder-info">
+                            <span className="ww-project-switcher-open-folder-name">
+                              {folder.displayName}
+                            </span>
+                            <span
+                              className={
+                                hasBackup
+                                  ? "ww-project-switcher-open-folder-sub ww-project-switcher-open-folder-sub-backup"
+                                  : "ww-project-switcher-open-folder-sub"
+                              }
+                              {...(hasBackup ? { "data-open-folder-backup-chip": "true" } : {})}
+                            >
+                              {subtitle}
+                            </span>
                           </span>
-                        ) : null}
-                        {canRenameOrRemove ? (
                           <button
                             type="button"
                             className={
-                              isSelected && !showMoreOnActive
-                                ? "ww-project-switcher-more-btn ww-project-switcher-more-btn-sr"
-                                : "ww-project-switcher-more-btn"
+                              hasBackup
+                                ? "ww-boundary-primary-btn ww-project-switcher-open-folder-btn"
+                                : "ww-boundary-secondary-btn ww-project-switcher-open-folder-btn"
                             }
-                            data-switcher-row-menu-btn={workspace.workspacePath}
-                            aria-haspopup="menu"
-                            aria-expanded={isRowMenuOpen}
-                            aria-label={switcherCopy(t, isZh, "workspaceRowActionsLabel", {
-                              name: workspace.name,
-                            })}
-                            onClick={(event) => {
-                              event.stopPropagation?.();
-                              setConfirmRemovePath(null);
-                              setRemoveError(null);
-                              setRowMenuPath((prev) =>
-                                prev === workspace.workspacePath ? null : workspace.workspacePath,
-                              );
-                            }}
-                          >
-                            ···
-                          </button>
-                        ) : null}
-                      </span>
-                    </div>
-
-                    {isRowMenuOpen ? (
-                      <div
-                        className="ww-project-switcher-row-menu"
-                        role="menu"
-                        data-switcher-row-menu={workspace.workspacePath}
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="ww-project-switcher-row-menu-item"
-                          data-switcher-row-action="rename"
-                          data-workspace-path={workspace.workspacePath}
-                          onClick={() => {
-                            setRowMenuPath(null);
-                            setConfirmRemovePath(null);
-                            setRenameError(null);
-                            setRenameValue(workspace.name);
-                            setRenamingPath(workspace.workspacePath);
-                          }}
-                        >
-                          {switcherCopy(t, isZh, "workspaceRenameAction")}
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="ww-project-switcher-row-menu-item ww-project-switcher-row-menu-danger"
-                          data-switcher-row-action="remove"
-                          data-workspace-path={workspace.workspacePath}
-                          onClick={() => {
-                            setRowMenuPath(null);
-                            setRemoveError(null);
-                            setConfirmRemovePath(workspace.workspacePath);
-                          }}
-                        >
-                          {switcherCopy(t, isZh, "workspaceRemoveAction")}
-                        </button>
-                      </div>
-                    ) : null}
-
-                    {isConfirmingRemove ? (
-                      <div
-                        className="ww-project-switcher-remove-confirm"
-                        data-switcher-remove-confirm={workspace.workspacePath}
-                      >
-                        <p className="ww-project-switcher-remove-title">
-                          {switcherCopy(t, isZh, "workspaceRemoveConfirmTitle", {
-                            name: workspace.name,
-                          })}
-                        </p>
-                        <p className="ww-project-switcher-remove-body">
-                          {switcherCopy(t, isZh, "workspaceRemoveConfirmBody")}
-                        </p>
-                        {removeError !== null ? (
-                          <p
-                            className="ww-boundary-error"
-                            role="alert"
-                            data-switcher-remove-error="true"
-                          >
-                            {removeError}
-                          </p>
-                        ) : null}
-                        <div className="ww-project-switcher-inline-actions">
-                          <button
-                            type="button"
-                            className="ww-boundary-secondary-btn"
-                            data-switcher-remove-cancel={workspace.workspacePath}
-                            disabled={removeBusy}
+                            data-open-folder-action={folder.folderPath}
+                            disabled={adding}
                             onClick={() => {
-                              setConfirmRemovePath(null);
-                              setRemoveError(null);
+                              void handleOpenDiscovered(folder);
                             }}
                           >
-                            {boundaryText(t, "boundaryCancel")}
-                          </button>
-                          <button
-                            type="button"
-                            className="ww-boundary-primary-btn"
-                            data-switcher-remove-confirm-btn={workspace.workspacePath}
-                            disabled={removeBusy}
-                            onClick={() => {
-                              void handleRemoveConfirm(workspace);
-                            }}
-                          >
-                            {switcherCopy(t, isZh, "workspaceRemoveConfirmButton")}
+                            {actionLabel}
                           </button>
                         </div>
-                      </div>
-                    ) : null}
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
-          ) : null}
+                </div>
+              ) : null}
 
-          {canRegister ? (
-            <div className="ww-project-switcher-footer">
-              <div className="ww-project-switcher-add-panel" data-add-project-panel="true">
-                {openWindowFolders.length > 0 ? (
-                  <div
-                    className="ww-project-switcher-open-folders"
-                    data-open-in-window="true"
-                  >
-                    <div className="ww-project-switcher-section-label">
-                      {switcherCopy(t, isZh, "workspaceOpenInWindowHeading")}
-                    </div>
-                    {openWindowFolders.map((folder) => (
-                      <div
-                        key={folder.folderPath}
-                        className="ww-project-switcher-open-folder-row"
-                        data-open-folder-row={folder.folderPath}
-                      >
-                        <span className="ww-project-switcher-open-folder-meta">
-                          <span className="ww-project-switcher-open-folder-name">
-                            {folder.displayName}
-                          </span>
-                          {folder.matchedBackupVaultSlug ? (
-                            <span className="ww-project-switcher-backup-chip">
-                              {switcherCopy(t, isZh, "workspaceOpenFolderBackupMatch")}
-                            </span>
-                          ) : null}
-                        </span>
-                        <button
-                          type="button"
-                          className="ww-project-switcher-open-folder-btn"
-                          data-open-folder-action={folder.folderPath}
-                          disabled={adding}
-                          onClick={() => {
-                            void handleOpenDiscovered(folder);
-                          }}
-                        >
-                          {folder.alreadyInitialized
-                            ? switcherCopy(t, isZh, "workspaceOpenFolderOpen")
-                            : switcherCopy(t, isZh, "workspaceOpenFolderSetup")}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-
-                {effectiveSupportsNativePicker ? (
+              {effectiveSupportsNativePicker ? (
+                <div className="ww-project-switcher-add-footer">
                   <button
                     type="button"
-                    className="ww-boundary-primary-btn ww-project-switcher-choose-btn"
-                    data-switcher-action="add-project"
+                    className="ww-boundary-secondary-btn ww-project-switcher-choose-btn"
+                    data-switcher-action="choose-another-folder"
                     disabled={adding || pickingFolder}
                     onClick={() => {
                       void handleChooseFolder();
                     }}
                   >
+                    <svg
+                      className="ww-project-switcher-choose-icon"
+                      viewBox="0 0 16 16"
+                      width="14"
+                      height="14"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+                    </svg>
                     {pickingFolder
                       ? switcherCopy(t, isZh, "workspaceChoosingFolder")
-                      : switcherCopy(t, isZh, "workspaceChooseFolder")}
+                      : switcherCopy(t, isZh, "workspaceChooseAnotherFolder")}
                   </button>
-                ) : addingMode ? (
-                  <div className="ww-project-switcher-add-form" data-add-project-form="true">
-                    <input
-                      className="ww-boundary-input"
-                      type="text"
-                      spellCheck={false}
-                      autoComplete="off"
-                      data-add-project-field="path"
-                      aria-label={boundaryText(t, "workspaceAddProjectPathLabel")}
-                      placeholder={boundaryText(t, "workspaceAddProjectPathPlaceholder")}
-                      value={addPath}
-                      onChange={(event) => {
+                </div>
+              ) : (
+                <div className="ww-project-switcher-add-form" data-add-project-form="true">
+                  <input
+                    className="ww-boundary-input"
+                    type="text"
+                    spellCheck={false}
+                    autoComplete="off"
+                    data-add-project-field="path"
+                    aria-label={boundaryText(t, "workspaceAddProjectPathLabel")}
+                    placeholder={boundaryText(t, "workspaceAddProjectPathPlaceholder")}
+                    value={addPath}
+                    onChange={(event) => {
+                      setAddError(null);
+                      setAddPath(event.currentTarget.value);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault?.();
+                        void registerFolderPath(addPath, addName);
+                      }
+                    }}
+                  />
+                  <input
+                    className="ww-boundary-input"
+                    type="text"
+                    autoComplete="off"
+                    data-add-project-field="name"
+                    aria-label={boundaryText(t, "workspaceAddProjectNameLabel")}
+                    placeholder={boundaryText(t, "workspaceAddProjectNamePlaceholder")}
+                    value={addName}
+                    onChange={(event) => setAddName(event.currentTarget.value)}
+                  />
+                  <div className="ww-boundary-actions">
+                    <button
+                      type="button"
+                      className="ww-boundary-secondary-btn"
+                      data-add-project-action="cancel"
+                      onClick={() => {
+                        setAddingMode(false);
                         setAddError(null);
-                        setAddPath(event.currentTarget.value);
                       }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault?.();
-                          void registerFolderPath(addPath, addName);
-                        }
+                    >
+                      {boundaryText(t, "boundaryCancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="ww-boundary-primary-btn"
+                      data-add-project-action="submit"
+                      disabled={adding}
+                      aria-busy={adding}
+                      onClick={() => {
+                        void registerFolderPath(addPath, addName);
                       }}
-                    />
-                    <input
-                      className="ww-boundary-input"
-                      type="text"
-                      autoComplete="off"
-                      data-add-project-field="name"
-                      aria-label={boundaryText(t, "workspaceAddProjectNameLabel")}
-                      placeholder={boundaryText(t, "workspaceAddProjectNamePlaceholder")}
-                      value={addName}
-                      onChange={(event) => setAddName(event.currentTarget.value)}
-                    />
-                    <div className="ww-boundary-actions">
-                      <button
-                        type="button"
-                        className="ww-boundary-secondary-btn"
-                        data-add-project-action="cancel"
-                        onClick={() => {
-                          setAddingMode(false);
-                          setAddError(null);
-                        }}
-                      >
-                        {boundaryText(t, "boundaryCancel")}
-                      </button>
-                      <button
-                        type="button"
-                        className="ww-boundary-primary-btn"
-                        data-add-project-action="submit"
-                        disabled={adding}
-                        aria-busy={adding}
-                        onClick={() => {
-                          void registerFolderPath(addPath, addName);
-                        }}
-                      >
-                        {adding
-                          ? boundaryText(t, "workspaceAddProjectAdding")
-                          : boundaryText(t, "workspaceAddProjectSubmit")}
-                      </button>
-                    </div>
+                    >
+                      {adding
+                        ? boundaryText(t, "workspaceAddProjectAdding")
+                        : boundaryText(t, "workspaceAddProjectSubmit")}
+                    </button>
                   </div>
-                ) : (
+                </div>
+              )}
+
+              {addError !== null ? (
+                <p className="ww-boundary-error" role="alert" data-add-project-error="true">
+                  {addError}
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <>
+              {flatWorkspaces.length > 0 ? (
+                <div
+                  className="ww-project-switcher-listbox"
+                  role="listbox"
+                  aria-label={boundaryText(t, "workspaceSelectLabel")}
+                  data-wikiweb-workspace-listbox="true"
+                >
+                  {flatWorkspaces.map((workspace, flatIndex) => {
+                    const isSelected = workspace.workspacePath === activeWorkspacePath;
+                    const isHighlighted = flatIndex === highlightedIndex;
+                    const isRowMenuOpen = rowMenuPath === workspace.workspacePath;
+                    const isHovered = hoveredRowPath === workspace.workspacePath;
+                    const isFocused = focusedRowPath === workspace.workspacePath;
+                    const isRenaming = renamingPath === workspace.workspacePath;
+                    const isConfirmingRemove = confirmRemovePath === workspace.workspacePath;
+                    const showMoreOnActive = isHovered || isFocused || isRowMenuOpen;
+                    const connIndicator = describeWorkspaceConnectionIndicator(
+                      workspace,
+                      flatWorkspaces,
+                      t,
+                    );
+
+                    if (isRenaming) {
+                      return (
+                        <div
+                          key={workspace.workspacePath}
+                          className="ww-project-switcher-rename-row"
+                          data-workspace-row={workspace.workspacePath}
+                          data-switcher-rename-row={workspace.workspacePath}
+                        >
+                          <input
+                            className="ww-boundary-input ww-project-switcher-rename-input"
+                            type="text"
+                            autoComplete="off"
+                            data-switcher-rename-input={workspace.workspacePath}
+                            aria-label={switcherCopy(t, isZh, "workspaceRenameLabel")}
+                            value={renameValue}
+                            disabled={renameBusy}
+                            onChange={(event) => {
+                              setRenameError(null);
+                              setRenameValue(event.currentTarget.value);
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter") {
+                                event.preventDefault?.();
+                                void handleRenameSubmit(workspace);
+                              } else if (event.key === "Escape") {
+                                event.preventDefault?.();
+                                setRenamingPath(null);
+                                setRenameError(null);
+                              }
+                            }}
+                          />
+                          <div className="ww-project-switcher-inline-actions">
+                            <button
+                              type="button"
+                              className="ww-boundary-secondary-btn"
+                              data-switcher-rename-cancel={workspace.workspacePath}
+                              disabled={renameBusy}
+                              onClick={() => {
+                                setRenamingPath(null);
+                                setRenameError(null);
+                              }}
+                            >
+                              {boundaryText(t, "boundaryCancel")}
+                            </button>
+                            <button
+                              type="button"
+                              className="ww-boundary-primary-btn"
+                              data-switcher-rename-save={workspace.workspacePath}
+                              disabled={renameBusy}
+                              onClick={() => {
+                                void handleRenameSubmit(workspace);
+                              }}
+                            >
+                              {switcherCopy(t, isZh, "workspaceRenameSave")}
+                            </button>
+                          </div>
+                          {renameError !== null ? (
+                            <p className="ww-boundary-error" role="alert" data-switcher-rename-error="true">
+                              {renameError}
+                            </p>
+                          ) : null}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={workspace.workspacePath}
+                        className="ww-project-switcher-row-wrap"
+                        data-workspace-row={workspace.workspacePath}
+                        data-active={isSelected ? "true" : "false"}
+                        data-row-menu-open={isRowMenuOpen ? "true" : "false"}
+                        data-hovered={isHovered ? "true" : "false"}
+                        onMouseEnter={() => {
+                          setHoveredRowPath(workspace.workspacePath);
+                          setHighlightedIndex(flatIndex);
+                        }}
+                        onMouseLeave={() => {
+                          setHoveredRowPath((prev) =>
+                            prev === workspace.workspacePath ? null : prev,
+                          );
+                        }}
+                        onFocus={() => setFocusedRowPath(workspace.workspacePath)}
+                        onBlur={() => {
+                          setFocusedRowPath((prev) =>
+                            prev === workspace.workspacePath ? null : prev,
+                          );
+                        }}
+                      >
+                        <div className="ww-project-switcher-row">
+                          <button
+                            type="button"
+                            role="option"
+                            className="ww-project-switcher-option"
+                            aria-selected={isSelected}
+                            data-workspace-option={workspace.workspacePath}
+                            data-active={isSelected ? "true" : "false"}
+                            data-highlighted={isHighlighted ? "true" : "false"}
+                            onClick={() => selectWorkspaceAndClose(workspace.workspacePath)}
+                          >
+                            <span className="ww-project-switcher-option-main">
+                              <span className="ww-project-switcher-option-name">{workspace.name}</span>
+                              {connIndicator.connected ? (
+                                <ChainLinkIcon title={connIndicator.tooltip} />
+                              ) : null}
+                            </span>
+                          </button>
+
+                          <span
+                            className="ww-project-switcher-row-trailing"
+                            data-switcher-row-trailing="true"
+                            data-active={isSelected ? "true" : "false"}
+                          >
+                            {isSelected && !showMoreOnActive ? (
+                              <span
+                                className="ww-project-switcher-check"
+                                data-switcher-row-check="true"
+                                aria-hidden="true"
+                              >
+                                ✓
+                              </span>
+                            ) : null}
+                            {canRenameOrRemove ? (
+                              <button
+                                type="button"
+                                className={
+                                  isSelected && !showMoreOnActive
+                                    ? "ww-project-switcher-more-btn ww-project-switcher-more-btn-sr"
+                                    : "ww-project-switcher-more-btn"
+                                }
+                                data-switcher-row-menu-btn={workspace.workspacePath}
+                                aria-haspopup="menu"
+                                aria-expanded={isRowMenuOpen}
+                                aria-label={switcherCopy(t, isZh, "workspaceRowActionsLabel", {
+                                  name: workspace.name,
+                                })}
+                                onClick={(event) => {
+                                  event.stopPropagation?.();
+                                  setConfirmRemovePath(null);
+                                  setRemoveError(null);
+                                  setRowMenuPath((prev) =>
+                                    prev === workspace.workspacePath ? null : workspace.workspacePath,
+                                  );
+                                }}
+                              >
+                                ···
+                              </button>
+                            ) : null}
+                          </span>
+                        </div>
+
+                        {isRowMenuOpen ? (
+                          <div
+                            className="ww-project-switcher-row-menu"
+                            role="menu"
+                            data-switcher-row-menu={workspace.workspacePath}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="ww-project-switcher-row-menu-item"
+                              data-switcher-row-action="rename"
+                              data-workspace-path={workspace.workspacePath}
+                              onClick={() => {
+                                setRowMenuPath(null);
+                                setConfirmRemovePath(null);
+                                setRenameError(null);
+                                setRenameValue(workspace.name);
+                                setRenamingPath(workspace.workspacePath);
+                              }}
+                            >
+                              {switcherCopy(t, isZh, "workspaceRenameAction")}
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="ww-project-switcher-row-menu-item ww-project-switcher-row-menu-danger"
+                              data-switcher-row-action="remove"
+                              data-workspace-path={workspace.workspacePath}
+                              onClick={() => {
+                                setRowMenuPath(null);
+                                setRemoveError(null);
+                                setConfirmRemovePath(workspace.workspacePath);
+                              }}
+                            >
+                              {switcherCopy(t, isZh, "workspaceRemoveAction")}
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {isConfirmingRemove ? (
+                          <div
+                            className="ww-project-switcher-remove-confirm"
+                            data-switcher-remove-confirm={workspace.workspacePath}
+                          >
+                            <p className="ww-project-switcher-remove-title">
+                              {switcherCopy(t, isZh, "workspaceRemoveConfirmTitle", {
+                                name: workspace.name,
+                              })}
+                            </p>
+                            <p className="ww-project-switcher-remove-body">
+                              {switcherCopy(t, isZh, "workspaceRemoveConfirmBody")}
+                            </p>
+                            {removeError !== null ? (
+                              <p
+                                className="ww-boundary-error"
+                                role="alert"
+                                data-switcher-remove-error="true"
+                              >
+                                {removeError}
+                              </p>
+                            ) : null}
+                            <div className="ww-project-switcher-inline-actions">
+                              <button
+                                type="button"
+                                className="ww-boundary-secondary-btn"
+                                data-switcher-remove-cancel={workspace.workspacePath}
+                                disabled={removeBusy}
+                                onClick={() => {
+                                  setConfirmRemovePath(null);
+                                  setRemoveError(null);
+                                }}
+                              >
+                                {boundaryText(t, "boundaryCancel")}
+                              </button>
+                              <button
+                                type="button"
+                                className="ww-boundary-primary-btn"
+                                data-switcher-remove-confirm-btn={workspace.workspacePath}
+                                disabled={removeBusy}
+                                onClick={() => {
+                                  void handleRemoveConfirm(workspace);
+                                }}
+                              >
+                                {switcherCopy(t, isZh, "workspaceRemoveConfirmButton")}
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {canRegister ? (
+                <div className="ww-project-switcher-footer">
                   <button
                     type="button"
-                    className="ww-boundary-primary-btn ww-project-switcher-choose-btn"
+                    className="ww-project-switcher-add-btn ww-project-switcher-add-row"
                     data-switcher-action="add-project"
+                    data-workspace-add-trigger="true"
+                    disabled={adding || pickingFolder}
                     onClick={() => {
-                      setAddingMode(true);
                       setAddError(null);
+                      if (openWindowFolders.length > 0) {
+                        setAddingMode(true);
+                        return;
+                      }
+                      if (effectiveSupportsNativePicker) {
+                        void handleChooseFolder();
+                        return;
+                      }
+                      setAddingMode(true);
                     }}
                   >
-                    {switcherCopy(t, isZh, "workspaceChooseFolder")}
+                    {pickingFolder
+                      ? switcherCopy(t, isZh, "workspaceChoosingFolder")
+                      : switcherCopy(t, isZh, "workspaceAddProjectMenu")}
                   </button>
-                )}
-
-                {addError !== null ? (
-                  <p className="ww-boundary-error" role="alert" data-add-project-error="true">
-                    {addError}
-                  </p>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
+                  {addError !== null ? (
+                    <p className="ww-boundary-error" role="alert" data-add-project-error="true">
+                      {addError}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          )}
         </div>
       ) : null}
     </div>

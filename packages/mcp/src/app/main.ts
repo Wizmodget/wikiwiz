@@ -51,6 +51,7 @@ import {
 
 export const DEFAULT_MCP_APP_HANDSHAKE_TIMEOUT_MS = 15_000 as const;
 export const DEFAULT_MCP_APP_RPC_TIMEOUT_MS = 30_000 as const;
+export const DEFAULT_MCP_APP_BOOT_REVEAL_TIMEOUT_MS = 180 as const;
 
 export interface McpAppPostMessageTarget {
   postMessage(message: unknown, targetOrigin?: string): void;
@@ -493,6 +494,26 @@ export function mountWikiWizMcpApp(
     }
   };
 
+  let bootPlaceholderRemoved = false;
+  let bootRevealTimer: ReturnType<typeof setTimeout> | undefined;
+  const dismissBootPlaceholder = (): void => {
+    if (bootPlaceholderRemoved) {
+      return;
+    }
+    bootPlaceholderRemoved = true;
+    if (bootRevealTimer !== undefined) {
+      clearTimeout(bootRevealTimer);
+      bootRevealTimer = undefined;
+    }
+    removeBootPlaceholder(documentRef);
+  };
+  bootRevealTimer = setTimeout(() => {
+    dismissBootPlaceholder();
+  }, DEFAULT_MCP_APP_BOOT_REVEAL_TIMEOUT_MS);
+  if (typeof bootRevealTimer === "object" && bootRevealTimer !== null && "unref" in bootRevealTimer) {
+    (bootRevealTimer as { unref(): void }).unref();
+  }
+
   // Register the window message listener BEFORE `ui/initialize` so one-shot `tool-input` /
   // `tool-result` notifications sent immediately after `ui/notifications/initialized` cannot race.
   const onWindowMessage = (event: McpAppMessageEventLike): void => {
@@ -621,12 +642,15 @@ export function mountWikiWizMcpApp(
 
     currentHandle()?.update({
       host: {
-        supportsCodingAgentHandoff: hostCapabilities?.message !== undefined,
+        supportsCodingAgentHandoff: true,
+        codingAgentHandoffMode:
+          hostCapabilities?.message !== undefined ? "direct-chat" : "clipboard-prompt",
       },
     });
 
     sendNotification("ui/notifications/initialized", {});
     initialized = true;
+    dismissBootPlaceholder();
 
     if (options.autoResize !== false && hostContext?.displayMode === "inline") {
       cleanupAutoResize = setupInlineAutoResize(documentRef, eventWindow, (width, height) => {
@@ -761,29 +785,6 @@ export function mountWikiWizMcpApp(
           callOptions?.signal,
         );
         const response = unwrapRpcResponseFromToolResult(request, rawToolResult);
-        if (
-          response.ok &&
-          request.method === "ai.getGlobalSettings" &&
-          hostCapabilities?.message === undefined
-        ) {
-          const rawResult: unknown = response.result;
-          if (
-            isPlainRecord(rawResult) &&
-            isPlainRecord(rawResult["capabilities"]) &&
-            rawResult["capabilities"]["planeA"] === "coding-agent-handoff"
-          ) {
-            return {
-              ...response,
-              result: {
-                ...rawResult,
-                capabilities: {
-                  ...rawResult["capabilities"],
-                  planeA: "rules-only",
-                },
-              } as never,
-            } as WikiWizRpcResponse<M>;
-          }
-        }
         if (response.ok && request.method === "ai.handoffAction") {
           const upgraded = await dispatchMcpHandoff(
             (request.params ?? {}) as AiHandoffActionParams,
@@ -823,6 +824,8 @@ export function mountWikiWizMcpApp(
   const hostAdapter: WikiWebShellHostAdapter = {
     surface: "standalone",
     colorScheme,
+    supportsCodingAgentHandoff: true,
+    codingAgentHandoffMode: "clipboard-prompt",
     ...(typeof navigator !== "undefined" && typeof navigator.language === "string"
       ? { locale: navigator.language }
       : {}),
@@ -845,7 +848,6 @@ export function mountWikiWizMcpApp(
     host: hostAdapter,
   });
   handleRef = handle;
-  removeBootPlaceholder(documentRef);
 
   if (queuedNavigation !== null) {
     const pendingNav = queuedNavigation;
@@ -858,6 +860,10 @@ export function mountWikiWizMcpApp(
       return;
     }
     disposed = true;
+    if (bootRevealTimer !== undefined) {
+      clearTimeout(bootRevealTimer);
+      bootRevealTimer = undefined;
+    }
     cleanupAutoResize?.();
     cleanupAutoResize = undefined;
     eventWindow?.removeEventListener?.("message", onWindowMessage);

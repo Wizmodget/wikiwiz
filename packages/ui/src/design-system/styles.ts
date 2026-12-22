@@ -1161,7 +1161,41 @@ export const WIKIWIZ_DESIGN_SYSTEM_CSS = `
   font-weight: var(--ww-weight-medium, 500);
 }
 
+.ww-settings-rail-footer {
+  margin-top: auto;
+  padding: 12px 10px 0;
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+}
+
+.ww-settings-sheet-footer {
+  flex: none;
+  padding: 10px 16px;
+  background: var(--dsw-alias-bg-layer-1);
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
+}
+
+.ww-settings-attribution-link {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: var(--ww-weight-regular, 400);
+  line-height: 1.4;
+  color: var(--dsw-alias-label-tertiary);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.ww-settings-attribution-link:hover,
+.ww-settings-attribution-link:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  text-decoration: underline;
+}
+
 .ww-settings-main {
+  flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -1821,5 +1855,209 @@ export const WIKIWIZ_DESIGN_SYSTEM_CSS = `
   font-size: 12px;
   font-weight: var(--ww-weight-medium, 500);
   cursor: pointer;
+}
+
+/* Option A Project Switcher & Add Project Panel (WOS-197) */
+.ww-project-switcher-menu-adding {
+  min-width: min(336px, calc(100vw - 24px));
+  max-width: min(368px, calc(100vw - 24px));
+  padding: 14px 16px;
+}
+
+.ww-project-switcher-add-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--ww-radius-control, 8px);
+  background: transparent;
+  color: var(--ww-accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: var(--ww-weight-medium, 500);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ww-project-switcher-add-row:hover:not(:disabled) {
+  background: var(--ww-accent-subtle);
+}
+
+.ww-project-switcher-add-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ww-project-switcher-add-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ww-project-switcher-add-title {
+  font-size: 14px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ww-project-switcher-back-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 6px;
+  border-radius: var(--ww-radius-chip, 6px);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ww-project-switcher-back-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ww-project-switcher-open-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ww-project-switcher-section-label {
+  font-size: 12px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-label-tertiary);
+  padding: 0;
+}
+
+.ww-project-switcher-folder-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ww-project-switcher-open-folder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+  background: transparent;
+}
+
+.ww-project-switcher-open-folder-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 4px;
+}
+
+.ww-project-switcher-open-folder-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ww-project-switcher-open-folder-name {
+  font-size: 13px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-label-primary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ww-project-switcher-open-folder-sub {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-project-switcher-open-folder-sub-backup {
+  color: var(--ww-accent);
+}
+
+.ww-project-switcher-open-folder-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--ww-radius-control, 10px);
+  font-size: 12px;
+  font-weight: var(--ww-weight-medium, 500);
+  white-space: nowrap;
+}
+
+.ww-boundary-secondary-btn.ww-project-switcher-open-folder-btn {
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ww-boundary-secondary-btn.ww-project-switcher-open-folder-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.ww-boundary-primary-btn.ww-project-switcher-open-folder-btn {
+  border: 1px solid var(--ww-accent);
+  background: var(--ww-accent);
+  color: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-base));
+}
+
+.ww-project-switcher-add-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+}
+
+.ww-boundary-secondary-btn.ww-project-switcher-choose-btn {
+  width: 100%;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--ww-radius-control, 10px);
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+  font-weight: var(--ww-weight-medium, 500);
+  justify-content: center;
+  gap: 7px;
+}
+
+.ww-boundary-secondary-btn.ww-project-switcher-choose-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-color: var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ww-project-switcher-choose-icon {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-boundary-ghost-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: var(--ww-weight-medium, 500);
+  padding: 5px 10px;
+  border-radius: var(--ww-radius-control, 8px);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ww-boundary-ghost-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
 }
 `.trim();

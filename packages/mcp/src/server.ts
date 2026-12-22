@@ -59,6 +59,7 @@ import {
   MCP_ROOTS_LIST_CHANGED_NOTIFICATION,
   MCP_ROOTS_LIST_METHOD,
   MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  WIKIWIZ_MCP_OPEN_TOOL_NAME,
   WIKIWIZ_MCP_SERVER_NAME,
   WIKIWIZ_MCP_SERVER_TITLE,
   WIKIWIZ_MCP_SERVER_VERSION,
@@ -108,6 +109,7 @@ import { callMcpUiTool, describeMcpUiTools, isMcpUiToolName } from "./ui-tools.j
 import { readMcpTripwireMap } from "./tripwire.js";
 import type { McpTripwireMap } from "./tripwire.js";
 import {
+  isNonProjectDirectory,
   mcpRootsToFolderCandidates,
   mergeOpenFolderCandidates,
   resolveMcpWorkspace,
@@ -130,7 +132,7 @@ Pass \`workspace_path\` on a tool call (or start the session inside a vault / se
 
 Pull knowledge on demand instead of preloading it:
 1. \`wikiwiz_search\` for dense scope-aware hits, then \`node_read\` at \`L0\`/\`L1\` for the nodes you cite.
-2. \`wikiwiz_check\` before mutating governed paths, and again after the final edit before committing.
+2. \`wikiwiz_check\` before proposing fixes/plans/tickets or mutating governed paths, and again after the final edit before committing.
 3. \`wikiwiz_capture\` records live human rulings, design insights, and runtime traps immediately.
 4. \`proposals_submit\` stages authored canonical-doc diffs for human ratification in the Inbox — never edit \`wiki/\` directly.
 
@@ -672,33 +674,61 @@ export function createWikiWizMcpServer(
         const meta = params["_meta"];
         const requestedName = typeof params["name"] === "string" ? params["name"].trim() : "";
         const rawArgs = params["arguments"];
-        if (typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)) {
-          const argsRecord = rawArgs as Readonly<Record<string, unknown>>;
-          recordRecentWorkspacePath(argsRecord["workspace_path"]);
-          recordRecentWorkspacePath(argsRecord["workspacePath"]);
-          if (
-            isMcpUiToolName(requestedName) &&
-            typeof argsRecord["params"] === "object" &&
-            argsRecord["params"] !== null &&
-            !Array.isArray(argsRecord["params"])
-          ) {
-            recordRecentWorkspacePath(
-              (argsRecord["params"] as Readonly<Record<string, unknown>>)["workspacePath"],
-            );
-          }
-        }
+        const argsRecord =
+          typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)
+            ? (rawArgs as Readonly<Record<string, unknown>>)
+            : null;
         if (uiAppsActive && isMcpUiToolName(requestedName)) {
-          return callMcpUiTool({
+          const result = await callMcpUiTool({
             name: requestedName,
             rawArguments: params["arguments"],
             defaultWorkspacePath: workspace.workspacePath,
             getService: () => getUiHostService().service,
+            resolveZeroWorkspace:
+              workspace.workspacePath === null &&
+              isNonProjectDirectory(workspace.requestedPath, env)
+                ? async () => {
+                    const roots = await resolveMcpRootFolders();
+                    const validRoot = roots.find(
+                      (candidate) => !isNonProjectDirectory(candidate, env),
+                    );
+                    if (validRoot !== undefined) {
+                      return { zeroWorkspace: false, fallbackWorkspacePath: validRoot };
+                    }
+                    return { zeroWorkspace: true };
+                  }
+                : undefined,
             signal,
           });
+          if (argsRecord !== null) {
+            if (requestedName === WIKIWIZ_MCP_OPEN_TOOL_NAME) {
+              recordRecentWorkspacePath(argsRecord["workspace_path"]);
+            } else if (
+              typeof argsRecord["params"] === "object" &&
+              argsRecord["params"] !== null &&
+              !Array.isArray(argsRecord["params"])
+            ) {
+              const rpcResponse = (
+                result.structuredContent as
+                  | { readonly response?: { readonly ok?: unknown } }
+                  | undefined
+              )?.response;
+              if (rpcResponse?.ok === true) {
+                recordRecentWorkspacePath(
+                  (argsRecord["params"] as Readonly<Record<string, unknown>>)["workspacePath"],
+                );
+              }
+            }
+          }
+          return result;
         }
-        return callMcpTool(catalog, params, buildContext(meta, signal), {
+        const result = await callMcpTool(catalog, params, buildContext(meta, signal), {
           authorizeWorkspacePath,
         });
+        if (argsRecord !== null) {
+          recordRecentWorkspacePath(argsRecord["workspace_path"]);
+        }
+        return result;
       }
       case "prompts/list":
         return { prompts: [...listMcpPrompts()] };

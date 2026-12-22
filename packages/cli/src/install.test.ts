@@ -23,7 +23,12 @@ import { fileURLToPath } from "node:url";
 
 import { CANONICAL_WIKIWIZ_SKILL_MD } from "@wikiwiz/runtime";
 
-import { detectEphemeralCliEntry, detectIncompatibleNodeBinary } from "./commands/install.js";
+import {
+  detectEphemeralCliEntry,
+  detectIncompatibleNodeBinary,
+  isWikiwizEntry,
+  isWikiwizHookCommand,
+} from "./commands/install.js";
 import type { InstallReport, InstalledFileReport } from "./commands/install.js";
 
 const CLI_PATH = fileURLToPath(new URL("./index.js", import.meta.url));
@@ -1154,5 +1159,173 @@ describe("Node.js >= 22.16.0 / FTS5 preflight", () => {
     assert.equal(cursor.status, 0, cursor.stderr);
     const cursorReport = JSON.parse(cursor.stdout) as InstallReport;
     assert.match(cursorReport.displayName, /Grok Build Desktop \(formerly Cursor\)/u);
+  });
+});
+
+describe("WOS-173: hook-ownership detection independent of checkout directory name", () => {
+  it("matches WikiWiz hook commands and rejects unrelated user hooks", () => {
+    const neutralCli = "/tmp/workspace-alpha/packages/cli/dist/index.js";
+    for (const event of ["session-start", "pre-tool-use", "post-tool-use", "stop"] as const) {
+      assert.equal(
+        isWikiwizHookCommand(`${process.execPath} ${neutralCli} hook ${event} --harness claude-code`),
+        true,
+        `expected ${event} command to match`,
+      );
+    }
+    assert.equal(
+      isWikiwizHookCommand(`${process.execPath} ${neutralCli} distill --harness codex`),
+      true,
+    );
+    assert.equal(
+      isWikiwizHookCommand(`"/opt/node dir/node" "/tmp/space dir/packages/cli/dist/index.js" hook pre-tool-use --harness antigravity`),
+      true,
+    );
+    assert.equal(
+      isWikiwizHookCommand(`"C:\\\\Program Files\\\\nodejs\\\\node.exe" "C:\\\\worktree-alpha\\\\packages\\\\cli\\\\dist\\\\index.js" hook stop --harness cursor`),
+      true,
+    );
+    assert.equal(isWikiwizHookCommand("wikiwiz hook pre-tool-use --harness claude-code"), true);
+    assert.equal(isWikiwizHookCommand("/usr/local/bin/wikiwiz hook stop --harness vscode"), true);
+    assert.equal(isWikiwizHookCommand("node /opt/node_modules/@wikiwiz/cli/dist/index.js"), true);
+    assert.equal(
+      isWikiwizHookCommand("#!/bin/sh\n# Managed by `wikiwiz install cline`\nexec /usr/bin/node /tmp/workspace-alpha/packages/cli/dist/index.js hook pre-tool-use --harness cline\n"),
+      true,
+    );
+    assert.equal(isWikiwizEntry({ name: "wikiwiz-pretooluse", action: { type: "command", command: "true" } }), true);
+    assert.equal(
+      isWikiwizEntry({
+        matcher: "Write|Edit",
+        hooks: [{ type: "command", command: `node ${neutralCli} hook pre-tool-use --harness claude-code` }],
+      }),
+      true,
+    );
+
+    // Unrelated user hooks must never match.
+    const unrelatedCommands = [
+      "my-hook.sh --harness claude",
+      "/usr/local/bin/my-hook.sh --harness claude-code",
+      "node /tmp/workspace-alpha/scripts/my-hook.js hook pre-tool-use --harness claude-code",
+      "node /tmp/workspace-alpha/packages/cli/dist/other.js hook pre-tool-use --harness claude-code",
+      `node ${neutralCli} serve`,
+      `node ${neutralCli} doctor --json`,
+      "node /tmp/workspace-alpha/index.js",
+    ];
+    for (const cmd of unrelatedCommands) {
+      assert.equal(isWikiwizHookCommand(cmd), false, `unrelated command must not match: ${cmd}`);
+      assert.equal(isWikiwizEntry({ type: "command", command: cmd }), false, `unrelated entry must not match: ${cmd}`);
+    }
+    assert.equal(
+      isWikiwizEntry({ name: "custom-guard", action: { type: "command", command: "my-hook.sh --harness kiro" } }),
+      false,
+    );
+  });
+
+  it("replaces WikiWiz hook entries cleanly without duplicates and preserves user hooks when cliEntry omits 'wikiwiz'", (t) => {
+    const vaultDir = seedVault(t);
+    const scratch = seedScratch(t, "wos173-install-");
+    const registryPath = path.join(scratch, "registry.json");
+    const neutralCli = "/tmp/workspace-alpha/packages/cli/dist/index.js";
+    assert.equal(neutralCli.toLowerCase().includes("wikiwiz"), false);
+
+    // 1. Claude Code (matcher-group shape)
+    const claudeRoot = path.join(scratch, "claude");
+    fs.mkdirSync(claudeRoot, { recursive: true });
+    const claudeSettings = path.join(claudeRoot, "settings.json");
+    const userClaudeHook = {
+      matcher: "Bash",
+      hooks: [{ type: "command", command: "/usr/local/bin/my-hook.sh --harness claude", timeout: 10 }],
+    };
+    fs.writeFileSync(
+      claudeSettings,
+      JSON.stringify({ hooks: { PreToolUse: [userClaudeHook] } }, null, 2),
+      "utf8",
+    );
+    const claudeArgs = [
+      "claude-code",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      claudeRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      neutralCli,
+      "--json",
+    ];
+    assert.equal(runInstall(claudeArgs).status, 0);
+    assert.equal(runInstall(claudeArgs).status, 0);
+    const claudeDoc = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as {
+      hooks: Record<string, unknown[]>;
+    };
+    assert.equal(claudeDoc.hooks["PreToolUse"]?.length, 2, "expected 1 user hook + 1 WikiWiz hook (no duplicates)");
+    assert.deepEqual(claudeDoc.hooks["PreToolUse"]?.[0], userClaudeHook);
+    assert.equal(isWikiwizEntry(claudeDoc.hooks["PreToolUse"]?.[1]), true);
+    assert.equal(claudeDoc.hooks["SessionStart"]?.length, 1);
+    assert.equal(claudeDoc.hooks["PostToolUse"]?.length, 1);
+    assert.equal(claudeDoc.hooks["Stop"]?.length, 1);
+    assert.equal(claudeDoc.hooks["SessionEnd"]?.length, 1);
+
+    // 2. Cursor (flat command list shape)
+    const cursorRoot = path.join(scratch, "cursor");
+    fs.mkdirSync(cursorRoot, { recursive: true });
+    const cursorHooksPath = path.join(cursorRoot, "hooks.json");
+    const userCursorHook = { command: "/usr/local/bin/my-hook.sh --harness cursor", timeout: 15 };
+    fs.writeFileSync(
+      cursorHooksPath,
+      JSON.stringify({ version: 1, hooks: { preToolUse: [userCursorHook] } }, null, 2),
+      "utf8",
+    );
+    const cursorArgs = [
+      "cursor",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      cursorRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      neutralCli,
+      "--json",
+    ];
+    assert.equal(runInstall(cursorArgs).status, 0);
+    assert.equal(runInstall(cursorArgs).status, 0);
+    const cursorDoc = JSON.parse(fs.readFileSync(cursorHooksPath, "utf8")) as {
+      hooks: Record<string, unknown[]>;
+    };
+    assert.equal(cursorDoc.hooks["preToolUse"]?.length, 2, "expected 1 user hook + 1 WikiWiz hook (no duplicates)");
+    assert.deepEqual(cursorDoc.hooks["preToolUse"]?.[0], userCursorHook);
+    assert.equal(isWikiwizEntry(cursorDoc.hooks["preToolUse"]?.[1]), true);
+
+    // 3. Kiro (array of { name, trigger, action: { command } })
+    const kiroRoot = path.join(scratch, "kiro");
+    const kiroHooksDir = path.join(kiroRoot, "hooks");
+    fs.mkdirSync(kiroHooksDir, { recursive: true });
+    const kiroHooksPath = path.join(kiroHooksDir, "wikiwiz.json");
+    const userKiroHook = {
+      name: "my-custom-kiro-hook",
+      trigger: "PreToolUse",
+      action: { type: "command", command: "my-hook.sh --harness kiro" },
+    };
+    fs.writeFileSync(kiroHooksPath, JSON.stringify({ version: "v1", hooks: [userKiroHook] }, null, 2), "utf8");
+    const kiroArgs = [
+      "kiro",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      kiroRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      neutralCli,
+      "--json",
+    ];
+    assert.equal(runInstall(kiroArgs).status, 0);
+    assert.equal(runInstall(kiroArgs).status, 0);
+    const kiroDoc = JSON.parse(fs.readFileSync(kiroHooksPath, "utf8")) as {
+      hooks: Array<Record<string, unknown>>;
+    };
+    assert.equal(kiroDoc.hooks.length, 4, "expected 1 user hook + 3 WikiWiz hooks (PreToolUse, PostToolUse, AgentStop)");
+    assert.deepEqual(kiroDoc.hooks[0], userKiroHook);
+    assert.equal(kiroDoc.hooks.slice(1).every((entry) => isWikiwizEntry(entry)), true);
   });
 });

@@ -30,6 +30,9 @@ import {
   toRpcError,
 } from "@wikiwiz/runtime";
 import type {
+  AiHandoffActionParams,
+  AiHandoffActionResult,
+  AiHandoffDispatcher,
   BuiltLlmPrompt,
   DiscoveredOpenFolderCandidate,
   HostSecretStorageAdapter,
@@ -53,6 +56,7 @@ export const VSCODE_RPC_WORKER_NATIVE_PICKER_FLAG = "--supports-native-picker";
 export const VSCODE_RPC_WORKER_HOST_LABEL_FLAG = "--host-label";
 export const VSCODE_RPC_WORKER_HOST_LLM_FLAG = "--has-host-llm";
 export const VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG = "--host-llm-available";
+export const VSCODE_RPC_WORKER_HANDOFF_FLAG = "--has-handoff";
 
 /** Parsed arguments for `--wikiwiz-rpc-worker`. */
 export interface ParsedRpcWorkerArgs {
@@ -65,6 +69,7 @@ export interface ParsedRpcWorkerArgs {
   readonly hostLabel?: string;
   readonly hasHostLlm?: boolean;
   readonly hostLlmAvailable?: boolean;
+  readonly hasHandoff?: boolean;
 }
 
 /** One response frame written by the stdio RPC worker. */
@@ -100,6 +105,8 @@ export interface RpcWorkerSessionOptions {
   readonly hostLabel?: string;
   readonly hasHostLlm?: boolean;
   readonly hostLlmAvailable?: boolean;
+  readonly hasHandoff?: boolean;
+  readonly dispatchHandoff?: AiHandoffDispatcher;
   readonly matchedBackupSlugResolver?: (folderPath: string) => string | null;
   readonly pickFolder?: (
     params: WorkspacePickFolderParams,
@@ -126,6 +133,7 @@ export function parseRpcWorkerArgs(argv: readonly string[]): ParsedRpcWorkerArgs
   let hostLabel: string | undefined;
   let hasHostLlm = false;
   let hostLlmAvailable = false;
+  let hasHandoff = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -150,6 +158,10 @@ export function parseRpcWorkerArgs(argv: readonly string[]): ParsedRpcWorkerArgs
     }
     if (token === VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG) {
       hostLlmAvailable = true;
+      continue;
+    }
+    if (token === VSCODE_RPC_WORKER_HANDOFF_FLAG) {
+      hasHandoff = true;
       continue;
     }
     if (token === VSCODE_RPC_WORKER_HOST_LABEL_FLAG) {
@@ -207,6 +219,7 @@ export function parseRpcWorkerArgs(argv: readonly string[]): ParsedRpcWorkerArgs
     ...(hostLabel !== undefined ? { hostLabel } : {}),
     ...(hasHostLlm ? { hasHostLlm: true } : {}),
     ...(hostLlmAvailable ? { hostLlmAvailable: true } : {}),
+    ...(hasHandoff ? { hasHandoff: true } : {}),
   };
 }
 
@@ -403,6 +416,20 @@ export function startRpcWorkerSession(options: RpcWorkerSessionOptions): RpcWork
   const hostLlm = options.llm ?? bridgedHostLlm ?? llm;
   const hostLabel = options.hostLabel ?? "VS Code";
 
+  const bridgedDispatchHandoff: AiHandoffDispatcher | undefined =
+    options.dispatchHandoff ??
+    (options.enableHostBridge === true && options.hasHandoff === true
+      ? async (
+          input: AiHandoffActionParams & { readonly copyablePrompt: string },
+        ): Promise<AiHandoffActionResult | null> => {
+          const raw = await sendHostCallback("ai.dispatchHandoff", { input }, 15_000);
+          if (typeof raw === "object" && raw !== null && typeof (raw as { dispatched?: unknown }).dispatched === "boolean") {
+            return raw as AiHandoffActionResult;
+          }
+          return null;
+        }
+      : undefined);
+
   const hostService: WikiWizHostServiceHandle = createWikiWizHostService({
     defaultWorkspacePath: options.defaultWorkspacePath,
     additionalWorkspacePaths: options.additionalWorkspacePaths ?? [],
@@ -421,8 +448,9 @@ export function startRpcWorkerSession(options: RpcWorkerSessionOptions): RpcWork
           : bridgedHostLlm !== undefined
             ? await bridgedHostLlm.refreshAvailable()
             : llm.isAvailable(),
-      supportsCodingAgentHandoff: false,
+      supportsCodingAgentHandoff: true,
     }),
+    ...(bridgedDispatchHandoff !== undefined ? { dispatchHandoff: bridgedDispatchHandoff } : {}),
     ...(bridgedSecretStorage !== undefined ? { secretStorage: bridgedSecretStorage } : {}),
     ...(bridgedOpenFolders !== undefined ? { openFolders: bridgedOpenFolders } : {}),
     ...(bridgedPickFolder !== undefined ? { pickFolder: bridgedPickFolder } : {}),
@@ -664,6 +692,7 @@ export async function runRpcWorkerCli(argv: readonly string[]): Promise<void> {
     ...(parsed.hostLabel !== undefined ? { hostLabel: parsed.hostLabel } : {}),
     ...(parsed.hasHostLlm ? { hasHostLlm: true } : {}),
     ...(parsed.hostLlmAvailable ? { hostLlmAvailable: true } : {}),
+    ...(parsed.hasHandoff ? { hasHandoff: true } : {}),
     input: process.stdin,
     output: process.stdout,
     env: process.env,

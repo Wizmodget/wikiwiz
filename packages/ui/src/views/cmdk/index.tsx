@@ -43,7 +43,7 @@ import {
   cleanDisplayTitle,
   describeCertification,
   formatNodeTypeLabel,
-  spineChapterForNodeType,
+  spineChapterForNode,
   WIKIWIZ_SPINE_CHAPTERS,
 } from "../../design-system/human-labels.js";
 import type {
@@ -834,7 +834,7 @@ export function CmdkPalette({
 
     const byGroup = new Map<DocGroupId, Array<{ item: NodeCatalogItem; score: number }>>();
     for (const entry of localTitleMatches) {
-      const chapter = spineChapterForNodeType(entry.item.type);
+      const chapter = spineChapterForNode(entry.item);
       const group: DocGroupId = chapter === "working-notes" ? "live-systems" : chapter;
       if (!DOC_GROUP_ORDER.includes(group)) {
         continue;

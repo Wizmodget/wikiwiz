@@ -38,9 +38,14 @@ import {
   METABOLISM_CADENCES,
   METABOLISM_RUN_STATUSES,
   NODE_TYPES,
+  PROPOSAL_ADDITIVE_PATCH_MODES,
   PROPOSAL_BASE_FRESHNESS_VALUES,
   PROPOSAL_BRIEF_V2_COMPARISON_MODES,
+  PROPOSAL_REBASE_STATUSES,
   PROPOSAL_REASON_PILLS,
+  PROPOSAL_REVIEW_DECISIONS,
+  PROPOSAL_REVIEW_RESOLUTIONS,
+  PROPOSAL_STATUSES,
   RATIFICATION_COMMIT_MODES,
   RECENT_CHANGES_SQLITE_DDL,
   RECENT_CHANGE_ORIGINS,
@@ -79,9 +84,13 @@ import {
   isMetabolismCadence,
   isMetabolismRunStatus,
   isNodeType,
+  isProposalAdditivePatchMode,
+  isProposalAdditiveStructuredPatch,
   isProposalBaseFreshness,
   isProposalBriefV2ComparisonMode,
+  isProposalRebaseStatus,
   isProposalReasonPill,
+  isProposalReviewResolution,
   isRatificationCommitMode,
   isRecentChangeOrigin,
   isRoutingTier,
@@ -595,8 +604,9 @@ test("Cut 3 ExecutionAdapter & Metabolism contracts, URI parsers, quarantine gua
 });
 
 test("Sprint 4 D007 proposal baseFreshness, humanTurns stripping, and sessionWatermarkSeq cursor contracts", () => {
-  assert.deepEqual(PROPOSAL_BASE_FRESHNESS_VALUES, ["fresh", "stale-base"]);
+  assert.deepEqual(PROPOSAL_BASE_FRESHNESS_VALUES, ["fresh", "rebased", "stale-base"]);
   assert.equal(isProposalBaseFreshness("fresh"), true);
+  assert.equal(isProposalBaseFreshness("rebased"), true);
   assert.equal(isProposalBaseFreshness("stale-base"), true);
   assert.equal(isProposalBaseFreshness("unknown"), false);
 
@@ -1362,6 +1372,218 @@ test("Sprint 15 D018-D024 storage modes, recent_changes DDL, approvals, brief V2
     assert.ok(indexes.includes("idx_recent_changes_created"));
     assert.ok(indexes.includes("idx_recent_changes_node"));
     assert.ok(indexes.includes("idx_recent_changes_active"));
+  } finally {
+    stagingDb.close();
+  }
+});
+
+test("Sprint 18 WOS-190 3-way proposal auto-rebase, additive patch, CAS review & immutable ProposalStatus contracts", () => {
+  // WOS-171 human contract ruling: ProposalStatus & ProposalReviewDecision stay immutable
+  assert.deepEqual(PROPOSAL_STATUSES, [
+    "pending",
+    "accepted",
+    "edited-and-accepted",
+    "rejected",
+    "superseded",
+  ]);
+  assert.deepEqual(PROPOSAL_REVIEW_DECISIONS, ["accept", "edit-and-ratify", "reject"]);
+
+  // Rebase statuses & review resolutions
+  assert.deepEqual(PROPOSAL_REBASE_STATUSES, [
+    "up-to-date",
+    "auto-rebased",
+    "conflict",
+    "missing-ancestor",
+  ]);
+  for (const status of PROPOSAL_REBASE_STATUSES) {
+    assert.equal(isProposalRebaseStatus(status), true);
+  }
+  assert.equal(isProposalRebaseStatus("unknown"), false);
+
+  assert.deepEqual(PROPOSAL_REVIEW_RESOLUTIONS, ["rebased", "keep-both", "manual-combine"]);
+  for (const resolution of PROPOSAL_REVIEW_RESOLUTIONS) {
+    assert.equal(isProposalReviewResolution(resolution), true);
+  }
+  assert.equal(isProposalReviewResolution("force-overwrite"), false);
+
+  // computeProposalBaseFreshness maps evaluated rebaseStatus while staying SHA-backward-compatible
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  assert.equal(
+    computeProposalBaseFreshness({
+      operation: "patch-node",
+      baseContentSha256: shaA,
+      currentHeadSha256: shaB,
+      rebaseStatus: "auto-rebased",
+    }),
+    "rebased",
+  );
+  assert.equal(
+    computeProposalBaseFreshness({
+      operation: "patch-node",
+      baseContentSha256: shaA,
+      currentHeadSha256: shaB,
+      rebaseStatus: "conflict",
+    }),
+    "stale-base",
+  );
+  assert.equal(
+    computeProposalBaseFreshness({
+      operation: "patch-node",
+      baseContentSha256: shaA,
+      currentHeadSha256: shaB,
+      rebaseStatus: "missing-ancestor",
+    }),
+    "stale-base",
+  );
+  assert.equal(
+    computeProposalBaseFreshness({
+      operation: "patch-node",
+      baseContentSha256: shaA,
+      currentHeadSha256: shaA,
+      rebaseStatus: "up-to-date",
+    }),
+    "fresh",
+  );
+
+  // Additive structuredPatch modes & runtime guard
+  assert.deepEqual(PROPOSAL_ADDITIVE_PATCH_MODES, [
+    "append-section",
+    "append-to-section",
+    "append-document-end",
+  ]);
+  for (const mode of PROPOSAL_ADDITIVE_PATCH_MODES) {
+    assert.equal(isProposalAdditivePatchMode(mode), true);
+  }
+  assert.equal(isProposalAdditivePatchMode("replace-whole-file"), false);
+
+  const validAdditive: import("./proposals.js").ProposalAdditiveStructuredPatch = {
+    kind: "additive-section",
+    mode: "append-section",
+    heading: "## Rate limit fallback",
+    captureTitle: "Rate limit fallback",
+    sectionBody: "Retry with exponential backoff after 429 responses.",
+    captureKind: "decision-hint",
+    addedScopes: ["path:packages/runtime/**"],
+  };
+  assert.equal(isProposalAdditiveStructuredPatch(validAdditive), true);
+  assert.equal(
+    isProposalAdditiveStructuredPatch({
+      kind: "additive-append",
+      mode: "append-to-section",
+      targetSectionHeading: "## Notes",
+      sectionBody: "- Preserve nav_title and topic on rebase.",
+    }),
+    true,
+  );
+  assert.equal(
+    isProposalAdditiveStructuredPatch({
+      kind: "additive-section",
+      mode: "append-section",
+      sectionBody: "   ",
+    }),
+    false,
+  );
+  assert.equal(
+    isProposalAdditiveStructuredPatch({
+      kind: "multi-author-sync-conflict",
+      mode: "append-section",
+      sectionBody: "body",
+    }),
+    false,
+  );
+
+  // Shared 3-way merger, rebase evaluation, and CAS review contract shapes
+  const mergeInput: import("./proposals.js").ThreeWayMarkdownMergeInput = {
+    baseMarkdown: "---\nid: spec-a\n---\n\n# Spec A\n\nBase body.\n",
+    currentMarkdown: "---\nid: spec-a\nnav_title: \"Spec A\"\n---\n\n# Spec A\n\nBase body.\n\n## Note 1\n\nFirst note.\n",
+    proposedMarkdown: "---\nid: spec-a\n---\n\n# Spec A\n\nBase body.\n\n## Note 2\n\nSecond note.\n",
+    structuredPatch: validAdditive,
+  };
+  const mergeFn: import("./proposals.js").ThreeWayMarkdownMerger = (input) => ({
+    clean: true,
+    mergedMarkdown: `${input.currentMarkdown}\n## Note 2\n\nSecond note.\n`,
+    theirsPreferredMarkdown: input.proposedMarkdown,
+    keepBothMarkdown: `${input.currentMarkdown}\n## Note 2\n\nSecond note.\n`,
+    conflictingSections: [],
+    autoMergedSectionCount: 1,
+    frontmatterConflict: false,
+  });
+  const mergeResult = mergeFn(mergeInput);
+  assert.equal(mergeResult.clean, true);
+  assert.equal(mergeResult.autoMergedSectionCount, 1);
+
+  const evaluation: import("./proposals.js").ProposalRebaseEvaluation = {
+    baseFreshness: "rebased",
+    rebaseStatus: "auto-rebased",
+    ancestorSource: "proposal-base-markdown",
+    headContentSha256: shaB,
+    rebasedMarkdown: mergeResult.mergedMarkdown,
+    keepBothMarkdown: null,
+    conflictSections: [],
+    autoMergedSectionCount: 1,
+    frontmatterConflict: false,
+  };
+  assert.equal(evaluation.baseFreshness, "rebased");
+
+  const casReview: import("./proposals.js").ProposalReviewInput = {
+    proposalId: "prop_1",
+    decision: "accept",
+    reviewer: "john",
+    expectedHeadSha256: shaB,
+    resolution: "rebased",
+  };
+  assert.equal(casReview.expectedHeadSha256, shaB);
+  assert.equal(casReview.resolution, "rebased");
+
+  // SQLite proposals table in STAGING_SQLITE_DDL & schema.sql persists nullable base_markdown & structured_patch_json
+  const stagingDb = new DatabaseSync(":memory:");
+  try {
+    stagingDb.exec(getSidecarBootstrapSql("staging.sqlite"));
+    const cols = (
+      stagingDb.prepare("PRAGMA table_info(proposals)").all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    assert.ok(cols.includes("base_markdown"), "proposals table must include nullable base_markdown");
+    assert.ok(
+      cols.includes("structured_patch_json"),
+      "proposals table must include nullable structured_patch_json",
+    );
+
+    const insertWithBase = stagingDb.prepare(`
+      INSERT INTO proposals (
+        proposal_id, fingerprint_sha256, operation, status, target_node_id,
+        candidate_node_type, candidate_epistemic_status, target_relative_path,
+        base_content_sha256, base_markdown, proposed_markdown, structured_patch_json,
+        rationale, producer_id, model_tier, scopes_json, created_at, updated_at
+      ) VALUES (?, ?, 'patch-node', 'pending', 'spec-a', 'spec', 'active-truth', 'wiki/specs/spec-a.md',
+        ?, ?, ?, ?, 'Append rate limit note', 'wikiwiz_capture', 'economy', '[]',
+        '2026-12-21T17:00:00.000Z', '2026-12-21T17:00:00.000Z')
+    `);
+    insertWithBase.run(
+      "prop_s18_1",
+      "c".repeat(64),
+      shaA,
+      mergeInput.baseMarkdown,
+      mergeInput.proposedMarkdown,
+      JSON.stringify(validAdditive),
+    );
+    const saved = stagingDb
+      .prepare("SELECT base_markdown, structured_patch_json FROM proposals WHERE proposal_id = ?")
+      .get("prop_s18_1") as { base_markdown: string | null; structured_patch_json: string | null };
+    assert.equal(saved.base_markdown, mergeInput.baseMarkdown);
+    assert.deepEqual(JSON.parse(saved.structured_patch_json ?? "null"), validAdditive);
+
+    // Invalid JSON in structured_patch_json is rejected by CHECK(json_valid(...))
+    assert.throws(() => {
+      insertWithBase.run(
+        "prop_s18_bad_json",
+        "d".repeat(64),
+        shaA,
+        null,
+        mergeInput.proposedMarkdown,
+        "{not-valid-json",
+      );
+    });
   } finally {
     stagingDb.close();
   }

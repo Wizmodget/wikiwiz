@@ -26,6 +26,7 @@
  */
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import type { TestContext } from "node:test";
@@ -183,7 +184,11 @@ function seedDoctorVault(t: TestContext, target: string): VaultFixture {
 }
 
 /** Installs one harness bundle into its scratch config root and returns the install report. */
-function installHarness(fixture: VaultFixture, target: InstallTarget): InstallReport {
+function installHarness(
+  fixture: VaultFixture,
+  target: InstallTarget,
+  cliEntry: string = CLI_PATH,
+): InstallReport {
   const configRoot = configRootFor(fixture, target);
   const run = runCli(
     [
@@ -196,7 +201,7 @@ function installHarness(fixture: VaultFixture, target: InstallTarget): InstallRe
       "--node-bin",
       process.execPath,
       "--cli-entry",
-      CLI_PATH,
+      cliEntry,
       "--json",
     ],
     { cwd: fixture.dir, env: isolatedEnv(fixture) },
@@ -506,5 +511,54 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
       "observed dsh pillar verdicts (vacuous passes plus the always-warn UI pillar)",
     );
     assert.equal(status, 0, "the vacuous dsh report is healthy");
+  });
+
+  it("WOS-173: detects all hooks cleanly when cliEntry path omits 'wikiwiz' and ignores unrelated user hooks", (t) => {
+    const fixture = seedDoctorVault(t, "neutral-cli");
+    const neutralCli = "/tmp/workspace-alpha/packages/cli/dist/index.js";
+    assert.equal(neutralCli.toLowerCase().includes("wikiwiz"), false);
+
+    for (const target of INSTALL_TARGETS) {
+      installHarness(fixture, target, neutralCli);
+    }
+
+    const { report, status } = runDoctor(fixture, null);
+    assert.equal(
+      status,
+      0,
+      `doctor (all) must be healthy with non-wikiwiz cliEntry: ${JSON.stringify(report.fixes)}`,
+    );
+    assert.equal(report.healthy, true);
+    assert.deepEqual(report.fixes, []);
+    assert.equal(report.harnesses.length, INSTALL_TARGETS.length);
+    for (const row of report.capabilityMatrix) {
+      if (row.harness === "dsh") {
+        continue;
+      }
+      assert.equal(
+        row.preEditGuardrails,
+        "native-hook",
+        `${row.harness}: expected PreToolUse native-hook detection without 'wikiwiz' in cliEntry`,
+      );
+    }
+
+    // Replacing Claude Code's Stop hook with an unrelated user hook must be reported unwired.
+    const claudeSettings = path.join(configRootFor(fixture, "claude-code"), "settings.json");
+    const doc = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as {
+      hooks: Record<string, unknown>;
+    };
+    doc.hooks["Stop"] = [
+      { hooks: [{ type: "command", command: "my-hook.sh --harness claude", timeout: 10 }] },
+    ];
+    fs.writeFileSync(claudeSettings, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+
+    const after = runDoctor(fixture, "claude-code");
+    assert.equal(after.status, 1, "doctor must flag Stop as unwired when only an unrelated hook exists");
+    assert.equal(after.report.healthy, false);
+    assert.equal(
+      after.report.fixes.some((fix) => fix.includes("Stop is not wired")),
+      true,
+      `expected Stop unwired fix, saw: ${JSON.stringify(after.report.fixes)}`,
+    );
   });
 });

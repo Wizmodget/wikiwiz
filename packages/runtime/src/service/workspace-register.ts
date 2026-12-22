@@ -30,7 +30,7 @@ import type {
 import { internalError, notFound, validationError } from "../errors.js";
 import { deriveOnboardingProjectName, hasOnboardingWorkspaceManifest } from "../onboarding.js";
 import { assertNotAborted } from "../runtime.js";
-import { resolveVaultLocation } from "../vault.js";
+import { resolveCanonicalProjectRoot, resolveVaultLocation } from "../vault.js";
 import {
   DEFAULT_SILO_ID,
   WORKSPACE_MANIFEST_RELATIVE_PATH,
@@ -49,7 +49,7 @@ import {
 } from "../workspace-registry.js";
 import type { WorkspaceRegistry, WorkspaceRegistryWorkspace } from "../workspace-registry.js";
 import { slugifyOnboardingWorkspaceId } from "./onboarding.js";
-import { resolveVaultPathReference } from "./workspace.js";
+import { findCanonicalRegisteredWorkspace, resolveVaultPathReference } from "./workspace.js";
 
 /** Injectable `D012` registry options for {@link workspaceRegister} (zero host-env reads). */
 export interface WorkspaceRegisterOptions {
@@ -118,14 +118,21 @@ export function workspaceRegister(
     throw validationError("workspace.register requires a params object.");
   }
 
-  const canonicalPath = requireWorkspacePath(params.workspacePath);
+  const requestedPath = requireWorkspacePath(params.workspacePath);
   const nameOverride = optionalNonEmptyText(params.name, "name");
   const siloIdOverride = optionalNonEmptyText(params.siloId, "siloId");
   const collectionIdOverride = optionalNonEmptyText(params.collectionId, "collectionId");
   assertNotAborted(signal);
 
   const storageOptions = options?.registryPath !== undefined ? { registryPath: options.registryPath } : {};
-  const location = resolveVaultLocation(canonicalPath, storageOptions);
+  const location = resolveVaultLocation(requestedPath, storageOptions);
+  const canonicalPath = normalizeWorkspaceKey(
+    location.projectRoot || resolveCanonicalProjectRoot(requestedPath).projectRoot,
+  );
+  const resolvedManagedVaultPath =
+    location.mode === "managed-separate"
+      ? normalizeWorkspaceKey(location.vaultRoot)
+      : undefined;
   const hasInRepoManifest = hasOnboardingWorkspaceManifest(canonicalPath);
   const hasManagedManifest =
     location.mode === "managed-separate" && hasOnboardingWorkspaceManifest(location.vaultRoot);
@@ -136,7 +143,11 @@ export function workspaceRegister(
       ? location.vaultRoot
       : canonicalPath;
   const read = readWorkspaceRegistry(options?.registryPath);
-  const existing = findRegisteredWorkspace(read.registry, canonicalPath);
+  const existing = findCanonicalRegisteredWorkspace(
+    read.registry,
+    canonicalPath,
+    resolvedManagedVaultPath,
+  );
 
   let workspaceId: string;
   let displayName: string;
@@ -260,7 +271,32 @@ export function workspaceRegister(
     existing?.storageMode ?? (hasManagedManifest ? "managed-separate" : undefined);
   const managedVaultPath =
     existing?.managedVaultPath ?? (hasManagedManifest ? location.vaultRoot : undefined);
-  const updated = upsertRegistryWorkspace(read.registry, {
+  const normalizedManagedKey =
+    managedVaultPath !== undefined ? normalizeWorkspaceKey(managedVaultPath) : undefined;
+  const dedupedWorkspaces = read.registry.workspaces.filter((entry) => {
+    if (entry.workspacePath === canonicalPath) {
+      return true;
+    }
+    const entryCanonical = normalizeWorkspaceKey(
+      resolveCanonicalProjectRoot(entry.workspacePath).projectRoot,
+    );
+    if (entryCanonical === canonicalPath) {
+      return false;
+    }
+    if (
+      normalizedManagedKey !== undefined &&
+      entry.managedVaultPath !== undefined &&
+      normalizeWorkspaceKey(entry.managedVaultPath) === normalizedManagedKey
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const baseRegistry: WorkspaceRegistry = {
+    ...read.registry,
+    workspaces: dedupedWorkspaces,
+  };
+  const updated = upsertRegistryWorkspace(baseRegistry, {
     workspaceId,
     workspacePath: canonicalPath,
     siloId,

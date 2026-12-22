@@ -22,6 +22,10 @@ import {
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(currentDir, "../../..");
+const repoRoot = path.resolve(pkgRoot, "../..");
+const vscodePkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8")) as {
+  version: string;
+};
 
 interface PackagerModule {
   VSIX_EXTENSION_NAME: string;
@@ -54,15 +58,16 @@ test("packages a deterministic OPC .vsix with every required entry", async () =>
   const packager = await loadPackager();
   const built = packager.buildVsixPackage();
 
-  assert.equal(path.basename(built.outPath), "wikiwiz-vscode-1.0.0.vsix");
+  assert.equal(path.basename(built.outPath), `wikiwiz-vscode-${vscodePkg.version}.vsix`);
   assert.ok(fs.existsSync(built.outPath));
-  assert.equal(built.outPath, packager.vsixOutputPath("1.0.0"));
+  assert.equal(built.outPath, packager.vsixOutputPath(vscodePkg.version));
 
   const archive = fs.readFileSync(built.outPath);
   assert.equal(archive.length, built.byteLength);
   assert.deepEqual([...built.entries].sort(), [
     "[Content_Types].xml",
     "extension.vsixmanifest",
+    "extension/CHANGELOG.md",
     "extension/LICENSE.txt",
     "extension/NOTICE.txt",
     "extension/README.md",
@@ -79,13 +84,20 @@ test("every archive entry inflates back to its source bytes with a matching CRC-
   const built = packager.buildVsixPackage();
   const entries = packager.readZipArchive(fs.readFileSync(built.outPath));
 
-  assert.equal(entries.length, 10);
+  assert.equal(entries.length, 11);
   for (const entry of entries) {
     assert.equal(entry.method, 8, `${entry.name} must be deflated`);
     assert.equal(entry.crc32, packager.crc32(entry.data), `CRC-32 mismatch for ${entry.name}`);
     assert.equal(entry.uncompressedSize, entry.data.length);
     assert.ok(entry.compressedSize > 0);
   }
+
+  const changelogEntry = entries.find((entry) => entry.name === "extension/CHANGELOG.md");
+  assert.ok(changelogEntry);
+  assert.equal(
+    changelogEntry.data.toString("utf8"),
+    fs.readFileSync(path.join(repoRoot, "CHANGELOG.md"), "utf8"),
+  );
 
   const bundleEntry = entries.find((entry) => entry.name === "extension/dist/extension.cjs");
   assert.ok(bundleEntry);
@@ -118,12 +130,17 @@ test("[Content_Types].xml and extension.vsixmanifest describe a valid VSIX", asy
   assert.ok(manifest.includes('<PackageManifest Version="2.0.0"'));
   assert.ok(manifest.includes(`Id="${packager.VSIX_EXTENSION_NAME}"`));
   assert.ok(manifest.includes(`Publisher="wizmodget"`));
-  assert.ok(manifest.includes(`Version="1.0.0"`));
+  assert.ok(manifest.includes(`Version="${vscodePkg.version}"`));
   assert.ok(manifest.includes('InstallationTarget Id="Microsoft.VisualStudio.Code"'));
   assert.ok(manifest.includes('Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json"'));
   assert.ok(
     manifest.includes(
       'Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md"',
+    ),
+  );
+  assert.ok(
+    manifest.includes(
+      'Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="extension/CHANGELOG.md"',
     ),
   );
   assert.ok(
@@ -198,6 +215,7 @@ test("two builds over identical inputs are byte-identical", async () => {
   assert.deepEqual(packager.readZipArchive(first).map((entry) => entry.name), [
     "[Content_Types].xml",
     "extension.vsixmanifest",
+    "extension/CHANGELOG.md",
     "extension/LICENSE.txt",
     "extension/NOTICE.txt",
     "extension/README.md",

@@ -7,15 +7,19 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import type { ProposalSubmission } from "@wikiwiz/core";
 import {
+  HOST_RPC_READ_MODE,
   QuietBackgroundCommitQueue,
   WIKIWIZ_RPC_METHODS,
   createWikiWizAiSettingsStore,
+  openWorkspaceRuntime,
   readWorkspaceRegistry,
 } from "../src/index.js";
 import type { WikiWizHostServiceHandle } from "../src/index.js";
@@ -75,7 +79,8 @@ function submissionFor(): ProposalSubmission {
 }
 
 test("the service implements every locked RPC method", () => {
-  assert.equal(WIKIWIZ_RPC_METHODS.length, 46);
+  assert.equal(WIKIWIZ_RPC_METHODS.length, 47);
+  assert.equal(WIKIWIZ_RPC_METHODS.includes("proposals.getRevision"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.configurePlanning"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.register"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.commitWiki"), true);
@@ -132,6 +137,13 @@ test("every locked RPC method answers coherently on one vault", async (t) => {
   assert.equal(status.initialized, true);
   assert.ok(registryPath.length > 0);
   fs.statSync(path.dirname(registryPath));
+
+  // 1b. proposals.getRevision (Sprint 17 live Inbox revision contract)
+  const revBefore = await service["proposals.getRevision"]({ workspacePath: vault.dir }, call);
+  assert.equal(revBefore.workspaceId, "solo");
+  assert.equal(revBefore.pendingCount, 0);
+  assert.equal(revBefore.latestUpdatedAt, null);
+  assert.ok(revBefore.revision.length > 0);
 
   // 2. nodes.list
   const list = await service["nodes.list"]({ workspacePath: vault.dir }, call);
@@ -875,4 +887,250 @@ test("WOS-162: proposals.submit evaluates async host thunk for hostLabel and que
   );
   handle.close();
   assert.ok(flushedCount >= 1, "expected handle.close() to flush proposal commit");
+});
+
+test("WOS-179: workspace.status skips readVaultSnapshot on inactive vaults while preserving D021 connection edges", async (t) => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "wos179-ws-home-"));
+  const registryPath = path.join(homeDir, "registry.json");
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  const active = seedVault(t, {
+    workspaceId: "active-vault",
+    nodes: [{ id: "D001-active", title: "Active Decision" }],
+  });
+  const peer = seedVault(t, {
+    workspaceId: "peer-vault",
+    nodes: [{ id: "D001-peer", title: "Peer Decision" }],
+  });
+
+  // Connect active -> peer (Both read) and register peer in registry.
+  const handle = createWikiWizHostService({
+    defaultWorkspacePath: active.dir,
+    workspaceRegistryPath: registryPath,
+    homeDir,
+    additionalWorkspacePaths: [peer.dir],
+  });
+  t.after(() => handle.close());
+
+  await handle.service["workspace.setConnectionEdge"](
+    {
+      workspacePath: active.dir,
+      targetWorkspaceId: "peer-vault",
+      targetWorkspacePath: peer.dir,
+      activeReadsPeer: true,
+      peerReadsActive: true,
+    },
+    {},
+  );
+
+  // Install a git shim counting `rev-parse` invocations during workspace.status.
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "wos179-revparse-shim-"));
+  t.after(() => fs.rmSync(shimDir, { recursive: true, force: true }));
+  const revLog = path.join(shimDir, "rev-parse.log");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(
+    path.join(shimDir, "git"),
+    `#!/bin/sh
+echo "$*" >> "${revLog}"
+exec "${realGit}" "$@"
+`,
+    { mode: 0o755 },
+  );
+  const originalPath = process.env["PATH"] ?? "";
+  process.env["PATH"] = `${shimDir}:${originalPath}`;
+  t.after(() => {
+    process.env["PATH"] = originalPath;
+  });
+
+  const status = await handle.service["workspace.status"]({ workspacePath: active.dir }, {});
+  const peerSummary = status.availableWorkspaces.find((w) => w.workspaceId === "peer-vault");
+  assert.ok(peerSummary !== undefined, "expected inactive peer vault in availableWorkspaces");
+  assert.equal(peerSummary.nodeCount, 0, "inactive vault must use lightweight metadata summary");
+  assert.equal(peerSummary.commitSha, null, "inactive vault must not spawn git rev-parse");
+
+  const activeEdge = status.currentWorkspace.connections?.find(
+    (e) => e.targetWorkspaceId === "peer-vault",
+  );
+  assert.ok(activeEdge !== undefined, "expected D021 connection edge on active workspace");
+  assert.equal(activeEdge.activeReadsPeer, true);
+  assert.equal(activeEdge.peerReadsActive, true);
+
+  const peerEdge = peerSummary.connections?.find((e) => e.targetWorkspaceId === "active-vault");
+  assert.ok(peerEdge !== undefined, "expected reciprocal D021 connection edge on inactive peer");
+  assert.equal(peerEdge.activeReadsPeer, true);
+  assert.equal(peerEdge.peerReadsActive, true);
+
+  const gitLines = fs.existsSync(revLog)
+    ? fs
+        .readFileSync(revLog, "utf8")
+        .split(/\r?\n/u)
+        .filter((line) => line.includes(peer.dir))
+    : [];
+  assert.equal(
+    gitLines.length,
+    0,
+    `expected 0 git calls against inactive peer vault, got: ${gitLines.join(" | ")}`,
+  );
+});
+
+test("WOS-179: proposals.getRevision avoids runtime.prepare(), avoids creating sidecars, and proposals.list avoids hydrating historical statuses", async (t) => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "wos179-rev-home-"));
+  const registryPath = path.join(homeDir, "registry.json");
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+
+  // 1. Uninitialized folder must never grow `.wikiwiz/staging.sqlite`
+  const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), "wos179-plain-"));
+  t.after(() => fs.rmSync(plainDir, { recursive: true, force: true }));
+  const plainHandle = createWikiWizHostService({
+    defaultWorkspacePath: plainDir,
+    workspaceRegistryPath: registryPath,
+    homeDir,
+  });
+  t.after(() => plainHandle.close());
+  const plainRev = await plainHandle.service["proposals.getRevision"](
+    { workspacePath: plainDir },
+    {},
+  );
+  assert.equal(plainRev.pendingCount, 0);
+  assert.equal(plainRev.latestUpdatedAt, null);
+  assert.equal(fs.existsSync(path.join(plainDir, ".wikiwiz", "staging.sqlite")), false);
+
+  // 2. Initialized vault with spy runtime: getRevision must call prepare() 0 times
+  const vault = seedVault(t, {
+    workspaceId: "fast-rev",
+    nodes: [{ id: "D001-fast", title: "Fast Rev Decision" }],
+  });
+  let prepareCalls = 0;
+  let listStatusesQueried: Array<string | undefined> = [];
+  const wrappedHandle = createWikiWizHostService({
+    defaultWorkspacePath: vault.dir,
+    workspaceRegistryPath: registryPath,
+    homeDir,
+    openRuntime: (workspacePath) => {
+      const real = openWorkspaceRuntime({ workspacePath, mode: HOST_RPC_READ_MODE });
+      return {
+        ...real,
+        workspacePath: real.workspacePath,
+        requestedWorkspacePath: real.requestedWorkspacePath,
+        mode: real.mode,
+        overlayDirtyPrimaryWorktree: real.overlayDirtyPrimaryWorktree,
+        readSnapshot: () => real.readSnapshot(),
+        compile: (req, sig) => real.compile(req, sig),
+        close: () => real.close(),
+        prepare: (sig) => {
+          prepareCalls += 1;
+          const prepared = real.prepare(sig);
+          const originalList = prepared.stagingStore.listProposals.bind(prepared.stagingStore);
+          return {
+            ...prepared,
+            stagingStore: {
+              ...prepared.stagingStore,
+              listProposals: (opts) => {
+                listStatusesQueried.push(opts?.status);
+                return originalList(opts);
+              },
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(() => wrappedHandle.close());
+
+  // Before any staging.sqlite exists, getRevision must return 0 without calling prepare() or creating sidecars.
+  const revMissing = await wrappedHandle.service["proposals.getRevision"](
+    { workspacePath: vault.dir },
+    {},
+  );
+  assert.equal(revMissing.workspaceId, "fast-rev");
+  assert.equal(revMissing.pendingCount, 0);
+  assert.equal(prepareCalls, 0);
+  assert.equal(fs.existsSync(path.join(vault.dir, ".wikiwiz", "staging.sqlite")), false);
+
+  // Stage 2 governed proposals (always routed to Inbox as pending) and accept 1.
+  const s1 = await wrappedHandle.service["proposals.submit"](
+    {
+      workspacePath: vault.dir,
+      submission: {
+        operation: "create-node",
+        targetNodeId: "D179-pending-1",
+        candidateNodeType: "decision",
+        candidateEpistemicStatus: "ratified-decision",
+        targetRelativePath: "wiki/decisions/D179-pending-1.md",
+        proposedMarkdown: nodeMarkdown({
+          id: "D179-pending-1",
+          title: "Pending 1",
+          type: "decision",
+          status: "ratified-decision",
+        }),
+        rationale: "pending card",
+        producerId: "agent-a",
+        modelTier: "economy",
+        provenanceRefs: [],
+      },
+    },
+    {},
+  );
+  const s2 = await wrappedHandle.service["proposals.submit"](
+    {
+      workspacePath: vault.dir,
+      submission: {
+        operation: "create-node",
+        targetNodeId: "D179-accepted-1",
+        candidateNodeType: "decision",
+        candidateEpistemicStatus: "ratified-decision",
+        targetRelativePath: "wiki/decisions/D179-accepted-1.md",
+        proposedMarkdown: nodeMarkdown({
+          id: "D179-accepted-1",
+          title: "Accepted 1",
+          type: "decision",
+          status: "ratified-decision",
+        }),
+        rationale: "to accept",
+        producerId: "agent-a",
+        modelTier: "economy",
+        provenanceRefs: [],
+      },
+    },
+    {},
+  );
+  assert.equal(s1.routingTier, "inbox");
+  assert.equal(s2.routingTier, "inbox");
+  const revAfterStage = await wrappedHandle.service["proposals.getRevision"](
+    { workspacePath: vault.dir },
+    {},
+  );
+  await wrappedHandle.service["proposals.review"](
+    {
+      workspacePath: vault.dir,
+      review: {
+        proposalId: s2.proposal.proposalId,
+        decision: "accept",
+        reviewer: "john",
+      },
+    },
+    {},
+  );
+
+  // Now check getRevision with prepareCalls reset: 0 prepare() calls, and revision changed!
+  prepareCalls = 0;
+  const revAfterAccept = await wrappedHandle.service["proposals.getRevision"](
+    { workspacePath: vault.dir },
+    {},
+  );
+  assert.equal(prepareCalls, 0, "proposals.getRevision must never call runtime.prepare()");
+  assert.equal(revAfterAccept.pendingCount, 1);
+  assert.notEqual(revAfterAccept.revision, revAfterStage.revision);
+  void s1;
+
+  // proposals.list({ statuses: ["pending"] }) must NOT query accepted/rejected/superseded statuses.
+  listStatusesQueried = [];
+  const listed = await wrappedHandle.service["proposals.list"](
+    { workspacePath: vault.dir, statuses: ["pending"] },
+    {},
+  );
+  assert.deepEqual(listStatusesQueried, ["pending"]);
+  assert.equal(listed.countsByStatus.pending, 1);
+  assert.equal(listed.countsByStatus.accepted, 1);
+  assert.equal(listed.items.length, 1);
 });

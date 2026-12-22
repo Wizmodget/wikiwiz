@@ -133,15 +133,34 @@ const SHELL_CHROME_CSS = `
 }
 
 .ww-shell[data-ww-compact="true"] .ww-header {
+  --wikiwiz-page-inset: 10px;
+  min-height: 44px;
+  padding-top: 0;
+  padding-bottom: 0;
   padding-inline-start: max(var(--wikiwiz-page-inset), var(--dsh-frame-leading-clearance, 0px));
+  padding-inline-end: 10px;
+  justify-content: center;
 }
 
 .ww-shell[data-ww-compact="true"] .ww-header-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 12px;
+  gap: 6px;
+  min-height: 44px;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-stage-leading {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 6px;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-toolbar {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 4px;
 }
 
 .ww-shell[data-ww-compact="true"] .ww-btn.ww-spine-toggle-btn {
@@ -149,13 +168,38 @@ const SHELL_CHROME_CSS = `
 }
 
 .ww-shell[data-ww-compact="true"] .ww-breadcrumb {
+  display: none;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-header-project-switcher {
   min-width: 0;
+  flex: 0 1 auto;
+  max-width: 156px;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-header-project-switcher button {
+  max-width: 100%;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-expand-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex: none;
 }
 
 .ww-shell[data-ww-compact="true"] .ww-breadcrumb-chapter,
 .ww-shell[data-ww-compact="true"] .ww-breadcrumb-sep {
   display: none;
+}
+
+@media (max-width: 520px) {
+  .ww-breadcrumb {
+    display: none;
+  }
 }
 
 .ww-shell[data-ww-compact="true"] .ww-stage,
@@ -233,7 +277,7 @@ const SHELL_CHROME_CSS = `
 }
 
 .ww-shell[data-ww-compact="true"] .ww-header-bar {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .ww-no-drag,
@@ -1780,6 +1824,17 @@ const SHELL_CHROME_CSS = `
   width: min(280px, calc(100vw - 24px));
   min-width: min(240px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
+}
+
+.ww-shell[data-ww-compact="true"] .ww-project-switcher-menu-adding {
+  position: fixed;
+  top: calc(var(--ww-header-height, 44px) + 6px);
+  inset-inline: 12px;
+  right: auto;
+  width: auto;
+  min-width: 0;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - var(--ww-header-height, 44px) - 20px);
 }
 
 .ww-project-switcher-menu > * {

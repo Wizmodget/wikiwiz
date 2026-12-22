@@ -409,7 +409,7 @@ test("WorkspaceSwitcherControls uses flush-right 24px row actions with Rename & 
   }
 });
 
-test("WorkspaceSwitcherControls surfaces Open in this window and direct Add project picker without manual path entry on desktop", async () => {
+test("WorkspaceSwitcherControls uses Option A switcher (registered projects + '+ Add project'), reveals Found in your editor on click, and opens native picker via Choose another folder (WOS-197)", async () => {
   const env = installFakeGlobals();
   const win = installFakeWindow();
   try {
@@ -472,31 +472,54 @@ test("WorkspaceSwitcherControls surfaces Open in this window and direct Add proj
     clickElement(container.querySelector('[data-wikiweb-workspace-select="true"]'));
     await flushAsync();
 
-    // Open in this window + direct Add project button visible; no Choose folder or manual path toggle on desktop
-    const openWindowSection = container.querySelector('[data-open-in-window="true"]');
-    assert.ok(openWindowSection);
-    assert.match(openWindowSection.textContent, /Open in this window/u);
-    assert.match(openWindowSection.textContent, /Docs Hub/u);
+    // Main switcher popover shows ONLY registered projects + "+ Add project" (zero open-folder rows).
+    assert.equal(container.querySelector('[data-open-in-window="true"]'), null);
+    assert.equal(container.querySelector('[data-open-folder-row="/Users/test/Projects/docs-hub"]'), null);
     const addProjectBtn = container.querySelector('[data-switcher-action="add-project"]');
     assert.ok(addProjectBtn);
-    assert.equal(addProjectBtn.textContent, "Add project");
-    assert.equal(container.querySelector('[data-switcher-action="choose-folder"]'), null);
-    assert.equal(container.querySelector('[data-switcher-action="toggle-manual-path"]'), null);
+    assert.equal(addProjectBtn.textContent, "+ Add project");
+    assert.equal(container.querySelector('[data-add-project-form="true"]'), null);
+
+    // Clicking "+ Add project" transitions to the Add a project view with "Found in your editor".
+    clickElement(addProjectBtn);
+    await flushAsync();
+    const openWindowSection = container.querySelector('[data-open-in-window="true"]');
+    assert.ok(openWindowSection);
+    assert.match(openWindowSection.textContent, /Found in your editor/u);
+    assert.match(openWindowSection.textContent, /Docs Hub/u);
+    assert.match(openWindowSection.textContent, /Backup found in your sync repo/u);
+
+    const chooseAnotherBtn = container.querySelector('[data-switcher-action="choose-another-folder"]');
+    assert.ok(chooseAnotherBtn);
+    assert.equal(chooseAnotherBtn.textContent, "Choose another folder…");
     assert.equal(
       container.querySelector('[data-add-project-form="true"]'),
       null,
       "manual path input must not render when native folder picker is supported",
     );
 
-    // 1-click Set up from Open in this window
+    // Back returns cleanly to the main switcher list.
+    clickElement(container.querySelector('[data-switcher-action="add-project-back"]'));
+    assert.equal(container.querySelector('[data-open-in-window="true"]'), null);
+    assert.ok(container.querySelector('[data-switcher-action="add-project"]'));
+
+    // Re-enter "+ Add project" and 1-click Reconnect.
+    clickElement(container.querySelector('[data-switcher-action="add-project"]'));
+    const docsHubRow = container.querySelector('[data-open-folder-row="/Users/test/Projects/docs-hub"]');
+    assert.ok(docsHubRow?.querySelector('[data-open-folder-backup-chip="true"]'));
+    assert.equal(
+      container.querySelector('[data-open-folder-action="/Users/test/Projects/docs-hub"]')?.textContent,
+      "Reconnect",
+    );
     clickElement(container.querySelector('[data-open-folder-action="/Users/test/Projects/docs-hub"]'));
     await flushAsync();
     assert.deepEqual(registered, ["/Users/test/Projects/docs-hub"]);
 
-    // Reopen and click Add project -> opens native folder picker directly in 1 click
+    // Reopen, click "+ Add project", then "Choose another folder…" -> opens native folder picker.
     clickElement(container.querySelector('[data-wikiweb-workspace-select="true"]'));
     await flushAsync();
     clickElement(container.querySelector('[data-switcher-action="add-project"]'));
+    clickElement(container.querySelector('[data-switcher-action="choose-another-folder"]'));
     await flushAsync();
     assert.deepEqual(registered, [
       "/Users/test/Projects/docs-hub",
@@ -530,6 +553,133 @@ test("WorkspaceSwitcherControls surfaces Open in this window and direct Add proj
     ]);
     assert.ok(calls.some((c) => c.method === "workspace.discoverOpenFolders"));
     assert.ok(calls.some((c) => c.method === "workspace.pickFolder"));
+
+    root.unmount();
+  } finally {
+    win.restore();
+    env.restore();
+  }
+});
+
+test("WorkspaceSwitcherControls deduplicates managed-separate folders, hides Backup found on initialized folders, and aligns Open/Reconnect/Set up actions (WOS-184)", () => {
+  const env = installFakeGlobals();
+  const win = installFakeWindow();
+  try {
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createStandaloneRoot(asNode(container), asDocument(env.document));
+
+    const managedWorkspace = makeWorkspace({
+      workspaceId: "managed-app",
+      name: "Managed App",
+      workspacePath: "/Users/test/Projects/managed-app",
+      storageConfig: {
+        mode: "managed-separate",
+        managedVaultPath: "/Users/test/.wikiwiz/vaults/managed-app",
+        projectRoot: "/Users/test/Projects/managed-app-root",
+      } as WorkspaceSummary["storageConfig"],
+    });
+
+    const discoveredFolders: DiscoveredOpenFolder[] = [
+      {
+        folderPath: "/Users/test/Projects/flag-registered",
+        displayName: "Flag Registered",
+        source: "vscode",
+        alreadyInitialized: true,
+        alreadyRegistered: true,
+      },
+      {
+        folderPath: "/Users/test/Projects/managed-app-root/",
+        displayName: "Managed Root Alias",
+        source: "vscode",
+        alreadyInitialized: true,
+        alreadyRegistered: false,
+      },
+      {
+        folderPath: "/Users/test/.wikiwiz/vaults/managed-app",
+        displayName: "Managed Vault Dir",
+        source: "vscode",
+        alreadyInitialized: true,
+        alreadyRegistered: false,
+      },
+      {
+        folderPath: "/Users/test/Projects/ready-with-backup",
+        displayName: "Ready With Backup",
+        source: "vscode",
+        alreadyInitialized: true,
+        alreadyRegistered: false,
+        matchedBackupVaultSlug: "ready-with-backup",
+      },
+      {
+        folderPath: "/Users/test/Projects/fresh-with-backup",
+        displayName: "Fresh With Backup",
+        source: "vscode",
+        alreadyInitialized: false,
+        alreadyRegistered: false,
+        matchedBackupVaultSlug: "fresh-with-backup",
+      },
+      {
+        folderPath: "/Users/test/Projects/fresh-no-backup",
+        displayName: "Fresh No Backup",
+        source: "vscode",
+        alreadyInitialized: false,
+        alreadyRegistered: false,
+      },
+    ];
+
+    root.render(
+      <WorkspaceSwitcherControls
+        workspaces={[managedWorkspace]}
+        activeWorkspacePath={managedWorkspace.workspacePath}
+        discoveredFolders={discoveredFolders}
+        onSelectWorkspace={() => {}}
+      />,
+    );
+    flushPendingWork();
+
+    clickElement(container.querySelector('[data-wikiweb-workspace-select="true"]'));
+
+    // Main switcher popover has zero open-folder rows (Option A).
+    assert.equal(container.querySelector('[data-open-in-window="true"]'), null);
+
+    // Clicking "+ Add project" reveals the deduplicated "Found in your editor" rows.
+    clickElement(container.querySelector('[data-switcher-action="add-project"]'));
+
+    // Registered folders hidden via alreadyRegistered flag, storageConfig.projectRoot, and managedVaultPath.
+    assert.equal(container.querySelector('[data-open-folder-row="/Users/test/Projects/flag-registered"]'), null);
+    assert.equal(container.querySelector('[data-open-folder-row="/Users/test/Projects/managed-app-root/"]'), null);
+    assert.equal(container.querySelector('[data-open-folder-row="/Users/test/.wikiwiz/vaults/managed-app"]'), null);
+
+    // Unregistered already-initialized folder with backup match hides backup subtitle and shows "Open".
+    const readyRow = container.querySelector('[data-open-folder-row="/Users/test/Projects/ready-with-backup"]');
+    assert.ok(readyRow);
+    assert.equal(readyRow.querySelector('[data-open-folder-backup-chip="true"]'), null);
+    assert.equal(readyRow.textContent.includes("Backup found"), false);
+    assert.match(readyRow.textContent, /Existing WikiWiz docs found/u);
+    assert.equal(
+      container.querySelector('[data-open-folder-action="/Users/test/Projects/ready-with-backup"]')?.textContent,
+      "Open",
+    );
+
+    // Uninitialized folder with backup match shows "Backup found in your sync repo" and "Reconnect".
+    const backupRow = container.querySelector('[data-open-folder-row="/Users/test/Projects/fresh-with-backup"]');
+    assert.ok(backupRow);
+    assert.ok(backupRow.querySelector('[data-open-folder-backup-chip="true"]'));
+    assert.match(backupRow.textContent, /Backup found in your sync repo/u);
+    assert.equal(
+      container.querySelector('[data-open-folder-action="/Users/test/Projects/fresh-with-backup"]')?.textContent,
+      "Reconnect",
+    );
+
+    // Uninitialized folder without backup shows "Not set up yet" and "Set up".
+    const freshRow = container.querySelector('[data-open-folder-row="/Users/test/Projects/fresh-no-backup"]');
+    assert.ok(freshRow);
+    assert.equal(freshRow.querySelector('[data-open-folder-backup-chip="true"]'), null);
+    assert.match(freshRow.textContent, /Not set up yet/u);
+    assert.equal(
+      container.querySelector('[data-open-folder-action="/Users/test/Projects/fresh-no-backup"]')?.textContent,
+      "Set up",
+    );
 
     root.unmount();
   } finally {
@@ -959,7 +1109,15 @@ test("PrimerOnboardingView enforces explicit D018 storage cards on empty & exist
     await flushAsync();
 
     assert.equal(container.querySelectorAll("select").length, 0);
+    assert.ok(container.querySelector('[data-onboarding-step-bar="true"]'));
     assert.ok(container.querySelector('[data-onboarding-storage-group="true"]'));
+
+    // Step 1 -> Step 2 via Continue button.
+    const continueBtn = container.querySelector('[data-home-onboarding-action="continue-step-2"]') as FakeElement;
+    assert.ok(continueBtn);
+    clickElement(continueBtn);
+    flushPendingWork();
+
     const modelDropdown = container.querySelector('[data-testid="onboarding-model-dropdown"]') as FakeElement;
     assert.ok(modelDropdown);
     assert.match(
@@ -989,7 +1147,8 @@ test("PrimerOnboardingView enforces explicit D018 storage cards on empty & exist
     assert.equal(existingInitCalls[0]?.starterModelId, "claude-opus-4");
     assert.equal(existingInitCalls[0]?.projectName, "Customer Portal");
 
-    // 3. Closed-API editor handoff ("Draft with your coding agent")
+    // 3. Closed-API editor handoff (vault-first init + direct-chat CTA on Step 2)
+    const callOrder: string[] = [];
     const handoffCalls: AiHandoffActionParams[] = [];
     const offlinePreview: OnboardingPreviewResult = {
       ...existingPreview,
@@ -1022,7 +1181,19 @@ test("PrimerOnboardingView enforces explicit D018 storage cards on empty & exist
       if (method === "onboarding.preview") {
         return offlinePreview;
       }
+      if (method === "onboarding.initialize") {
+        callOrder.push("initialize");
+        return {
+          initialized: true,
+          mode: "empty-vault",
+          storageMode: (params as OnboardingInitializeParams).storageMode,
+          createdConfigPath: ".wikiwiz/config.yaml",
+          stagedProposals: [],
+          usedLlm: false,
+        };
+      }
       if (method === "ai.handoffAction") {
+        callOrder.push("handoff");
         handoffCalls.push(params as AiHandoffActionParams);
         return {
           dispatched: true,
@@ -1043,15 +1214,18 @@ test("PrimerOnboardingView enforces explicit D018 storage cards on empty & exist
           workspaceSummary: null,
         }}
         globalAiSettings={closedApiGlobalAi}
+        codingAgentHandoffMode="direct-chat"
       />,
     );
     await flushAsync();
 
+    // Already on Step 2 from earlier in this test instance; click handoff.
     const handoffBtn = container.querySelector('[data-home-onboarding-action="handoff-coding-agent"]') as FakeElement;
     assert.ok(handoffBtn);
-    assert.equal(handoffBtn.textContent, "Draft with your coding agent");
+    assert.match(handoffBtn.textContent ?? "", /Set up & draft in chat/u);
     clickElement(handoffBtn);
     await flushAsync();
+    assert.deepEqual(callOrder, ["initialize", "handoff"], "vault-first init must run BEFORE handoff");
     assert.equal(handoffCalls.length, 1);
     assert.equal(handoffCalls[0]?.action, "onboard-starter-pack");
     assert.equal(

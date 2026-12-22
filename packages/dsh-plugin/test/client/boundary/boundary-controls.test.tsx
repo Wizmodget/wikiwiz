@@ -412,7 +412,7 @@ describe("D012 / D016 plain-English project switcher & settings controls (WOS-82
     attr(mounted, "data-wikiweb-workspace-select", "true").props.onClick();
     await mounted.flushEffects();
     const addBtn = attr(mounted, "data-switcher-action", "add-project");
-    assert.equal(mounted.textContent(addBtn), "Add project");
+    assert.equal(mounted.textContent(addBtn), "+ Add project");
     assert.equal(mounted.findByAttr("data-switcher-action", "toggle-manual-path"), null);
     assert.equal(mounted.findByAttr("data-add-project-form", "true"), null);
     addBtn.props.onClick();

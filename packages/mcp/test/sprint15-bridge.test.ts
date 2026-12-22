@@ -48,10 +48,12 @@ function successResult<T = Record<string, unknown>>(frame: unknown): T {
   return (frame as { readonly result: T }).result;
 }
 
-test("WIKIWIZ_UI_RPC_ACCESS_BY_METHOD includes all 46 RPCs and enforces query vs mutate allowlist", async (t) => {
+test("WIKIWIZ_UI_RPC_ACCESS_BY_METHOD includes all 47 RPCs and enforces query vs mutate allowlist", async (t) => {
   const sprint15Entries = Object.entries(PLANNED_SPRINT15_UI_RPC_ACCESS_BY_METHOD);
   assert.equal(sprint15Entries.length, 22);
-  assert.equal(Object.keys(WIKIWIZ_UI_RPC_ACCESS_BY_METHOD).length, 46);
+  assert.equal(Object.keys(WIKIWIZ_UI_RPC_ACCESS_BY_METHOD).length, 47);
+  assert.equal(isWikiWizRpcMethodName("proposals.getRevision"), true);
+  assert.equal(isReadOnlyWikiWizRpcMethod("proposals.getRevision"), true);
 
   for (const [method, access] of sprint15Entries) {
     assert.equal(isWikiWizRpcMethodName(method), true, `missing ${method}`);

@@ -1961,6 +1961,12 @@ describe("WikiWebShell (Sprint 2 / D005 Reconciled Two-Mode Shell)", () => {
     assert.ok(primerTarget);
     assert.equal(primerTarget.props["aria-current"], "page");
 
+    // Advance from Step 1 (Name & storage) to Step 2 (Starter docs).
+    const continueBtn = mounted.findByAttr("data-home-onboarding-action", "continue-step-2");
+    assert.ok(continueBtn);
+    continueBtn.props.onClick();
+    await mounted.flushEffects();
+
     // One click stages the starter pack, refreshes shell state, and lands on the Inbox review.
     const starter = mounted.findByAttr("data-home-onboarding-action", "starter-pack");
     assert.ok(starter);
@@ -2128,8 +2134,12 @@ describe("WikiWebShell (Sprint 2 / D005 Reconciled Two-Mode Shell)", () => {
     await mounted.flushEffects();
     await mounted.flushEffects();
 
-    // With nothing discovered, explicit D018 storage cards and the honest offline notice render.
+    // With nothing discovered, explicit D018 storage cards render on Step 1; advance to Step 2 for offline notice.
     assert.ok(mounted.findByAttr("data-onboarding-storage-group", "true"));
+    const continueBtn = mounted.findByAttr("data-home-onboarding-action", "continue-step-2");
+    assert.ok(continueBtn);
+    continueBtn.props.onClick();
+    await mounted.flushEffects();
     const disclosure = mounted.findByAttr("data-home-onboarding-model", "offline");
     assert.ok(disclosure);
 
@@ -3076,11 +3086,11 @@ describe("WikiWebShell (Sprint 2 / D005 Reconciled Two-Mode Shell)", () => {
     const editorText = mounted.textContent();
     assert.ok(
       editorText.includes("fast local indexes"),
-      "the editor body must load the current canonical Markdown",
+      "the Edit & combine editor body must preserve the current canonical Markdown",
     );
     assert.ok(
-      !editorText.includes("deterministic local SQLite indexes"),
-      "the editor body must never load the outdated draft's `proposedMarkdown`",
+      editorText.includes("deterministic local SQLite indexes"),
+      "the Edit & combine editor body must preserve the draft's proposed text alongside current text (WOS-192)",
     );
 
     const rationaleValue = String(

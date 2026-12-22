@@ -45,6 +45,16 @@ export interface WysiwygPropertiesBarProps {
   readonly catalogItems?: readonly NodeCatalogItem[];
   readonly readOnly?: boolean;
   readonly t?: WikiWizTranslateFn;
+  /** Optional identity fields (Document ID & Project file path) tucked into the unified drawer. */
+  readonly nodeId?: string;
+  readonly onChangeNodeId?: (next: string) => void;
+  readonly targetRelativePath?: string;
+  readonly onChangeTargetRelativePath?: (next: string) => void;
+  /** Controls whether the properties drawer starts expanded (defaults to `false`). */
+  readonly defaultExpanded?: boolean;
+  /** Optional controlled expansion state for parent validation flows. */
+  readonly expanded?: boolean;
+  readonly onExpandedChange?: (expanded: boolean) => void;
 }
 
 function parseScopeLines(raw: string): {
@@ -87,13 +97,29 @@ export function WysiwygPropertiesBar({
   catalogItems,
   readOnly = false,
   t,
+  nodeId,
+  onChangeNodeId,
+  targetRelativePath,
+  onChangeTargetRelativePath,
+  defaultExpanded = false,
+  expanded: controlledExpanded,
+  onExpandedChange,
 }: WysiwygPropertiesBarProps): JSX.Element {
   const scopeSignature = properties.scopes.join("\n");
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState<boolean>(defaultExpanded);
   const [scopesDraft, setScopesDraft] = useState<string>(scopeSignature);
   const [scopeDraft, setScopeDraft] = useState<string>("");
   const [scopeError, setScopeError] = useState<string | null>(null);
   const [showScopeText, setShowScopeText] = useState<boolean>(false);
   const lastEmittedScopes = useRef<string>(scopeSignature);
+
+  const isExpanded = controlledExpanded ?? uncontrolledExpanded;
+  const setExpanded = (next: boolean): void => {
+    if (controlledExpanded === undefined) {
+      setUncontrolledExpanded(next);
+    }
+    onExpandedChange?.(next);
+  };
 
   useEffect(() => {
     if (scopeSignature !== lastEmittedScopes.current) {
@@ -142,6 +168,24 @@ export function WysiwygPropertiesBar({
   };
 
   const deliveryLabel = describeDelivery(properties.delivery);
+  const summaryParts: string[] = [
+    formatNodeTypeLabel(properties.type),
+    describeCertification(properties.status).label,
+  ];
+  const trimmedTopic = properties.topic?.trim();
+  if (trimmedTopic && trimmedTopic.length > 0) {
+    summaryParts.push(trimmedTopic);
+  }
+  if (properties.scopes.length > 0) {
+    summaryParts.push(
+      wysiwygText(
+        t,
+        properties.scopes.length === 1 ? "propertiesScopeCountOne" : "propertiesScopeCountMany",
+        { count: properties.scopes.length },
+      ),
+    );
+  }
+  const hasIdentityFields = Boolean(onChangeNodeId || onChangeTargetRelativePath);
 
   const typeOptions = useMemo<readonly CustomDropdownOption<NodeType>[]>(
     () =>
@@ -176,6 +220,7 @@ export function WysiwygPropertiesBar({
     <section
       className="ww-wy-props"
       data-wysiwyg-properties="true"
+      data-wysiwyg-properties-expanded={isExpanded ? "true" : "false"}
       aria-label={wysiwygText(t, "propertiesLabel")}
     >
       <div className="ww-wy-title-row">
@@ -198,194 +243,248 @@ export function WysiwygPropertiesBar({
         ) : null}
       </div>
 
-      <div className="ww-wy-props-grid">
-        <label className="ww-wy-prop-field">
-          <span>{wysiwygText(t, "propertiesNavTitle")}</span>
-          <input
-            className="ww-input"
-            data-wysiwyg-field="navTitle"
-            placeholder={wysiwygText(t, "propertiesNavTitlePlaceholder")}
-            value={properties.navTitle ?? ""}
-            readOnly={readOnly}
-            onChange={(event) => {
-              const value = event.currentTarget.value;
-              const next = { ...properties };
-              if (value.length > 0) {
-                onChange({ ...next, navTitle: value });
-              } else {
-                onChange({ ...next, navTitle: undefined });
-              }
-            }}
-          />
-        </label>
-
-        <label className="ww-wy-prop-field">
-          <span>{wysiwygText(t, "propertiesTopic")}</span>
-          <input
-            className="ww-input"
-            data-wysiwyg-field="topic"
-            placeholder={knownTopics[0] ?? wysiwygText(t, "propertiesTopicPlaceholder")}
-            value={properties.topic ?? ""}
-            readOnly={readOnly}
-            onChange={(event) => {
-              const value = event.currentTarget.value;
-              const next = { ...properties };
-              if (value.length > 0) {
-                onChange({ ...next, topic: value });
-              } else {
-                onChange({ ...next, topic: undefined });
-              }
-            }}
-          />
-        </label>
-
-        <div
-          className="ww-wy-prop-field"
-          data-atlas-editor-field="candidateNodeType"
-          data-wysiwyg-field="type"
+      <div className="ww-wy-props-strip" data-wysiwyg-properties-summary="true">
+        <span className="ww-wy-props-summary-text">{summaryParts.join(" · ")}</span>
+        <button
+          type="button"
+          className="ww-wy-props-toggle"
+          data-wysiwyg-properties-toggle="true"
+          aria-expanded={isExpanded ? "true" : "false"}
+          onClick={() => setExpanded(!isExpanded)}
         >
-          <span>{wysiwygText(t, "propertiesType")}</span>
-          <CustomDropdown<NodeType>
-            value={properties.type}
-            options={typeOptions}
-            disabled={readOnly}
-            aria-label={wysiwygText(t, "propertiesType")}
-            data-testid="wysiwyg-type"
-            onChange={(value) => {
-              if (isNodeType(value)) {
-                onChange({ ...properties, type: value });
-              }
-            }}
-          />
-        </div>
-
-        <div
-          className="ww-wy-prop-field"
-          data-atlas-editor-field="candidateEpistemicStatus"
-          data-wysiwyg-field="status"
-        >
-          <span>{wysiwygText(t, "propertiesStatus")}</span>
-          <CustomDropdown<EpistemicStatus>
-            value={properties.status}
-            options={statusOptions}
-            disabled={readOnly}
-            aria-label={wysiwygText(t, "propertiesStatus")}
-            data-testid="wysiwyg-status"
-            onChange={(value) => {
-              if (isEpistemicStatus(value)) {
-                onChange({ ...properties, status: value });
-              }
-            }}
-          />
-        </div>
-
-        <div className="ww-wy-prop-field" data-wysiwyg-field="delivery">
-          <span>{wysiwygText(t, "propertiesDelivery")}</span>
-          <CustomDropdown<DeliveryState | "">
-            value={properties.delivery ?? ""}
-            options={deliveryOptions}
-            disabled={readOnly}
-            aria-label={wysiwygText(t, "propertiesDelivery")}
-            data-testid="wysiwyg-delivery"
-            onChange={(value) => {
-              const next = { ...properties };
-              if (isDeliveryState(value)) {
-                onChange({ ...next, delivery: value });
-              } else {
-                onChange({ ...next, delivery: undefined });
-              }
-            }}
-          />
-        </div>
+          {wysiwygText(t, isExpanded ? "propertiesToggleClose" : "propertiesToggleOpen")}
+        </button>
       </div>
 
-      <div className="ww-wy-prop-field" data-wysiwyg-properties-group="scopes">
-        <span>{wysiwygText(t, "propertiesScopes")}</span>
-        <div className="ww-wy-chips">
-          {properties.scopes.map((scope) => (
-            <button
-              key={scope}
-              type="button"
-              className="ww-wy-chip"
-              data-wysiwyg-scope-chip={scope}
-              aria-label={wysiwygText(t, "propertiesRemoveScope", { scope })}
+      <div
+        className="ww-wy-props-drawer"
+        data-wysiwyg-properties-drawer={isExpanded ? "open" : "closed"}
+        hidden={!isExpanded}
+      >
+        <div className="ww-wy-props-grid">
+          <div
+            className="ww-wy-prop-field"
+            data-atlas-editor-field="candidateNodeType"
+            data-wysiwyg-field="type"
+          >
+            <span>{wysiwygText(t, "propertiesType")}</span>
+            <CustomDropdown<NodeType>
+              value={properties.type}
+              options={typeOptions}
               disabled={readOnly}
-              onClick={() =>
-                commitScopes(properties.scopes.filter((current) => current !== scope))
-              }
+              aria-label={wysiwygText(t, "propertiesType")}
+              data-testid="wysiwyg-type"
+              onChange={(value) => {
+                if (isNodeType(value)) {
+                  onChange({ ...properties, type: value });
+                }
+              }}
+            />
+          </div>
+
+          <div
+            className="ww-wy-prop-field"
+            data-atlas-editor-field="candidateEpistemicStatus"
+            data-wysiwyg-field="status"
+          >
+            <span>{wysiwygText(t, "propertiesStatus")}</span>
+            <CustomDropdown<EpistemicStatus>
+              value={properties.status}
+              options={statusOptions}
+              disabled={readOnly}
+              aria-label={wysiwygText(t, "propertiesStatus")}
+              data-testid="wysiwyg-status"
+              onChange={(value) => {
+                if (isEpistemicStatus(value)) {
+                  onChange({ ...properties, status: value });
+                }
+              }}
+            />
+          </div>
+
+          <div className="ww-wy-prop-field" data-wysiwyg-field="delivery">
+            <span>{wysiwygText(t, "propertiesDelivery")}</span>
+            <CustomDropdown<DeliveryState | "">
+              value={properties.delivery ?? ""}
+              options={deliveryOptions}
+              disabled={readOnly}
+              aria-label={wysiwygText(t, "propertiesDelivery")}
+              data-testid="wysiwyg-delivery"
+              onChange={(value) => {
+                const next = { ...properties };
+                if (isDeliveryState(value)) {
+                  onChange({ ...next, delivery: value });
+                } else {
+                  onChange({ ...next, delivery: undefined });
+                }
+              }}
+            />
+          </div>
+
+          <label className="ww-wy-prop-field">
+            <span>{wysiwygText(t, "propertiesTopic")}</span>
+            <input
+              className="ww-input"
+              data-wysiwyg-field="topic"
+              placeholder={knownTopics[0] ?? wysiwygText(t, "propertiesTopicPlaceholder")}
+              value={properties.topic ?? ""}
+              readOnly={readOnly}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                const next = { ...properties };
+                if (value.length > 0) {
+                  onChange({ ...next, topic: value });
+                } else {
+                  onChange({ ...next, topic: undefined });
+                }
+              }}
+            />
+          </label>
+
+          <label className="ww-wy-prop-field">
+            <span>{wysiwygText(t, "propertiesNavTitle")}</span>
+            <input
+              className="ww-input"
+              data-wysiwyg-field="navTitle"
+              placeholder={wysiwygText(t, "propertiesNavTitlePlaceholder")}
+              value={properties.navTitle ?? ""}
+              readOnly={readOnly}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                const next = { ...properties };
+                if (value.length > 0) {
+                  onChange({ ...next, navTitle: value });
+                } else {
+                  onChange({ ...next, navTitle: undefined });
+                }
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="ww-wy-prop-field" data-wysiwyg-properties-group="scopes">
+          <span>{wysiwygText(t, "propertiesScopes")}</span>
+          <div className="ww-wy-chips">
+            {properties.scopes.map((scope) => (
+              <button
+                key={scope}
+                type="button"
+                className="ww-wy-chip"
+                data-wysiwyg-scope-chip={scope}
+                aria-label={wysiwygText(t, "propertiesRemoveScope", { scope })}
+                disabled={readOnly}
+                onClick={() =>
+                  commitScopes(properties.scopes.filter((current) => current !== scope))
+                }
+              >
+                <span className="ww-wy-chip-label">{formatScopeChipLabel(scope)}</span>
+                <span aria-hidden="true">×</span>
+              </button>
+            ))}
+          </div>
+          <div className="ww-wy-scope-add">
+            <input
+              className="ww-input"
+              data-wysiwyg-field="scopeDraft"
+              aria-label={wysiwygText(t, "propertiesAddScope")}
+              placeholder={wysiwygText(t, "propertiesScopesPlaceholder")}
+              value={scopeDraft}
+              readOnly={readOnly}
+              onChange={(event) => setScopeDraft(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault?.();
+                  addScope(scopeDraft);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="ww-btn"
+              data-wysiwyg-action="add-scope"
+              disabled={readOnly}
+              onClick={() => addScope(scopeDraft)}
             >
-              <span className="ww-wy-chip-label">{formatScopeChipLabel(scope)}</span>
-              <span aria-hidden="true">×</span>
+              {wysiwygText(t, "propertiesAddScope")}
             </button>
-          ))}
-        </div>
-        <div className="ww-wy-scope-add">
-          <input
-            className="ww-input"
-            data-wysiwyg-field="scopeDraft"
-            aria-label={wysiwygText(t, "propertiesAddScope")}
-            placeholder={wysiwygText(t, "propertiesScopesPlaceholder")}
-            value={scopeDraft}
-            readOnly={readOnly}
-            onChange={(event) => setScopeDraft(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault?.();
-                addScope(scopeDraft);
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="ww-btn"
-            data-wysiwyg-action="add-scope"
-            disabled={readOnly}
-            onClick={() => addScope(scopeDraft)}
+            <button
+              type="button"
+              className="ww-wy-inline-link"
+              data-wysiwyg-action="toggle-scope-text"
+              aria-pressed={showScopeText ? "true" : "false"}
+              onClick={() => setShowScopeText((current) => !current)}
+            >
+              {showScopeText
+                ? wysiwygText(t, "propertiesHideScopesText")
+                : wysiwygText(t, "propertiesEditScopesAsText")}
+            </button>
+          </div>
+          {scopeError !== null ? (
+            <p className="ww-wy-source-hint" role="alert" data-wysiwyg-scope-error="true">
+              {scopeError}
+            </p>
+          ) : null}
+          <div
+            className="ww-wy-source"
+            data-wysiwyg-scope-text={showScopeText ? "open" : "closed"}
+            hidden={!showScopeText}
           >
-            {wysiwygText(t, "propertiesAddScope")}
-          </button>
-          <button
-            type="button"
-            className="ww-wy-inline-link"
-            data-wysiwyg-action="toggle-scope-text"
-            aria-pressed={showScopeText ? "true" : "false"}
-            onClick={() => setShowScopeText((current) => !current)}
-          >
-            {showScopeText
-              ? wysiwygText(t, "propertiesHideScopesText")
-              : wysiwygText(t, "propertiesEditScopesAsText")}
-          </button>
+            <textarea
+              className="ww-wy-source-textarea"
+              data-atlas-editor-field="scopes"
+              aria-label={wysiwygText(t, "propertiesScopes")}
+              rows={3}
+              value={scopesDraft}
+              readOnly={readOnly}
+              onChange={(event) => {
+                const raw = event.currentTarget.value;
+                setScopesDraft(raw);
+                const { selectors, invalid } = parseScopeLines(raw);
+                setScopeError(
+                  invalid.length > 0 ? wysiwygText(t, "propertiesInvalidScope") : null,
+                );
+                if (invalid.length === 0) {
+                  commitScopes(selectors);
+                }
+              }}
+            />
+          </div>
         </div>
-        {scopeError !== null ? (
-          <p className="ww-wy-source-hint" role="alert" data-wysiwyg-scope-error="true">
-            {scopeError}
-          </p>
+
+        {hasIdentityFields ? (
+          <div
+            className="ww-wy-props-advanced"
+            data-wysiwyg-properties-group="identity"
+          >
+            {onChangeNodeId ? (
+              <label className="ww-wy-prop-field">
+                <span>{wysiwygText(t, "propertiesNodeId")}</span>
+                <input
+                  className="ww-input"
+                  data-atlas-editor-field="nodeId"
+                  placeholder={wysiwygText(t, "propertiesNodeIdPlaceholder")}
+                  value={nodeId ?? ""}
+                  readOnly={readOnly}
+                  onChange={(event) => onChangeNodeId(event.currentTarget.value)}
+                />
+              </label>
+            ) : null}
+
+            {onChangeTargetRelativePath ? (
+              <label className="ww-wy-prop-field">
+                <span>{wysiwygText(t, "propertiesFilePath")}</span>
+                <input
+                  className="ww-input"
+                  data-atlas-editor-field="targetRelativePath"
+                  placeholder={wysiwygText(t, "propertiesFilePathPlaceholder")}
+                  value={targetRelativePath ?? ""}
+                  readOnly={readOnly}
+                  onChange={(event) => onChangeTargetRelativePath(event.currentTarget.value)}
+                />
+              </label>
+            ) : null}
+          </div>
         ) : null}
-        <div
-          className="ww-wy-source"
-          data-wysiwyg-scope-text={showScopeText ? "open" : "closed"}
-          hidden={!showScopeText}
-        >
-          <textarea
-            className="ww-wy-source-textarea"
-            data-atlas-editor-field="scopes"
-            aria-label={wysiwygText(t, "propertiesScopes")}
-            rows={3}
-            value={scopesDraft}
-            readOnly={readOnly}
-            onChange={(event) => {
-              const raw = event.currentTarget.value;
-              setScopesDraft(raw);
-              const { selectors, invalid } = parseScopeLines(raw);
-              setScopeError(
-                invalid.length > 0 ? wysiwygText(t, "propertiesInvalidScope") : null,
-              );
-              if (invalid.length === 0) {
-                commitScopes(selectors);
-              }
-            }}
-          />
-        </div>
       </div>
     </section>
   );

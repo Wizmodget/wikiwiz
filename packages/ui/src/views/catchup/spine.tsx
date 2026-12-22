@@ -77,8 +77,8 @@ import {
   callTelemetryCatchUp,
   computeSpineAttentionCount,
   groupCatalogIntoSpineChapters,
-  groupSpineRowsByTopic,
   type HarvesterRunUiState,
+  partitionSpineRowsByTopic,
   resolveHarvesterDotTone,
   resolveExpandedSpineTopicKeys,
   resolveSpineDragWidthPx,
@@ -87,6 +87,7 @@ import {
   resolveSweeperFooterTooltip,
   sanitizeChromeText,
   SPINE_DEFAULT_WIDTH_PX,
+  type SpineChapterTopicLayout,
   type SpineDocumentRowModel,
   type SpineTopicFolderModel,
 } from "./model.js";
@@ -94,6 +95,11 @@ import { mountCatchUpStyles } from "./styles.js";
 
 /** Keyboard resize step for the focusable spine handle (px). */
 const SPINE_KEYBOARD_NUDGE_PX = 16;
+
+const EMPTY_SPINE_TOPIC_LAYOUT: SpineChapterTopicLayout = {
+  folders: [],
+  unfolderedItems: [],
+};
 
 interface SpineDragSession {
   readonly startClientX: number;
@@ -312,18 +318,29 @@ export function WikiWizSpine({
     [effectiveCatalog, pendingTargetSet, activeDocNodeId],
   );
 
-  // Sprint 7 (`D010`): subcategory folders are grouped once per chapter so flattening, scoped
-  // expansion keys, and bubbled dots all read the exact same grouping.
-  const chapterFoldersById = useMemo(() => {
-    const map = new Map<string, readonly SpineTopicFolderModel[]>();
+  // Sprint 7 (`D010`) + Sprint 18 (`WOS-193` Theme 11): partition subcategory folders once per
+  // chapter so single-topic flattening, singleton folding, scoped expansion keys, and bubbled
+  // dots all read the exact same deterministic layout.
+  const chapterLayoutById = useMemo(() => {
+    const map = new Map<string, SpineChapterTopicLayout>();
     for (const chapter of chapters) {
       map.set(
         chapter.id,
-        chapter.items.length === 0 ? [] : groupSpineRowsByTopic(chapter.items),
+        chapter.items.length === 0
+          ? EMPTY_SPINE_TOPIC_LAYOUT
+          : partitionSpineRowsByTopic(chapter.items),
       );
     }
     return map;
   }, [chapters]);
+
+  const chapterFoldersById = useMemo(() => {
+    const map = new Map<string, readonly SpineTopicFolderModel[]>();
+    for (const [chapterId, layout] of chapterLayoutById) {
+      map.set(chapterId, layout.folders);
+    }
+    return map;
+  }, [chapterLayoutById]);
 
   // -------------------------------------------------------------------------
   // Width: shell-controlled when `spineWidthPx` is supplied, otherwise local.
@@ -627,7 +644,11 @@ export function WikiWizSpine({
         {showSignals ? (
           <span className="ww-spine-doc-signals">
             {row.subtleStatusText !== null ? (
-              <span className="ww-spine-doc-status" data-spine-doc-status={row.subtleStatusText}>
+              <span
+                className="ww-spine-doc-status"
+                data-spine-doc-status={row.subtleStatusText}
+                title={row.subtleStatusText}
+              >
                 {row.subtleStatusText}
               </span>
             ) : null}
@@ -723,10 +744,16 @@ export function WikiWizSpine({
       <nav className="ww-spine-scroll" aria-label={isZh ? "章节" : "Chapters"}>
         {chapters.map((chapter) => {
           const isExpanded = effectiveExpandedChapterIds.has(chapter.id);
-          const folders = chapterFoldersById.get(chapter.id) ?? [];
-          // `D010`: a chapter with a single subcategory flattens its rows so readers never have
-          // to click a redundant folder header to see the only folder's contents.
-          const isFlattened = shouldFlattenSingleSpineTopic(folders.length);
+          const layout = chapterLayoutById.get(chapter.id) ?? EMPTY_SPINE_TOPIC_LAYOUT;
+          const folders = layout.folders;
+          const unfolderedItems = layout.unfolderedItems;
+          // `D010` + `WOS-193`: flatten when a chapter has at most one subcategory and no
+          // unfoldered siblings, or when every row folded out of singleton topics.
+          const isFlattened =
+            folders.length === 0 ||
+            (unfolderedItems.length === 0 && shouldFlattenSingleSpineTopic(folders.length));
+          const flattenedItems =
+            folders.length === 0 ? unfolderedItems : (folders[0]?.items ?? []);
           const chapterHasPending = chapter.items.some((item) => item.hasPendingProposal);
           const chapterLabel = isZh
             ? (SPINE_CHAPTER_ZH_TITLES[chapter.id] ?? chapter.title)
@@ -777,62 +804,65 @@ export function WikiWizSpine({
                       {isZh ? "暂无文档" : "No documents yet"}
                     </span>
                   ) : isFlattened ? (
-                    (folders[0]?.items ?? []).map((row) => renderDocRow(row))
+                    flattenedItems.map((row) => renderDocRow(row))
                   ) : (
-                    folders.map((folder) => {
-                      const topicKey = formatScopedSpineTopicKey(chapter.id, folder.topicId);
-                      const isFolderExpanded = effectiveExpandedTopicKeys.has(topicKey);
-                      const folderHasPending = folder.items.some(
-                        (item) => item.hasPendingProposal,
-                      );
-                      return (
-                        <div
-                          key={topicKey}
-                          className="ww-spine-topic"
-                          data-spine-topic={folder.topicId}
-                          data-spine-topic-key={topicKey}
-                        >
-                          <button
-                            type="button"
-                            className="ww-spine-topic-toggle"
-                            data-spine-topic-toggle={folder.topicId}
-                            data-spine-topic-toggle-key={topicKey}
-                            data-spine-topic-label={folder.label}
-                            data-spine-topic-expanded={isFolderExpanded ? "true" : "false"}
-                            aria-expanded={isFolderExpanded}
-                            onClick={() => handleToggleTopic(topicKey)}
+                    <>
+                      {folders.map((folder) => {
+                        const topicKey = formatScopedSpineTopicKey(chapter.id, folder.topicId);
+                        const isFolderExpanded = effectiveExpandedTopicKeys.has(topicKey);
+                        const folderHasPending = folder.items.some(
+                          (item) => item.hasPendingProposal,
+                        );
+                        return (
+                          <div
+                            key={topicKey}
+                            className="ww-spine-topic"
+                            data-spine-topic={folder.topicId}
+                            data-spine-topic-key={topicKey}
                           >
-                            <span className="ww-spine-topic-caret" aria-hidden="true">
-                              <SpineChevron />
-                            </span>
-                            <span className="ww-spine-topic-label">{folder.label}</span>
-                            {!isFolderExpanded && folderHasPending ? (
+                            <button
+                              type="button"
+                              className="ww-spine-topic-toggle"
+                              data-spine-topic-toggle={folder.topicId}
+                              data-spine-topic-toggle-key={topicKey}
+                              data-spine-topic-label={folder.label}
+                              data-spine-topic-expanded={isFolderExpanded ? "true" : "false"}
+                              aria-expanded={isFolderExpanded}
+                              onClick={() => handleToggleTopic(topicKey)}
+                            >
+                              <span className="ww-spine-topic-caret" aria-hidden="true">
+                                <SpineChevron />
+                              </span>
+                              <span className="ww-spine-topic-label">{folder.label}</span>
+                              {!isFolderExpanded && folderHasPending ? (
+                                <span
+                                  className="ww-spine-proposal-dot"
+                                  data-spine-topic-proposal-dot="true"
+                                  aria-label={pendingDotLabel}
+                                  title={pendingDotLabel}
+                                />
+                              ) : null}
                               <span
-                                className="ww-spine-proposal-dot"
-                                data-spine-topic-proposal-dot="true"
-                                aria-label={pendingDotLabel}
-                                title={pendingDotLabel}
-                              />
-                            ) : null}
-                            <span
-                              className="ww-spine-topic-count ww-tabular-nums"
-                              data-spine-topic-count={folder.items.length}
-                            >
-                              {folder.items.length}
-                            </span>
-                          </button>
+                                className="ww-spine-topic-count ww-tabular-nums"
+                                data-spine-topic-count={folder.items.length}
+                              >
+                                {folder.items.length}
+                              </span>
+                            </button>
 
-                          {isFolderExpanded ? (
-                            <div
-                              className="ww-spine-topic-items"
-                              data-spine-topic-items={folder.topicId}
-                            >
-                              {folder.items.map((row) => renderDocRow(row))}
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    })
+                            {isFolderExpanded ? (
+                              <div
+                                className="ww-spine-topic-items"
+                                data-spine-topic-items={folder.topicId}
+                              >
+                                {folder.items.map((row) => renderDocRow(row))}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                      {unfolderedItems.map((row) => renderDocRow(row))}
+                    </>
                   )}
                 </div>
               ) : null}

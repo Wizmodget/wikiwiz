@@ -559,7 +559,12 @@ test(
     // -------------------------------------------------------------------------
     const packager = await loadPackager();
     const builtVsix = packager.buildVsixPackage();
-    assert.equal(path.basename(builtVsix.outPath), "wikiwiz-vscode-1.0.0.vsix");
+    const vscodePkgVersion = (
+      JSON.parse(fs.readFileSync(path.join(vscodePkgRoot, "package.json"), "utf8")) as {
+        version: string;
+      }
+    ).version;
+    assert.equal(path.basename(builtVsix.outPath), `wikiwiz-vscode-${vscodePkgVersion}.vsix`);
     const rawVsixBytes = fs.readFileSync(builtVsix.outPath);
     const vsixEntries = packager.readZipArchive(rawVsixBytes);
     assert.deepEqual(
@@ -567,6 +572,7 @@ test(
       [
         "[Content_Types].xml",
         "extension.vsixmanifest",
+        "extension/CHANGELOG.md",
         "extension/LICENSE.txt",
         "extension/NOTICE.txt",
         "extension/README.md",

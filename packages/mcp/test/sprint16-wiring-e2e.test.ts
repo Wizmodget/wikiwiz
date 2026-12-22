@@ -420,7 +420,7 @@ test("WOS-156 E2E: discoverOpenFolders merges recent workspace_path roots, refle
   assert.equal(ciPick.structuredContent.response.result.folderPath, null);
 });
 
-test("WOS-156 E2E: global-view hostCapabilities without message gates supportsCodingAgentHandoff: false and ui/message uses _meta", async (t) => {
+test("WOS-156/WOS-182 E2E: global-view hostCapabilities without message preserves coding-agent-handoff (clipboard-prompt) and never emits ui/message", async (t) => {
   const vault = seedVault(t, {
     nodes: [{ id: "home", title: "Home", type: "playbook", body: "Home body." }],
   });
@@ -628,10 +628,10 @@ test("WOS-156 E2E: global-view hostCapabilities without message gates supportsCo
 
   const globalSettings = await mounted.rpc.getGlobalAiSettings?.({ workspacePath: vault.dir });
   assert.equal(globalSettings?.capabilities?.hostLabel, "Antigravity");
-  assert.notEqual(
+  assert.equal(
     globalSettings?.capabilities?.planeA,
     "coding-agent-handoff",
-    "global sidebar without message capability must gate supportsCodingAgentHandoff to false",
+    "WOS-182: global sidebar without message capability must preserve planeA coding-agent-handoff (clipboard-prompt)",
   );
 
   const handoff = await mounted.rpc.handoffAiAction?.({
@@ -641,6 +641,7 @@ test("WOS-156 E2E: global-view hostCapabilities without message gates supportsCo
     target: "new",
   });
   assert.equal(handoff?.dispatched, false);
+  assert.equal((handoff as { mode?: string } | undefined)?.mode, "clipboard-fallback");
   assert.equal(
     hostCalls.filter((c) => c.method === "ui/message").length,
     0,

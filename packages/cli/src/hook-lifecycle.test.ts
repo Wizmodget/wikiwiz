@@ -810,4 +810,592 @@ describe("wikiwiz hook stop (D015)", () => {
     assert.equal(worktreeStop["decision"], "continue");
     assert.match(String(worktreeStop["reason"]), /playbook-local-preview-and-deploy/u);
   });
+
+  it("resolves managed-separate vaults in session-start from primary root and linked worktrees (WOS-187)", (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wos187-cli-managed-")));
+    const home = path.join(root, "home");
+    const wikiwizHome = path.join(home, ".wikiwiz");
+    const codeRepo = path.join(root, "code-repo");
+    const worktreeDir = path.join(root, "external-worktrees", "agent-wt");
+    const outsideDir = path.join(root, "outside");
+    const managedVault = path.join(wikiwizHome, "vaults", "managed-cli-fixture-1234abcd");
+    t.after(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    fs.mkdirSync(wikiwizHome, { recursive: true });
+    fs.mkdirSync(codeRepo, { recursive: true });
+    fs.mkdirSync(path.dirname(worktreeDir), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    // Code repository with zero `.wikiwiz/` or `wiki/` pointer files (`D018`).
+    fs.writeFileSync(path.join(codeRepo, "index.ts"), "export const ok = true;\n", "utf8");
+    execFileSync("git", ["init", "-q", "-b", "main", codeRepo], { encoding: "utf8" });
+    execFileSync("git", ["-C", codeRepo, "add", "-A"], { encoding: "utf8" });
+    execFileSync(
+      "git",
+      [
+        "-C",
+        codeRepo,
+        "-c",
+        "user.name=WOS-187",
+        "-c",
+        "user.email=wos187@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "seed code repo",
+      ],
+      { encoding: "utf8" },
+    );
+    const primarySha = execFileSync("git", ["-C", codeRepo, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    execFileSync("git", ["-C", codeRepo, "worktree", "add", "-q", worktreeDir, "-b", "agent-wt"], {
+      encoding: "utf8",
+    });
+    fs.writeFileSync(path.join(worktreeDir, "feature.ts"), "export const wt = true;\n", "utf8");
+    execFileSync("git", ["-C", worktreeDir, "add", "-A"], { encoding: "utf8" });
+    execFileSync(
+      "git",
+      [
+        "-C",
+        worktreeDir,
+        "-c",
+        "user.name=WOS-187",
+        "-c",
+        "user.email=wos187@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "worktree commit",
+      ],
+      { encoding: "utf8" },
+    );
+    const worktreeSha = execFileSync("git", ["-C", worktreeDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    assert.notEqual(worktreeSha, primarySha);
+
+    // Managed vault under isolated `$WIKIWIZ_HOME/vaults/...`.
+    fs.mkdirSync(path.join(managedVault, ".wikiwiz"), { recursive: true });
+    fs.mkdirSync(path.join(managedVault, "wiki", "home"), { recursive: true });
+    fs.writeFileSync(
+      path.join(managedVault, ".wikiwiz", "config.yaml"),
+      [
+        "schema_version: 0.1.0",
+        "workspace:",
+        "  id: managed-cli-fixture",
+        "  name: Managed CLI Fixture",
+        "  role: product-workspace",
+        "  nodes_dir: wiki",
+        "storage:",
+        "  mode: managed-separate",
+        "  canonical_ref: refs/heads/main",
+        "  derived_index: .wikiwiz/index.sqlite",
+        "  staging_store: .wikiwiz/staging.sqlite",
+        "  telemetry_store: .wikiwiz/telemetry.sqlite",
+        "ontology:",
+        "  packs:",
+        "    - wizos-core-v1",
+        "model_tiers:",
+        "  frontier:",
+        '    posture: "Architecture"',
+        "  economy:",
+        '    posture: "Execution"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(managedVault, ".gitignore"),
+      [".wikiwiz/*.sqlite", ".wikiwiz/*.sqlite-shm", ".wikiwiz/*.sqlite-wal", ""].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(managedVault, "wiki", "home", "home.md"),
+      nodeMarkdown({
+        id: "home",
+        type: "home",
+        title: "Home",
+        scopes: ["domain:managed"],
+        body: "Managed vault body prose that must not leak into Tripwire Map.",
+      }),
+      "utf8",
+    );
+    execFileSync("git", ["init", "-q", "-b", "main", managedVault], { encoding: "utf8" });
+    execFileSync("git", ["-C", managedVault, "add", "-A"], { encoding: "utf8" });
+    execFileSync(
+      "git",
+      [
+        "-C",
+        managedVault,
+        "-c",
+        "user.name=WOS-187",
+        "-c",
+        "user.email=wos187@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "seed managed vault",
+      ],
+      { encoding: "utf8" },
+    );
+
+    const commonDir = fs.realpathSync(
+      execFileSync("git", ["-C", codeRepo, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    fs.writeFileSync(
+      path.join(wikiwizHome, "storage-bindings.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          bindings: [
+            {
+              canonicalProjectKey: commonDir,
+              projectRoot: codeRepo,
+              workspaceId: "managed-cli-fixture",
+              workspaceName: "Managed CLI Fixture",
+              isGitRepo: true,
+              mode: "managed-separate",
+              managedVaultPath: managedVault,
+              updatedAt: "2026-12-21T00:00:00.000Z",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const fixture: LifecycleFixture = { dir: codeRepo, home, baseSha: primarySha };
+
+    // 1. Primary code repo root injects Tripwire Map and stamps primary HEAD.
+    const primaryOut = parseJsonRun(
+      runHook(fixture, "session-start", "antigravity", {
+        hookEventName: "SessionStart",
+        conversationId: "conv-managed-primary",
+        cwd: codeRepo,
+        workspacePaths: [codeRepo],
+      }),
+    );
+    const primaryInjected = primaryOut["injectSteps"] as Array<{
+      systemMessage: { systemMessage: string };
+    }>;
+    assert.equal(Array.isArray(primaryInjected), true);
+    assert.match(
+      primaryInjected[0].systemMessage.systemMessage,
+      /WikiWiz tripwire map \(Managed CLI Fixture\)/u,
+    );
+    assert.doesNotMatch(
+      primaryInjected[0].systemMessage.systemMessage,
+      /Managed vault body prose/u,
+    );
+
+    // 2. Linked Git worktree resolves to the canonical managed vault and stamps worktree HEAD.
+    const wtOut = parseJsonRun(
+      runHook(fixture, "session-start", "antigravity", {
+        hookEventName: "SessionStart",
+        conversationId: "conv-managed-wt",
+        cwd: worktreeDir,
+        workspacePaths: [worktreeDir],
+      }),
+    );
+    const wtInjected = wtOut["injectSteps"] as Array<{
+      systemMessage: { systemMessage: string };
+    }>;
+    assert.equal(Array.isArray(wtInjected), true);
+    assert.match(
+      wtInjected[0].systemMessage.systemMessage,
+      /WikiWiz tripwire map \(Managed CLI Fixture\)/u,
+    );
+
+    // 3. Uninitialized directory stays silent (`{}`).
+    const outsideRun = runHook(fixture, "session-start", "antigravity", {
+      hookEventName: "SessionStart",
+      conversationId: "conv-outside",
+      cwd: outsideDir,
+      workspacePaths: [outsideDir],
+    });
+    assert.equal(outsideRun.status, 0, outsideRun.stderr);
+    assert.equal(outsideRun.stdout.trim(), "{}");
+
+    // Verify Stop baseline `lastCheckedHeadSha` rows live in the managed vault's telemetry sidecar.
+    const db = new DatabaseSync(path.join(managedVault, ".wikiwiz", "telemetry.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const rows = db
+        .prepare("SELECT key, value FROM telemetry_meta WHERE key LIKE 'capture_checkpoint:%'")
+        .all() as Array<{ key: string; value: string }>;
+      const primaryRow = rows.find((row) => row.key.endsWith(":conv-managed-primary"));
+      const wtRow = rows.find((row) => row.key.endsWith(":conv-managed-wt"));
+      assert.ok(primaryRow, `missing primary checkpoint row: ${JSON.stringify(rows)}`);
+      assert.ok(wtRow, `missing worktree checkpoint row: ${JSON.stringify(rows)}`);
+      assert.equal(
+        (JSON.parse(primaryRow.value) as { lastCheckedHeadSha?: string }).lastCheckedHeadSha,
+        primarySha,
+      );
+      assert.equal(
+        (JSON.parse(wtRow.value) as { lastCheckedHeadSha?: string }).lastCheckedHeadSha,
+        worktreeSha,
+      );
+    } finally {
+      db.close();
+    }
+
+    // Zero code-repo pointer files invariant (`D018`).
+    assert.equal(fs.existsSync(path.join(codeRepo, ".wikiwiz")), false);
+    assert.equal(fs.existsSync(path.join(worktreeDir, ".wikiwiz")), false);
+
+    // WOS-189: SessionStart Tripwire Map includes exact resolved `workspace_path` and stays <= 250 tokens.
+    assert.ok(
+      primaryInjected[0].systemMessage.systemMessage.includes(`workspace_path: "${managedVault}"`),
+      `managed-separate primary SessionStart must surface workspace_path: ${primaryInjected[0].systemMessage.systemMessage}`,
+    );
+    assert.ok(
+      wtInjected[0].systemMessage.systemMessage.includes(`workspace_path: "${managedVault}"`),
+      `managed-separate worktree SessionStart must surface workspace_path: ${wtInjected[0].systemMessage.systemMessage}`,
+    );
+    assert.ok(
+      Math.ceil(Buffer.byteLength(primaryInjected[0].systemMessage.systemMessage, "utf8") / 4) <= 250,
+    );
+    assert.ok(
+      Math.ceil(Buffer.byteLength(wtInjected[0].systemMessage.systemMessage, "utf8") / 4) <= 250,
+    );
+  });
+});
+
+describe("WOS-189 — CLI subprocess triage & pre-proposal guardrail conformance", () => {
+  function runMcpWikiWizCheck(
+    fixture: LifecycleFixture,
+    workspacePathArg: string,
+    checkArgs: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const input = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          clientInfo: { name: "wos189-triage-cli", version: "1.0.0" },
+          _meta: { sessionId: "mcp-triage-session" },
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "wikiwiz_check",
+          arguments: { ...checkArgs, workspace_path: workspacePathArg },
+          _meta: { sessionId: "mcp-triage-session" },
+        },
+      }),
+    ]
+      .join("\n")
+      .concat("\n");
+
+    const run = spawnSync(process.execPath, [CLI_PATH, "mcp"], {
+      cwd: fixture.home,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+      input: Buffer.from(input, "utf8"),
+      env: buildIsolatedHookEnv(fixture),
+    });
+    assert.equal(run.status, 0, `wikiwiz mcp exited ${String(run.status)}: ${run.stderr}`);
+    const frames = run.stdout
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as { id?: number; result?: Record<string, unknown> });
+    const response = frames.find((frame) => frame.id === 2)?.result;
+    assert.ok(response !== undefined, `missing tools/call response: ${run.stdout}`);
+    assert.notEqual(response["isError"], true, `wikiwiz_check returned error: ${JSON.stringify(response)}`);
+    return response;
+  }
+
+  it("enforces once-per-session wikiwiz_check on tracker triage mutations (direct + Antigravity wrapped), unlocks via MCP wikiwiz_check, and keeps read-only tools zero-friction", (t) => {
+    const fixture = seedLifecycleVault(t);
+
+    // 1. SessionStart Tripwire Map includes exact resolved `workspace_path` and stays <= 250 tokens.
+    const startOut = parseJsonRun(
+      runHook(fixture, "session-start", "antigravity", {
+        hookEventName: "SessionStart",
+        conversationId: "conv-wos189-triage",
+        cwd: fixture.dir,
+        workspacePaths: [fixture.dir],
+      }),
+    );
+    const injected = startOut["injectSteps"] as Array<{ systemMessage: { systemMessage: string } }>;
+    const tripwireText = injected[0].systemMessage.systemMessage;
+    assert.ok(
+      tripwireText.includes(`workspace_path: "${fixture.dir}"`),
+      `in-repo SessionStart must include resolved workspace_path: ${tripwireText}`,
+    );
+    assert.ok(
+      Math.ceil(Buffer.byteLength(tripwireText, "utf8") / 4) <= 250,
+      `SessionStart map exceeded 250 tokens: ${tripwireText}`,
+    );
+
+    // 2. Read-only tracker tools NEVER block (`D008 pre_execute_unguarded_zero_friction: true`).
+    for (const readTool of ["ListIssues", "RetrieveEntities", "ListProjects", "ListTeams"]) {
+      const agyRead = parseJsonRun(
+        runHook(fixture, "pre-tool-use", "antigravity", {
+          hookEventName: "PreToolUse",
+          conversationId: "conv-wos189-triage",
+          cwd: fixture.dir,
+          workspacePaths: [fixture.dir],
+          toolCall: {
+            id: `tc-read-${readTool}`,
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "linear_linear",
+              ToolName: readTool,
+              Arguments: { team: "WizOS" },
+            },
+          },
+        }),
+      );
+      assert.deepEqual(agyRead, { decision: "allow" }, `Antigravity ${readTool} must allow`);
+
+      const claudeRead = runHook(fixture, "pre-tool-use", "claude-code", {
+        hook_event_name: "PreToolUse",
+        session_id: "claude-wos189-read",
+        cwd: fixture.dir,
+        tool_name: `mcp__linear_linear__${readTool}`,
+        tool_input: { team: "WizOS" },
+      });
+      assert.equal(claudeRead.status, 0, claudeRead.stderr);
+      assert.equal(claudeRead.stdout, "", `Claude ${readTool} must silently allow`);
+    }
+
+    // 3. First triage mutations across separate vaults/sessions deny once naming `wikiwiz_check` + `workspace_path`.
+    const mutationMatrix = [
+      {
+        label: "Antigravity UpdateIssue",
+        harness: "antigravity",
+        makePayload: (dir: string, sid: string) => ({
+          hookEventName: "PreToolUse",
+          conversationId: sid,
+          cwd: dir,
+          workspacePaths: [dir],
+          toolCall: {
+            id: "tc-update",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "linear_linear",
+              ToolName: "UpdateIssue",
+              Arguments: { id: "WOS-189", state: "In Progress" },
+            },
+          },
+        }),
+      },
+      {
+        label: "Antigravity PostComment",
+        harness: "antigravity",
+        makePayload: (dir: string, sid: string) => ({
+          hookEventName: "PreToolUse",
+          conversationId: sid,
+          cwd: dir,
+          workspacePaths: [dir],
+          toolCall: {
+            id: "tc-comment",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "linear_linear",
+              ToolName: "PostComment",
+              Arguments: { issueId: "WOS-189", body: "Proposed architecture change" },
+            },
+          },
+        }),
+      },
+      {
+        label: "Antigravity BulkUpdateIssue",
+        harness: "antigravity",
+        makePayload: (dir: string, sid: string) => ({
+          hookEventName: "PreToolUse",
+          conversationId: sid,
+          cwd: dir,
+          workspacePaths: [dir],
+          toolCall: {
+            id: "tc-bulk",
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "linear_linear",
+              ToolName: "BulkUpdateIssue",
+              Arguments: { ids: ["WOS-189", "WOS-174"] },
+            },
+          },
+        }),
+      },
+      {
+        label: "Claude direct CreateIssue",
+        harness: "claude-code",
+        makePayload: (dir: string, sid: string) => ({
+          hook_event_name: "PreToolUse",
+          session_id: sid,
+          cwd: dir,
+          tool_name: "mcp__linear_linear__CreateIssue",
+          tool_input: { team: "WizOS", title: "[Triage] Defect" },
+        }),
+      },
+    ] as const;
+
+    for (const item of mutationMatrix) {
+      const vault = seedLifecycleVault(t);
+      const sid = `wos189-${item.label.replace(/\s+/gu, "-").toLowerCase()}`;
+      const payload = item.makePayload(vault.dir, sid);
+
+      const deniedRun = runHook(vault, "pre-tool-use", item.harness, payload);
+      const deniedJson = parseJsonRun(deniedRun);
+      const reason =
+        item.harness === "antigravity"
+          ? (() => {
+              assert.equal(deniedJson["decision"], "deny", `${item.label} must deny`);
+              return String(deniedJson["reason"] ?? "");
+            })()
+          : (() => {
+              const out = deniedJson["hookSpecificOutput"] as {
+                permissionDecision: string;
+                permissionDecisionReason: string;
+              };
+              assert.equal(out.permissionDecision, "deny", `${item.label} must deny`);
+              return out.permissionDecisionReason;
+            })();
+      assert.match(reason, /wikiwiz_check/u, `${item.label} denial must name wikiwiz_check`);
+      assert.ok(
+        reason.includes(`workspace_path: "${vault.dir}"`),
+        `${item.label} denial must include workspace_path: ${reason}`,
+      );
+      assert.equal(reason.includes("{"), false, "WOS-56: denial must avoid JSON braces");
+    }
+
+    // 4. Running `wikiwiz_check` via global `wikiwiz mcp` (using the exact `workspace_path` from SessionStart)
+    //    unlocks subsequent triage mutations across processes with 0 denials!
+    const preCheckedVault = seedLifecycleVault(t);
+    runMcpWikiWizCheck(preCheckedVault, preCheckedVault.dir, {
+      scopes: ["domain:fixture"],
+      plan_summary: "Pre-triage context audit before updating issue",
+    });
+
+    const allowedAfterCheck = parseJsonRun(
+      runHook(preCheckedVault, "pre-tool-use", "antigravity", {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-after-mcp-check",
+        cwd: preCheckedVault.dir,
+        workspacePaths: [preCheckedVault.dir],
+        toolCall: {
+          id: "tc-update-after-check",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "linear_linear",
+            ToolName: "UpdateIssue",
+            Arguments: { id: "WOS-189", state: "In Progress" },
+          },
+        },
+      }),
+    );
+    assert.deepEqual(allowedAfterCheck, { decision: "allow" });
+  });
+
+  it("scopes post-edit commit gate per linked worktree via the WOS-174 seam", (t) => {
+    const fixture = seedLifecycleVault(t);
+    const wtA = path.join(fixture.dir, ".worktrees", "wos-a");
+    const wtB = path.join(fixture.dir, ".worktrees", "wos-b");
+    execFileSync("git", ["-C", fixture.dir, "worktree", "add", "-q", wtA, "-b", "wos-a"], {
+      encoding: "utf8",
+    });
+    execFileSync("git", ["-C", fixture.dir, "worktree", "add", "-q", wtB, "-b", "wos-b"], {
+      encoding: "utf8",
+    });
+
+    // Cover `wrangler.jsonc` guardrail via MCP `wikiwiz_check` so the edit in Worktree A passes.
+    runMcpWikiWizCheck(fixture, fixture.dir, {
+      paths: ["wrangler.jsonc"],
+      plan_summary: "Edit wrangler.jsonc in Worktree A",
+    });
+
+    const editA = parseJsonRun(
+      runHook(fixture, "pre-tool-use", "antigravity", {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-wt-a",
+        cwd: wtA,
+        workspacePaths: [wtA],
+        toolCall: {
+          id: "tc-edit-a",
+          name: "write_file",
+          args: { Path: path.join(wtA, "wrangler.jsonc") },
+        },
+      }),
+    );
+    assert.deepEqual(editA, { decision: "allow" });
+
+    // Sibling Worktree B committing its own work is NOT blocked by Worktree A's unchecked edit.
+    const commitB = parseJsonRun(
+      runHook(fixture, "pre-tool-use", "antigravity", {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-wt-b",
+        cwd: wtB,
+        workspacePaths: [wtB],
+        toolCall: {
+          id: "tc-commit-b",
+          name: "run_command",
+          args: { CommandLine: "git commit -m 'worktree B commit'" },
+        },
+      }),
+    );
+    assert.deepEqual(commitB, { decision: "allow" });
+
+    // Worktree A itself IS blocked until its post-edit `wikiwiz_check` runs.
+    const commitADenied = parseJsonRun(
+      runHook(fixture, "pre-tool-use", "antigravity", {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-wt-a",
+        cwd: wtA,
+        workspacePaths: [wtA],
+        toolCall: {
+          id: "tc-commit-a",
+          name: "run_command",
+          args: { CommandLine: "git commit -m 'worktree A commit'" },
+        },
+      }),
+    );
+    assert.equal(commitADenied["decision"], "deny");
+    assert.match(String(commitADenied["reason"] ?? ""), /wrangler\.jsonc/u);
+    assert.equal(String(commitADenied["reason"] ?? "").includes("wt:"), false);
+
+    // Post-edit `wikiwiz_check` clears Worktree A's pending commit gate cleanly.
+    runMcpWikiWizCheck(fixture, fixture.dir, {
+      paths: ["wrangler.jsonc"],
+      plan_summary: "Edit wrangler.jsonc in Worktree A",
+      changes_summary: "Updated wrangler config",
+    });
+
+    const commitAAllowed = parseJsonRun(
+      runHook(fixture, "pre-tool-use", "antigravity", {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-wt-a",
+        cwd: wtA,
+        workspacePaths: [wtA],
+        toolCall: {
+          id: "tc-commit-a-2",
+          name: "run_command",
+          args: { CommandLine: "git commit -m 'worktree A commit'" },
+        },
+      }),
+    );
+    assert.deepEqual(commitAAllowed, { decision: "allow" });
+  });
 });

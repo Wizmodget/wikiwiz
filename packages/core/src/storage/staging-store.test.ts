@@ -175,6 +175,7 @@ test("submitProposal stages a pending proposal that round-trips the fixture sema
       "wiki/landmines/landmine-sqlite-double-quoted-strings.md",
     );
     assert.equal(record.baseContentSha256, null);
+    assert.equal(record.baseMarkdown, null);
     assert.equal(record.proposedMarkdown, CUT1_PROPOSAL_SUBMISSION_FIXTURE.proposedMarkdown);
     assert.equal(record.structuredPatch, null);
     assert.equal(record.rationale, CUT1_PROPOSAL_SUBMISSION_FIXTURE.rationale);
@@ -888,5 +889,414 @@ test("Sprint 15 brief/provenance metadata round-trips and migrates legacy stagin
     );
   } finally {
     store.close();
+  }
+});
+
+test("countProposalsByStatus uses SQL GROUP BY across all 5 statuses and getStagingRevision tracks mutations deterministically", () => {
+  const store = openStagingStoreInMemory();
+  try {
+    const emptyRev = store.getStagingRevision();
+    assert.equal(emptyRev.pendingCount, 0);
+    assert.equal(emptyRev.latestUpdatedAt, null);
+    assert.deepEqual(store.countProposalsByStatus(), {
+      pending: 0,
+      accepted: 0,
+      "edited-and-accepted": 0,
+      rejected: 0,
+      superseded: 0,
+    });
+
+    const p1 = store.submitProposal(
+      submission({ targetNodeId: "D010-one", producerId: "agent-a", modelTier: "economy" }),
+    );
+    const revAfterStage1 = store.getStagingRevision();
+    assert.equal(revAfterStage1.pendingCount, 1);
+    assert.ok(revAfterStage1.latestUpdatedAt !== null);
+    assert.notEqual(revAfterStage1.revision, emptyRev.revision);
+
+    const p2 = store.submitProposal(
+      submission({ targetNodeId: "D011-two", producerId: "agent-b", modelTier: "frontier" }),
+    );
+    const p3 = store.submitProposal(
+      submission({ targetNodeId: "D012-three", producerId: "agent-a", modelTier: "economy" }),
+    );
+    const p4 = store.submitProposal(
+      submission({ targetNodeId: "D013-four", producerId: "agent-a", modelTier: "economy" }),
+    );
+    const p5 = store.submitProposal(
+      submission({
+        targetNodeId: "D014-five",
+        producerId: "agent-a",
+        modelTier: "economy",
+        operation: "patch-node",
+        baseContentSha256: "a".repeat(64),
+      }),
+    );
+
+    const revAfterAllStaged = store.getStagingRevision();
+    assert.equal(revAfterAllStaged.pendingCount, 5);
+    assert.notEqual(revAfterAllStaged.revision, revAfterStage1.revision);
+
+    // Approve, edit-and-ratify, reject, and supersede one each.
+    store.reviewProposal({ proposalId: p2.proposalId, decision: "accept", reviewer: "john" });
+    const revAfterApprove = store.getStagingRevision();
+    assert.equal(revAfterApprove.pendingCount, 4);
+    assert.notEqual(revAfterApprove.revision, revAfterAllStaged.revision);
+
+    store.reviewProposal({
+      proposalId: p3.proposalId,
+      decision: "edit-and-ratify",
+      reviewer: "john",
+      editedMarkdown: "# Edited\n\nUpdated text.\n",
+    });
+    const revAfterEdit = store.getStagingRevision();
+    assert.equal(revAfterEdit.pendingCount, 3);
+    assert.notEqual(revAfterEdit.revision, revAfterApprove.revision);
+
+    store.reviewProposal({
+      proposalId: p4.proposalId,
+      decision: "reject",
+      reviewer: "john",
+      reason: "Out of scope",
+    });
+    const revAfterReject = store.getStagingRevision();
+    assert.equal(revAfterReject.pendingCount, 2);
+    assert.notEqual(revAfterReject.revision, revAfterEdit.revision);
+
+    store.retireStaleProposals({
+      headSha256ByNodeId: { "D014-five": "b".repeat(64) },
+    });
+    const revAfterRetire = store.getStagingRevision();
+    assert.equal(revAfterRetire.pendingCount, 1);
+    assert.notEqual(revAfterRetire.revision, revAfterReject.revision);
+
+    assert.deepEqual(store.countProposalsByStatus(), {
+      pending: 1,
+      accepted: 1,
+      "edited-and-accepted": 1,
+      rejected: 1,
+      superseded: 1,
+    });
+    assert.deepEqual(store.countProposalsByStatus({ producerId: "agent-a", modelTier: "economy" }), {
+      pending: 1,
+      accepted: 0,
+      "edited-and-accepted": 1,
+      rejected: 1,
+      superseded: 1,
+    });
+    assert.deepEqual(store.countProposalsByStatus({ targetNodeId: p1.targetNodeId }), {
+      pending: 1,
+      accepted: 0,
+      "edited-and-accepted": 0,
+      rejected: 0,
+      superseded: 0,
+    });
+    void p5;
+  } finally {
+    store.close();
+  }
+});
+
+test("Sprint 18 WOS-190 persists base_markdown + additive structuredPatch, migrates legacy DBs, validates CAS reviews, and preserves rebasable drafts", async (t) => {
+  const workspace = createTempWorkspace();
+  t.after(() => workspace.cleanup());
+
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  const shaC = "c".repeat(64);
+  const baseMarkdown = "---\nid: spec-sync\nnav_title: \"Sync spec\"\n---\n\n# Sync spec\n\nOriginal prose.\n";
+  const proposedMarkdown = `${baseMarkdown}\n## Retry backoff\n\nUse exponential backoff on HTTP 429.\n`;
+  const additivePatch = {
+    kind: "additive-section" as const,
+    mode: "append-section" as const,
+    heading: "## Retry backoff",
+    captureTitle: "Retry backoff",
+    sectionBody: "Use exponential backoff on HTTP 429.",
+    captureKind: "decision-hint",
+  };
+
+  // 1. Legacy pre-Sprint-18 SQLite database lacking `base_markdown` and `metadata_json`
+  const legacyDb = new DatabaseSync(":memory:");
+  legacyDb.exec(`
+    CREATE TABLE proposals (
+      proposal_id TEXT PRIMARY KEY NOT NULL,
+      fingerprint_sha256 TEXT NOT NULL CHECK (length(fingerprint_sha256) = 64),
+      operation TEXT NOT NULL CHECK (operation IN (
+        'create-node', 'patch-node', 'supersede-node', 'flag-needs-review', 'archive-node'
+      )),
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+        'pending', 'accepted', 'edited-and-accepted', 'rejected', 'superseded'
+      )),
+      target_node_id TEXT NOT NULL,
+      supersedes_node_id TEXT,
+      candidate_node_type TEXT NOT NULL,
+      candidate_epistemic_status TEXT NOT NULL,
+      target_relative_path TEXT NOT NULL,
+      base_content_sha256 TEXT CHECK (base_content_sha256 IS NULL OR length(base_content_sha256) = 64),
+      proposed_markdown TEXT NOT NULL,
+      structured_patch_json TEXT CHECK (structured_patch_json IS NULL OR json_valid(structured_patch_json)),
+      rationale TEXT NOT NULL,
+      producer_id TEXT NOT NULL,
+      model_tier TEXT NOT NULL CHECK (model_tier IN ('frontier', 'economy', 'human')),
+      confidence REAL,
+      scopes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(scopes_json)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      reviewed_at TEXT,
+      reviewed_by TEXT,
+      review_note TEXT,
+      applied_commit_sha TEXT
+    );
+    CREATE TABLE proposal_provenance_refs (
+      proposal_id TEXT NOT NULL REFERENCES proposals(proposal_id) ON DELETE CASCADE,
+      ref_uri TEXT NOT NULL,
+      ref_kind TEXT NOT NULL,
+      excerpt TEXT,
+      PRIMARY KEY (proposal_id, ref_uri)
+    );
+  `);
+  legacyDb
+    .prepare(
+      `INSERT INTO proposals (
+         proposal_id, fingerprint_sha256, operation, status, target_node_id,
+         supersedes_node_id, candidate_node_type, candidate_epistemic_status,
+         target_relative_path, base_content_sha256, proposed_markdown,
+         structured_patch_json, rationale, producer_id, model_tier, confidence,
+         scopes_json, created_at, updated_at
+       ) VALUES ('legacy-pre-s18', ?, 'patch-node', 'pending', 'spec-legacy', NULL,
+         'spec', 'active-truth', 'wiki/specs/spec-legacy.md', ?, '# Legacy\n', NULL,
+         'Legacy draft before base_markdown existed', 'daily-harvester', 'economy', NULL,
+         '[]', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+    )
+    .run("1".repeat(64), shaA);
+
+  const migratedStore = createStagingStore(legacyDb);
+  try {
+    const legacyRow = migratedStore.getProposal("legacy-pre-s18");
+    assert.ok(legacyRow);
+    assert.equal(legacyRow.baseMarkdown, null, "legacy rows without base_markdown must read as null");
+    assert.equal(legacyRow.structuredPatch, null);
+
+    // New proposal persists base_markdown + additive structuredPatch in the migrated table
+    const migratedNew = migratedStore.submitProposal(
+      submission({
+        operation: "patch-node",
+        targetNodeId: "spec-sync",
+        targetRelativePath: "wiki/specs/spec-sync.md",
+        baseContentSha256: shaA,
+        baseMarkdown,
+        proposedMarkdown,
+        structuredPatch: additivePatch,
+      }),
+    );
+    assert.equal(migratedNew.baseMarkdown, baseMarkdown);
+    assert.deepEqual(migratedNew.structuredPatch, additivePatch);
+    assert.equal(migratedStore.getProposal(migratedNew.proposalId)?.baseMarkdown, baseMarkdown);
+  } finally {
+    migratedStore.close();
+  }
+
+  // 2. File-backed persistence, coalesce base_markdown backfill, CAS review validation, and Harvester non-retirement
+  const stagingPath = workspace.sidecarPath("staging.sqlite");
+  const store = openStagingStore(stagingPath);
+  try {
+    // Coalescing backfills base_markdown without changing proposalId or fingerprintSha256
+    const withoutBase = store.submitProposal(
+      submission({
+        operation: "patch-node",
+        targetNodeId: "spec-sync",
+        targetRelativePath: "wiki/specs/spec-sync.md",
+        baseContentSha256: shaA,
+        proposedMarkdown,
+        structuredPatch: additivePatch,
+      }),
+    );
+    assert.equal(withoutBase.baseMarkdown, null);
+
+    const withBase = store.submitProposal(
+      submission({
+        operation: "patch-node",
+        targetNodeId: "spec-sync",
+        targetRelativePath: "wiki/specs/spec-sync.md",
+        baseContentSha256: shaA,
+        baseMarkdown,
+        proposedMarkdown,
+        structuredPatch: additivePatch,
+      }),
+    );
+    assert.equal(withBase.proposalId, withoutBase.proposalId);
+    assert.equal(withBase.fingerprintSha256, withoutBase.fingerprintSha256);
+    assert.equal(withBase.baseMarkdown, baseMarkdown);
+
+    // Invalid baseMarkdown or malformed additive structuredPatch is rejected before write
+    assert.throws(
+      () => store.submitProposal(submission({ baseMarkdown: 42 as unknown as string })),
+      /baseMarkdown must be a string or null/u,
+    );
+    assert.throws(
+      () =>
+        store.submitProposal(
+          submission({
+            structuredPatch: {
+              kind: "additive-section",
+              mode: "bad-mode" as never,
+              sectionBody: "Body",
+            },
+          }),
+        ),
+      /structuredPatch\.mode is not valid/u,
+    );
+    assert.throws(
+      () =>
+        store.submitProposal(
+          submission({
+            structuredPatch: {
+              kind: "additive-section",
+              mode: "append-section",
+              sectionBody: "   ",
+            },
+          }),
+        ),
+      /requires a non-empty sectionBody/u,
+    );
+
+    // Harvester stale-base retirement preserves additive drafts targeting existing docs and honors canAutoRebase
+    const plainStale = store.submitProposal(
+      submission({
+        operation: "patch-node",
+        targetNodeId: "spec-plain-stale",
+        targetRelativePath: "wiki/specs/spec-plain-stale.md",
+        baseContentSha256: shaA,
+        rationale: "Plain stale patch",
+      }),
+    );
+    const disjointRebasable = store.submitProposal(
+      submission({
+        operation: "patch-node",
+        targetNodeId: "spec-disjoint",
+        targetRelativePath: "wiki/specs/spec-disjoint.md",
+        baseContentSha256: shaA,
+        baseMarkdown,
+        rationale: "Disjoint section edit",
+      }),
+    );
+    const additiveDeletedTarget = store.submitProposal(
+      submission({
+        operation: "patch-node",
+        targetNodeId: "spec-deleted",
+        targetRelativePath: "wiki/specs/spec-deleted.md",
+        baseContentSha256: shaA,
+        baseMarkdown,
+        structuredPatch: additivePatch,
+        rationale: "Additive capture on deleted doc",
+      }),
+    );
+
+    // Default additive guard preserves `withBase` (target exists at shaB) while retiring plainStale & deleted target
+    const retiredDefault = store.retireStaleProposals({
+      headSha256ByNodeId: new Map([
+        ["spec-sync", shaB],
+        ["spec-plain-stale", shaB],
+        ["spec-disjoint", shaA], // still fresh during this pass
+      ]),
+    });
+    assert.deepEqual(
+      retiredDefault.map((r) => r.proposalId).sort(),
+      [plainStale.proposalId, additiveDeletedTarget.proposalId].sort(),
+    );
+    assert.equal(store.getProposal(withBase.proposalId)?.status, "pending");
+
+    // Caller-supplied `canAutoRebase` predicate preserves cleanly rebasable disjoint-section drafts
+    const retiredWithPredicate = store.retireStaleProposals({
+      headSha256ByNodeId: new Map([
+        ["spec-sync", shaB],
+        ["spec-disjoint", shaB],
+      ]),
+      canAutoRebase: (record) => record.targetNodeId === "spec-disjoint" || record.targetNodeId === "spec-sync",
+    });
+    assert.deepEqual(retiredWithPredicate, []);
+    assert.equal(store.getProposal(disjointRebasable.proposalId)?.status, "pending");
+
+    // CAS-against-head & merge resolution review validation
+    assert.throws(
+      () =>
+        store.reviewProposal({
+          proposalId: withBase.proposalId,
+          decision: "accept",
+          reviewer: "john",
+          expectedHeadSha256: "not-a-sha",
+        }),
+      /expectedHeadSha256 must be a 64-character SHA-256 hex string/u,
+    );
+    assert.throws(
+      () =>
+        store.reviewProposal({
+          proposalId: withBase.proposalId,
+          decision: "accept",
+          reviewer: "john",
+          resolution: "invalid-mode" as never,
+        }),
+      /review resolution is not supported/u,
+    );
+    assert.throws(
+      () =>
+        store.reviewProposal({
+          proposalId: withBase.proposalId,
+          decision: "accept",
+          reviewer: "john",
+          resolution: "manual-combine",
+        }),
+      /manual-combine resolution requires decision 'edit-and-ratify'/u,
+    );
+    assert.throws(
+      () =>
+        store.reviewProposal({
+          proposalId: withBase.proposalId,
+          decision: "reject",
+          reviewer: "john",
+          reason: "nope",
+          resolution: "keep-both",
+        }),
+      /reject decision cannot specify a merge resolution/u,
+    );
+
+    // Valid accept + resolution: "rebased" persists rebased Markdown while keeping status "accepted"
+    const rebasedApplied = `${baseMarkdown}\n## Existing note\n\nKept.\n\n## Retry backoff\n\nUse exponential backoff on HTTP 429.\n`;
+    const acceptedRebased = store.reviewProposal({
+      proposalId: withBase.proposalId,
+      decision: "accept",
+      reviewer: "john",
+      expectedHeadSha256: shaB,
+      resolution: "rebased",
+      editedMarkdown: rebasedApplied,
+    });
+    assert.equal(acceptedRebased.status, "accepted");
+    assert.equal(acceptedRebased.proposedMarkdown, rebasedApplied);
+
+    // Valid edit-and-ratify + resolution: "manual-combine" resolves as "edited-and-accepted"
+    const combinedMarkdown = `${baseMarkdown}\n## Combined\n\nBoth edits combined.\n`;
+    const editedCombined = store.reviewProposal({
+      proposalId: disjointRebasable.proposalId,
+      decision: "edit-and-ratify",
+      reviewer: "john",
+      expectedHeadSha256: shaC,
+      resolution: "manual-combine",
+      editedMarkdown: combinedMarkdown,
+    });
+    assert.equal(editedCombined.status, "edited-and-accepted");
+    assert.equal(editedCombined.proposedMarkdown, combinedMarkdown);
+  } finally {
+    store.close();
+  }
+
+  // Reopen file-backed staging.sqlite and verify base_markdown & structured_patch survived on disk
+  const reopened = openStagingStore(stagingPath);
+  try {
+    const accepted = reopened.listProposals({ status: "accepted" });
+    assert.equal(accepted.length, 1);
+    assert.equal(accepted[0]?.baseMarkdown, baseMarkdown);
+    assert.deepEqual(accepted[0]?.structuredPatch, additivePatch);
+  } finally {
+    reopened.close();
   }
 });

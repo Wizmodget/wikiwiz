@@ -378,33 +378,109 @@ function WysiwygFormattingBar({
 
   interface FormatTool {
     readonly action: WysiwygFormatAction;
-    readonly label: string;
+    readonly content: JSX.Element | string;
     readonly title: string;
     readonly className?: string;
+    readonly sepBefore?: boolean;
   }
 
+  const iconProps = {
+    viewBox: "0 0 16 16",
+    width: "14",
+    height: "14",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "1.5",
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": "true" as const,
+  };
+
   const tools: readonly FormatTool[] = [
-    { action: "heading-2", label: wysiwygText(t, "formatH2"), title: wysiwygText(t, "formatH2Label") },
-    { action: "heading-3", label: wysiwygText(t, "formatH3"), title: wysiwygText(t, "formatH3Label") },
+    { action: "heading-2", content: wysiwygText(t, "formatH2"), title: wysiwygText(t, "formatH2Label") },
+    { action: "heading-3", content: wysiwygText(t, "formatH3"), title: wysiwygText(t, "formatH3Label") },
     {
       action: "bold",
-      label: wysiwygText(t, "formatBold"),
+      content: "B",
       title: wysiwygText(t, "formatBold"),
       className: "ww-wy-tool-strong",
     },
     {
       action: "italic",
-      label: wysiwygText(t, "formatItalic"),
+      content: "I",
       title: wysiwygText(t, "formatItalic"),
       className: "ww-wy-tool-em",
     },
-    { action: "code", label: wysiwygText(t, "formatCode"), title: wysiwygText(t, "formatCode") },
-    { action: "bullet-list", label: "•", title: wysiwygText(t, "formatBulletList") },
-    { action: "ordered-list", label: "1.", title: wysiwygText(t, "formatOrderedList") },
-    { action: "quote", label: "❝", title: wysiwygText(t, "formatQuote") },
-    { action: "code-block", label: "{ }", title: wysiwygText(t, "formatCodeBlock") },
-    { action: "table", label: "▦", title: wysiwygText(t, "formatTable") },
-    { action: "link", label: "🔗", title: wysiwygText(t, "formatLink") },
+    {
+      action: "code",
+      content: (
+        <svg {...iconProps}>
+          <path d="M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatCode"),
+    },
+    {
+      action: "bullet-list",
+      sepBefore: true,
+      content: (
+        <svg {...iconProps}>
+          <circle cx="3" cy="4.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="3" cy="8" r="1" fill="currentColor" stroke="none" />
+          <circle cx="3" cy="11.5" r="1" fill="currentColor" stroke="none" />
+          <path d="M6.5 4.5h7M6.5 8h7M6.5 11.5h7" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatBulletList"),
+    },
+    {
+      action: "ordered-list",
+      content: (
+        <svg {...iconProps}>
+          <path d="M2.5 4h1v2.5M2.2 9.5h1.8l-1.8 2h1.8M6.5 4.5h7M6.5 8h7M6.5 11.5h7" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatOrderedList"),
+    },
+    {
+      action: "quote",
+      content: (
+        <svg {...iconProps}>
+          <path d="M3 4v8M6.5 5.5h6.5M6.5 8.5h5M6.5 11.5h3.5" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatQuote"),
+    },
+    {
+      action: "code-block",
+      content: (
+        <svg {...iconProps}>
+          <rect x="2" y="2.5" width="12" height="11" rx="2" />
+          <path d="M6 6.2 4.3 8 6 9.8M10 6.2 11.7 8 10 9.8" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatCodeBlock"),
+    },
+    {
+      action: "table",
+      content: (
+        <svg {...iconProps}>
+          <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+          <path d="M2 6.2h12M2 9.8h12M6.5 2.5v11" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatTable"),
+    },
+    {
+      action: "link",
+      content: (
+        <svg {...iconProps}>
+          <path d="M6.5 9.5a3 3 0 0 0 4.2.3l1.6-1.6a3 3 0 0 0-4.2-4.2l-.9.9" />
+          <path d="M9.5 6.5a3 3 0 0 0-4.2-.3L3.7 7.8a3 3 0 0 0 4.2 4.2l.9-.9" />
+        </svg>
+      ),
+      title: wysiwygText(t, "formatLink"),
+    },
   ];
 
   return (
@@ -415,19 +491,21 @@ function WysiwygFormattingBar({
       aria-label={wysiwygText(t, "toolbarLabel")}
     >
       {tools.map((tool) => (
-        <button
-          key={tool.action}
-          type="button"
-          className={`ww-wy-tool${tool.className !== undefined ? ` ${tool.className}` : ""}`}
-          data-wysiwyg-action={tool.action}
-          aria-label={tool.title}
-          title={tool.title}
-          aria-pressed={linkOpen && tool.action === "link" ? "true" : pressed(tool.action)}
-          disabled={readOnly}
-          onClick={() => onAction(tool.action)}
-        >
-          {tool.label}
-        </button>
+        <span key={tool.action} className="ww-wy-tool-slot">
+          {tool.sepBefore ? <span className="ww-wy-tool-sep" aria-hidden="true" /> : null}
+          <button
+            type="button"
+            className={`ww-wy-tool${tool.className !== undefined ? ` ${tool.className}` : ""}`}
+            data-wysiwyg-action={tool.action}
+            aria-label={tool.title}
+            title={tool.title}
+            aria-pressed={linkOpen && tool.action === "link" ? "true" : pressed(tool.action)}
+            disabled={readOnly}
+            onClick={() => onAction(tool.action)}
+          >
+            {tool.content}
+          </button>
+        </span>
       ))}
     </div>
   );

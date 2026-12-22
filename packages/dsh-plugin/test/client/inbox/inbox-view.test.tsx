@@ -480,7 +480,7 @@ describe("Review Queue sidebar, editorial brief & proposed-version-first inspect
     assert.match(text, /收件箱/);
     assert.match(text, /规则更新/);
     assert.match(text, /清扫器/);
-    assert.match(text, /预览变更/);
+    assert.match(text, /预览/);
     assert.match(text, /批准/);
     mountedZh.unmount();
   });

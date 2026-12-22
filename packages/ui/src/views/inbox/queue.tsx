@@ -21,6 +21,8 @@ import {
 } from "./diff.js";
 import {
   formatEditorialActionLabel,
+  formatProposalUndoneLabel,
+  isProposalUndone,
   localizeBriefOriginLabel,
   proposalStatusClassName,
   proposalStatusMessageKey,
@@ -28,10 +30,13 @@ import {
 } from "./labels.js";
 import type { InboxTranslateFn } from "./messages.js";
 import {
+  buildKeepBothFallbackMarkdown,
+  isDuplicateSummaryProse,
   ProposalBriefV2Block,
   ProposalComparison,
   ProposalReasonPillBadge,
 } from "./readable.js";
+import { RichMarkdownArticle } from "../../design-system/index.js";
 
 /** Default page size requested from `proposals.list` (server clamps to its own ceiling). */
 export const INBOX_LIST_LIMIT = 100;
@@ -49,6 +54,8 @@ export interface ProposalQueueCardProps {
   readonly onSelect: (proposalId: string) => void;
   readonly onApproveDirectly?: (item: InboxProposalItem) => void;
   readonly onQuickDismiss?: (item: InboxProposalItem) => void;
+  readonly onKeepBoth?: (item: InboxProposalItem) => void;
+  readonly onEditCombine?: (item: InboxProposalItem) => void;
   readonly onDraftCombined?: (item: InboxProposalItem) => void;
 }
 
@@ -78,9 +85,13 @@ export function ProposalQueueCard({
   onSelect,
   onApproveDirectly,
   onQuickDismiss,
+  onKeepBoth,
+  onEditCombine,
   onDraftCombined,
 }: ProposalQueueCardProps): JSX.Element {
   const [previewOpen, setPreviewOpen] = useState<boolean>(false);
+  const [keepBothPreviewOpen, setKeepBothPreviewOpen] = useState<boolean>(false);
+  const [readySectionsOpen, setReadySectionsOpen] = useState<boolean>(false);
 
   const { proposal } = item;
   const actionLabel = formatEditorialActionLabel(
@@ -97,11 +108,46 @@ export function ProposalQueueCard({
   });
   const originDisplay = localizeBriefOriginLabel(briefV2.originLabel, t, locale);
   const isPending = proposal.status === "pending";
-  const isStale = item.baseFreshness === "stale-base";
+  const isUndone = isProposalUndone(item);
+  const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+  const isStale =
+    item.baseFreshness === "stale-base" ||
+    rebaseStatus === "conflict" ||
+    rebaseStatus === "missing-ancestor";
+  const isMissingAncestor = rebaseStatus === "missing-ancestor";
+  const autoMergedSectionCount =
+    (item as { readonly autoMergedSectionCount?: number }).autoMergedSectionCount ?? 0;
+  const conflictSections =
+    (item as { readonly conflictSections?: readonly unknown[] }).conflictSections ?? [];
+  const rawKeepBoth = (item as { readonly keepBothMarkdown?: string | null }).keepBothMarkdown;
+  const effectiveKeepBothMarkdown =
+    typeof rawKeepBoth === "string" && rawKeepBoth.trim().length > 0
+      ? rawKeepBoth
+      : buildKeepBothFallbackMarkdown(
+          item.currentTargetNode?.rawMarkdown ?? "",
+          proposal.proposedMarkdown,
+        );
   const isConflict =
-    briefV2.reasonPill === "conflict" || briefV2.reasonPill === "team-conflict";
+    isStale || briefV2.reasonPill === "conflict" || briefV2.reasonPill === "team-conflict";
   const beforeBody = parseFrontmatter(item.currentTargetNode?.rawMarkdown ?? "").body;
   const proposedBody = parseFrontmatter(proposal.proposedMarkdown).body;
+  const summaryDuplicatesBody = previewOpen && isDuplicateSummaryProse(briefV2.summary, proposedBody);
+
+  const overlapMetaParts: string[] = [];
+  if (conflictSections.length > 0) {
+    overlapMetaParts.push(
+      conflictSections.length === 1
+        ? t("overlapConflictCountOne")
+        : t("overlapConflictCountMany", { count: conflictSections.length }),
+    );
+  }
+  if (autoMergedSectionCount > 0) {
+    overlapMetaParts.push(
+      autoMergedSectionCount === 1
+        ? t("overlapReadyCountOne")
+        : t("overlapReadyCountMany", { count: autoMergedSectionCount }),
+    );
+  }
 
   const approveLabel =
     briefV2.reasonPill === "deletion"
@@ -127,6 +173,7 @@ export function ProposalQueueCard({
       className={grouped ? "ww-inbox-group-row" : "ww-inbox-card-shell"}
       data-inbox-group-item={grouped ? proposal.proposalId : undefined}
       data-inbox-card-active={active ? "true" : undefined}
+      data-inbox-proposal-undone={isUndone ? "true" : undefined}
     >
       <button
         type="button"
@@ -140,6 +187,7 @@ export function ProposalQueueCard({
         <span className="ww-inbox-card-top">
           <span className="ww-inbox-card-top-left">
             <ProposalReasonPillBadge pill={briefV2.reasonPill} t={t} />
+            <span className="ww-inbox-meta-sep" aria-hidden="true">·</span>
             <span
               className="ww-inbox-card-source"
               data-inbox-card-source={proposal.producerId}
@@ -149,8 +197,15 @@ export function ProposalQueueCard({
             </span>
           </span>
           {proposal.status !== "pending" ? (
-            <span className={proposalStatusClassName(proposal.status)}>
-              {t(proposalStatusMessageKey(proposal.status))}
+            <span className="ww-inbox-card-badges">
+              <span className={proposalStatusClassName(proposal.status)}>
+                {t(proposalStatusMessageKey(proposal.status))}
+              </span>
+              {isUndone ? (
+                <span className="ww-recent-undone-badge" data-inbox-undone-badge="true">
+                  {formatProposalUndoneLabel(locale)}
+                </span>
+              ) : null}
             </span>
           ) : null}
         </span>
@@ -161,102 +216,247 @@ export function ProposalQueueCard({
           </span>
         ) : null}
 
-        <ProposalBriefV2Block brief={briefV2} t={t} locale={locale} flat={true} />
+        {!summaryDuplicatesBody ? (
+          <ProposalBriefV2Block brief={briefV2} t={t} locale={locale} flat={true} />
+        ) : null}
       </button>
 
       {isPending && isStale ? (
         <div
-          className="ww-inbox-stale-notice"
+          className="ww-overlap-notice ww-inbox-stale-notice"
           role="note"
           data-inbox-stale-notice="true"
         >
-          <span className="ww-inbox-stale-dot" aria-hidden="true" />
-          <span>{t("staleProposalTitle")}</span>
+          <div className="ww-overlap-notice-title">{t("staleProposalTitle")}</div>
+          <div className="ww-overlap-notice-body">
+            {isMissingAncestor
+              ? t("staleProposalMissingAncestorBody")
+              : t("staleProposalBody")}
+          </div>
+          {overlapMetaParts.length > 0 ? (
+            <div className="ww-overlap-section-meta">
+              <span>{overlapMetaParts.join(" · ")}</span>
+              {autoMergedSectionCount > 0 ? (
+                <button
+                  type="button"
+                  className="ww-overlap-link-btn"
+                  data-action="toggle-ready-sections"
+                  aria-expanded={readySectionsOpen}
+                  onClick={() => setReadySectionsOpen((open) => !open)}
+                >
+                  {readySectionsOpen ? t("overlapHideReady") : t("overlapShowReady")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {readySectionsOpen && autoMergedSectionCount > 0 ? (
+            <div className="ww-overlap-ready-note" data-overlap-ready-sections="true">
+              {t("teamConflictAutoMergedNote", { count: autoMergedSectionCount })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {isPending && isStale && keepBothPreviewOpen ? (
+        <div
+          className="ww-overlap-keepboth-preview"
+          data-overlap-keepboth-preview={proposal.proposalId}
+        >
+          <div className="ww-overlap-keepboth-head">
+            <span>{t("overlapKeepBothPreviewHeading")}</span>
+            <button
+              type="button"
+              className="ww-overlap-link-btn"
+              onClick={() => setKeepBothPreviewOpen(false)}
+            >
+              {t("overlapBackAction")}
+            </button>
+          </div>
+          <div className="ww-overlap-keepboth-body">
+            <div className="ww-overlap-keepboth-label">{t("overlapKeepBothCombinedLabel")}</div>
+            <RichMarkdownArticle
+              markdown={parseFrontmatter(effectiveKeepBothMarkdown).body}
+              stripLeadingH1={false}
+            />
+          </div>
+          <div className="ww-inbox-card-actions">
+            {onKeepBoth ? (
+              <button
+                type="button"
+                className="ww-btn ww-btn-primary ww-inbox-card-btn"
+                data-action="apply-keep-both"
+                data-proposal-id={proposal.proposalId}
+                disabled={submitting}
+                onClick={() => onKeepBoth(item)}
+              >
+                {t("overlapApplyKeepBothAction")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+              disabled={submitting}
+              onClick={() => setKeepBothPreviewOpen(false)}
+            >
+              {t("actionCancel")}
+            </button>
+          </div>
         </div>
       ) : null}
 
       {isPending ? (
-        <div className="ww-inbox-card-actions" data-inbox-card-actions={proposal.proposalId}>
-          {briefV2.reasonPill === "conflict" ? (
-            <button
-              type="button"
-              className="ww-btn ww-btn-primary ww-inbox-card-btn"
-              data-action="open-in-doc"
-              data-proposal-id={proposal.proposalId}
-              disabled={submitting}
-              onClick={() => openProposalInDoc(item, navigation)}
-            >
-              {t("conflictOpenResolve")}
-            </button>
+        <div
+          className={
+            isStale ? "ww-inbox-card-actions ww-overlap-actions" : "ww-inbox-card-actions"
+          }
+          data-inbox-card-actions={proposal.proposalId}
+          data-overlap-actions={isStale ? "true" : undefined}
+          data-overlap-has-ai={isStale ? (onDraftCombined ? "true" : "false") : undefined}
+        >
+          {isStale ? (
+            <>
+              <div className="ww-overlap-actions-primary">
+                {onKeepBoth ? (
+                  <button
+                    type="button"
+                    className="ww-btn ww-btn-primary ww-inbox-card-btn"
+                    data-action="toggle-keep-both-preview"
+                    data-proposal-id={proposal.proposalId}
+                    disabled={submitting}
+                    onClick={() => setKeepBothPreviewOpen((open) => !open)}
+                  >
+                    {t("overlapKeepBothAction")}
+                  </button>
+                ) : null}
+                {onEditCombine ? (
+                  <button
+                    type="button"
+                    className="ww-btn ww-inbox-card-btn"
+                    data-action="edit-combine-proposal"
+                    data-proposal-id={proposal.proposalId}
+                    disabled={submitting}
+                    onClick={() => onEditCombine(item)}
+                  >
+                    {t("staleProposalEditAction")}
+                  </button>
+                ) : null}
+                {onDraftCombined ? (
+                  <button
+                    type="button"
+                    className="ww-btn ww-inbox-card-btn"
+                    data-action="draft-combined-conflict"
+                    data-proposal-id={proposal.proposalId}
+                    disabled={submitting}
+                    onClick={() => onDraftCombined(item)}
+                  >
+                    {t("teamConflictDraftCombined")}
+                  </button>
+                ) : null}
+                {navigation && !onEditCombine ? (
+                  <button
+                    type="button"
+                    className="ww-btn ww-inbox-card-btn"
+                    data-action="open-in-doc"
+                    data-proposal-id={proposal.proposalId}
+                    onClick={() => openProposalInDoc(item, navigation)}
+                  >
+                    {t("actionOpenInDoc")}
+                  </button>
+                ) : null}
+              </div>
+              {onQuickDismiss ? (
+                <div className="ww-overlap-actions-secondary">
+                  <button
+                    type="button"
+                    className="ww-btn ww-btn-ghost ww-inbox-card-btn ww-overlap-dismiss-btn"
+                    data-action="quick-dismiss-proposal"
+                    data-proposal-id={proposal.proposalId}
+                    disabled={submitting}
+                    onClick={() => onQuickDismiss(item)}
+                  >
+                    {dismissLabel}
+                  </button>
+                </div>
+              ) : null}
+            </>
           ) : (
-            onApproveDirectly && (
+            <>
+              {briefV2.reasonPill === "conflict" ? (
+                <button
+                  type="button"
+                  className="ww-btn ww-btn-primary ww-inbox-card-btn"
+                  data-action="open-in-doc"
+                  data-proposal-id={proposal.proposalId}
+                  disabled={submitting}
+                  onClick={() => openProposalInDoc(item, navigation)}
+                >
+                  {t("conflictOpenResolve")}
+                </button>
+              ) : (
+                onApproveDirectly && (
+                  <button
+                    type="button"
+                    className="ww-btn ww-btn-primary ww-inbox-card-btn"
+                    data-action="direct-approve-proposal"
+                    data-proposal-id={proposal.proposalId}
+                    disabled={submitting}
+                    onClick={() => onApproveDirectly(item)}
+                  >
+                    {approveLabel}
+                  </button>
+                )
+              )}
+
               <button
                 type="button"
-                className="ww-btn ww-btn-primary ww-inbox-card-btn"
-                data-action="direct-approve-proposal"
+                className="ww-btn ww-inbox-card-btn"
+                data-action="toggle-preview-diff"
                 data-proposal-id={proposal.proposalId}
-                disabled={submitting || isStale}
-                aria-disabled={isStale}
-                title={isStale ? t("staleProposalBlockedNotice") : undefined}
-                onClick={() => {
-                  if (!isStale) {
-                    onApproveDirectly(item);
-                  }
-                }}
+                aria-expanded={previewOpen}
+                onClick={() => setPreviewOpen((open) => !open)}
               >
-                {approveLabel}
+                {previewOpen ? t("actionHideDiff") : t("actionPreviewDiff")}
               </button>
-            )
+
+              {navigation && briefV2.reasonPill !== "conflict" ? (
+                <button
+                  type="button"
+                  className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                  data-action="open-in-doc"
+                  data-proposal-id={proposal.proposalId}
+                  onClick={() => openProposalInDoc(item, navigation)}
+                >
+                  {t("actionOpenInDoc")}
+                </button>
+              ) : null}
+
+              {briefV2.reasonPill === "team-conflict" && onDraftCombined ? (
+                <button
+                  type="button"
+                  className="ww-btn ww-inbox-card-btn"
+                  data-action="draft-combined-conflict"
+                  data-proposal-id={proposal.proposalId}
+                  disabled={submitting}
+                  onClick={() => onDraftCombined(item)}
+                >
+                  {t("teamConflictDraftCombined")}
+                </button>
+              ) : null}
+
+              {onQuickDismiss ? (
+                <button
+                  type="button"
+                  className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                  data-action="quick-dismiss-proposal"
+                  data-proposal-id={proposal.proposalId}
+                  disabled={submitting}
+                  onClick={() => onQuickDismiss(item)}
+                >
+                  {dismissLabel}
+                </button>
+              ) : null}
+            </>
           )}
-
-          <button
-            type="button"
-            className="ww-btn ww-inbox-card-btn"
-            data-action="toggle-preview-diff"
-            data-proposal-id={proposal.proposalId}
-            aria-expanded={previewOpen}
-            onClick={() => setPreviewOpen((open) => !open)}
-          >
-            {previewOpen ? t("actionHideDiff") : t("actionPreviewDiff")}
-          </button>
-
-          {navigation && briefV2.reasonPill !== "conflict" ? (
-            <button
-              type="button"
-              className="ww-btn ww-inbox-card-btn"
-              data-action="open-in-doc"
-              data-proposal-id={proposal.proposalId}
-              onClick={() => openProposalInDoc(item, navigation)}
-            >
-              {t("actionOpenInDoc")}
-            </button>
-          ) : null}
-
-          {briefV2.reasonPill === "team-conflict" && onDraftCombined ? (
-            <button
-              type="button"
-              className="ww-btn ww-inbox-card-btn"
-              data-action="draft-combined-conflict"
-              data-proposal-id={proposal.proposalId}
-              disabled={submitting}
-              onClick={() => onDraftCombined(item)}
-            >
-              {t("teamConflictDraftCombined")}
-            </button>
-          ) : null}
-
-          {onQuickDismiss ? (
-            <button
-              type="button"
-              className="ww-btn ww-inbox-card-btn"
-              data-action="quick-dismiss-proposal"
-              data-proposal-id={proposal.proposalId}
-              disabled={submitting}
-              onClick={() => onQuickDismiss(item)}
-            >
-              {dismissLabel}
-            </button>
-          ) : null}
         </div>
       ) : null}
 
@@ -297,7 +497,10 @@ export interface ProposalQueueProps {
   readonly submitting?: boolean;
   readonly onSelect: (proposalId: string) => void;
   readonly onApproveDirectly?: (item: InboxProposalItem) => void;
+  readonly onApproveGroupAll?: (group: InboxProposalGroup) => void;
   readonly onQuickDismiss?: (item: InboxProposalItem) => void;
+  readonly onKeepBoth?: (item: InboxProposalItem) => void;
+  readonly onEditCombine?: (item: InboxProposalItem) => void;
   readonly onDraftCombined?: (item: InboxProposalItem) => void;
   readonly onOpenGroupInDoc?: (group: InboxProposalGroup) => void;
 }
@@ -315,7 +518,10 @@ export function ProposalQueue({
   submitting = false,
   onSelect,
   onApproveDirectly,
+  onApproveGroupAll,
   onQuickDismiss,
+  onKeepBoth,
+  onEditCombine,
   onDraftCombined,
   onOpenGroupInDoc,
 }: ProposalQueueProps): JSX.Element {
@@ -364,6 +570,8 @@ export function ProposalQueue({
                 onSelect={onSelect}
                 {...(onApproveDirectly !== undefined ? { onApproveDirectly } : {})}
                 {...(onQuickDismiss !== undefined ? { onQuickDismiss } : {})}
+                {...(onKeepBoth !== undefined ? { onKeepBoth } : {})}
+                {...(onEditCombine !== undefined ? { onEditCombine } : {})}
                 {...(onDraftCombined !== undefined ? { onDraftCombined } : {})}
               />
             );
@@ -373,6 +581,15 @@ export function ProposalQueue({
           const groupTitle = resolveProposalHumanTitle(leadItem, catalogIndex);
           const openGroupLabel =
             group.items.length === 2 ? t("actionOpenBothInDoc") : t("actionOpenAllInDoc");
+          const allGroupCleanlyApprovable = group.items.every((entry) => {
+            const rs = (entry as { readonly rebaseStatus?: string }).rebaseStatus;
+            return (
+              entry.proposal.status === "pending" &&
+              entry.baseFreshness !== "stale-base" &&
+              rs !== "conflict" &&
+              rs !== "missing-ancestor"
+            );
+          });
 
           return (
             <li
@@ -390,23 +607,37 @@ export function ProposalQueue({
                     {t("groupDraftsCountLabel", { count: group.items.length })}
                   </span>
                 </div>
-                {navigation || onOpenGroupInDoc ? (
-                  <button
-                    type="button"
-                    className="ww-btn ww-inbox-card-btn"
-                    data-action="open-group-in-doc"
-                    data-group-target={group.targetNodeId}
-                    onClick={() => {
-                      if (onOpenGroupInDoc) {
-                        onOpenGroupInDoc(group);
-                        return;
-                      }
-                      openProposalInDoc(leadItem, navigation);
-                    }}
-                  >
-                    {openGroupLabel}
-                  </button>
-                ) : null}
+                <div className="ww-inbox-group-actions">
+                  {allGroupCleanlyApprovable && onApproveGroupAll ? (
+                    <button
+                      type="button"
+                      className="ww-btn ww-btn-primary ww-inbox-card-btn"
+                      data-action="approve-group-all"
+                      data-group-target={group.targetNodeId}
+                      disabled={submitting}
+                      onClick={() => onApproveGroupAll(group)}
+                    >
+                      {t("actionApproveAll", { count: group.items.length })}
+                    </button>
+                  ) : null}
+                  {navigation || onOpenGroupInDoc ? (
+                    <button
+                      type="button"
+                      className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                      data-action="open-group-in-doc"
+                      data-group-target={group.targetNodeId}
+                      onClick={() => {
+                        if (onOpenGroupInDoc) {
+                          onOpenGroupInDoc(group);
+                          return;
+                        }
+                        openProposalInDoc(leadItem, navigation);
+                      }}
+                    >
+                      {openGroupLabel}
+                    </button>
+                  ) : null}
+                </div>
               </div>
               <div className="ww-inbox-group-rows">
                 {group.items.map((item) => (
@@ -423,6 +654,8 @@ export function ProposalQueue({
                     onSelect={onSelect}
                     {...(onApproveDirectly !== undefined ? { onApproveDirectly } : {})}
                     {...(onQuickDismiss !== undefined ? { onQuickDismiss } : {})}
+                    {...(onKeepBoth !== undefined ? { onKeepBoth } : {})}
+                    {...(onEditCombine !== undefined ? { onEditCombine } : {})}
                     {...(onDraftCombined !== undefined ? { onDraftCombined } : {})}
                   />
                 ))}

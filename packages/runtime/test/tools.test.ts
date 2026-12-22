@@ -10,6 +10,7 @@ import test from "node:test";
 
 import {
   WIKIWIZ_CANONICAL_TOOL_NAMES,
+  WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
   WIKIWIZ_TOOL_PRUNER_THRESHOLD_CHARS,
   assertWithinPrunerBudget,
   createDefaultHostToolDependencies,
@@ -226,6 +227,267 @@ test("wikiwiz_check reports constraints and unlocks the session ledger", async (
     ),
   );
   assert.ok(guarded.value.checklistMarkdown.length > 0);
+});
+
+test("WOS-177: wikiwiz_check supports scopes-only pre-proposal audits and validates inputs", async (t) => {
+  const vault = seedVault(t, {
+    nodes: [
+      ...FIXTURE_NODES,
+      {
+        id: "D022-onboarding-scope",
+        title: "D022: Vault Switcher Lifecycle & Zero-Path Onboarding",
+        type: "decision",
+        status: "ratified-decision",
+        scopes: ["domain:ui-architecture", "surface:dsh-web-gui"],
+        invariants: { onboarding_requires_explicit_storage_mode: true },
+        body: "Explicit two-mode onboarding rules apply across all UI surfaces.",
+      },
+    ] as never,
+  });
+  const definitions = createWikiWizToolDefinitions(dependenciesFor());
+  const tool = toolNamed(definitions, "wikiwiz_check");
+
+  // Tool description directs Pre-Proposal / Pre-Plan / Pre-Ticketing audits.
+  assert.match(tool.description, /BEFORE proposing fixes/u);
+  assert.match(tool.description, /scopes/u);
+
+  // Scopes-only call (no paths required) resolves domain/surface guardrails cleanly.
+  const scopeOnly = await tool.execute(
+    {
+      scopes: ["domain:ui-architecture"],
+      plan_summary: "Audit onboarding UX options before finalizing file paths",
+      workspace_path: vault.dir,
+    },
+    { workspacePath: vault.dir, sessionId: "check-scopes-only" },
+  );
+  assert.equal(scopeOnly.value.status, "review-constraints");
+  assert.deepEqual(scopeOnly.value.checkedPaths, []);
+  assert.deepEqual(scopeOnly.value.resolvedScopes, ["domain:ui-architecture"]);
+  assert.ok(
+    scopeOnly.value.constraints.some(
+      (constraint: WikiWizCheckConstraintItem) => constraint.nodeId === "D022-onboarding-scope",
+    ),
+  );
+  assert.equal(scopeOnly.renderedMarkdown.includes("{"), false);
+
+  // Reject empty paths + missing scopes.
+  await assert.rejects(
+    async () =>
+      tool.execute(
+        { paths: [], plan_summary: "empty", workspace_path: vault.dir },
+        { workspacePath: vault.dir },
+      ),
+    (error: unknown) =>
+      (error as { code?: string; message?: string }).code === "VALIDATION_ERROR" &&
+      /at least 1 entry/u.test((error as { message?: string }).message ?? ""),
+  );
+
+  // Reject malformed scope selectors.
+  await assert.rejects(
+    async () =>
+      tool.execute(
+        { scopes: ["not-a-valid-scope"], plan_summary: "bad scope", workspace_path: vault.dir },
+        { workspacePath: vault.dir },
+      ),
+    (error: unknown) => (error as { code?: string }).code === "VALIDATION_ERROR",
+  );
+});
+
+test("WOS-177: wikiwiz_check progressively compacts a 15-path / 45-constraint fixture <= 8,000 chars with zero silent truncation", async (t) => {
+  const checkedPaths = Array.from(
+    { length: 15 },
+    (_, index) => `packages/pkg-${index + 1}/src/module-${index + 1}.ts`,
+  );
+  const allPathScopes = checkedPaths.map((p) => `path:${p}`);
+
+  const landmineNodes = Array.from({ length: 18 }, (_, index) => ({
+    id: `landmine-trap-${String(index + 1).padStart(2, "0")}`,
+    title: `Landmine ${index + 1}: Subtle Cross-Surface Runtime Trap & Guardrail Requirement`,
+    type: "landmine",
+    status: "active-truth",
+    scopes: [allPathScopes[index % allPathScopes.length]!],
+    body:
+      `Detailed explanation of production trap #${index + 1} that takes roughly one hundred and seventy characters ` +
+      "so the uncompressed checklist blows past the 8,000-character pruner ceiling immediately.",
+  }));
+
+  const decisionIds = [
+    ...Array.from({ length: 11 }, (_, i) => `D${String(i + 7).padStart(3, "0")}-decision-${i + 7}`),
+    "D018-decoupled-storage-background-sync-and-undo",
+    "D019-tiered-inbox-ratification-and-auto-approvals",
+    "D020-readable-inbox-and-inline-drafts",
+    "D021-directional-vault-connections-and-clean-local-views",
+    "D022-vault-switcher-lifecycle-and-zero-path-onboarding",
+    "D023-harness-native-background-ai-and-sweeper-architecture",
+    "D024-unified-settings-and-reworked-help-menu",
+  ];
+  const decisionNodes = decisionIds.map((id, index) => ({
+    id,
+    title: `${id.slice(0, 4)}: Ratified Architecture, Governance & UI Ergonomics Ruling #${index + 1}`,
+    type: "decision",
+    status: "ratified-decision",
+    scopes: [allPathScopes[index % allPathScopes.length]!],
+    invariants: {
+      invariant_alpha_flag: true,
+      invariant_beta_mode: "strict|balanced|hands-off",
+      invariant_gamma_limit_ms: 7000,
+      invariant_delta_policy: "zero-silent-overrides",
+    },
+    ...(id === "D018-decoupled-storage-background-sync-and-undo"
+      ? { links: { supersedes: ["D002-superseded-legacy-sync"] } }
+      : id === "D020-readable-inbox-and-inline-drafts"
+        ? { links: { supersedes: ["D004-superseded-two-pane-inbox"] } }
+        : {}),
+    body:
+      `Comprehensive architectural rationale for ${id} describing multiple cross-cutting invariants across DSH, ` +
+      "Antigravity MCP Apps, and VS Code so uncompressed rendering exceeds 20,000 characters.",
+  }));
+
+  const killedAndSpecNodes = [
+    ...Array.from({ length: 4 }, (_, index) => ({
+      id: `killed-approach-${index + 1}`,
+      title: `Killed Approach ${index + 1}: Rejected Design Pattern That Must Not Be Revived`,
+      type: "killed-approach",
+      status: "active-truth",
+      scopes: [allPathScopes[index % allPathScopes.length]!],
+      body: `Previously attempted approach #${index + 1} was rejected after live dogfooding failures.`,
+    })),
+    ...Array.from({ length: 5 }, (_, index) => ({
+      id: `spec-contract-${index + 1}`,
+      title: `Spec ${index + 1}: Behavioral Contract & Ergonomics Matrix`,
+      type: "spec",
+      status: "active-truth",
+      scopes: [allPathScopes[(index + 4) % allPathScopes.length]!],
+      body: `Locked behavioral specification #${index + 1} covering runtime and UI invariants.`,
+    })),
+  ];
+
+  // 18 landmines + 18 ratified decisions (incl. D018..D024) + 4 killed-approaches + 5 specs = 45 constraints.
+  const expectedConstraintIds = [
+    ...landmineNodes.map((n) => n.id),
+    ...decisionNodes.map((n) => n.id),
+    ...killedAndSpecNodes.map((n) => n.id),
+  ];
+  assert.equal(expectedConstraintIds.length, 45);
+
+  const relatedDocNodes = [
+    {
+      id: "home",
+      title: "WikiWiz Project Home",
+      type: "playbook",
+      status: "active-truth",
+      scopes: [allPathScopes[0]!],
+      body: "Top-level canonical project story.",
+    },
+    {
+      id: "arch-federated-context-and-execution-seam",
+      title: "Architecture: Federated Context & Execution Seam",
+      type: "architecture",
+      status: "active-truth",
+      scopes: [allPathScopes[1]!],
+      body: "Federated context architecture.",
+    },
+    {
+      id: "playbook-sprint-teamwork-prompts",
+      title: "Playbook: Sprint Teamwork Prompts",
+      type: "playbook",
+      status: "active-truth",
+      scopes: [allPathScopes[2]!],
+      body: "Multi-agent sprint coordination rules.",
+    },
+    {
+      id: "principles-human-interface-and-ux-craft",
+      title: "Principles: Human Interface & UX Craft",
+      type: "principle",
+      status: "active-truth",
+      scopes: [allPathScopes[3]!],
+      body: "Calm reading ergonomics and zero jargon.",
+    },
+  ];
+
+  const tombstoneNodes = [
+    {
+      id: "D002-superseded-legacy-sync",
+      title: "Legacy Sync Ruling (Superseded)",
+      type: "decision",
+      status: "superseded",
+      scopes: [allPathScopes[0]!],
+      body: "Superseded by D018.",
+    },
+    {
+      id: "D004-superseded-two-pane-inbox",
+      title: "Legacy Two-Pane Inbox (Superseded)",
+      type: "decision",
+      status: "superseded",
+      scopes: [allPathScopes[1]!],
+      body: "Superseded by D020.",
+    },
+  ];
+
+  const vault = seedVault(t, {
+    nodes: [
+      ...landmineNodes,
+      ...decisionNodes,
+      ...killedAndSpecNodes,
+      ...relatedDocNodes,
+      ...tombstoneNodes,
+    ] as never,
+  });
+
+  const definitions = createWikiWizToolDefinitions(dependenciesFor());
+  const tool = toolNamed(definitions, "wikiwiz_check");
+  const result = await tool.execute(
+    {
+      paths: checkedPaths,
+      plan_summary: "Audit all 15 packages before Sprint 17 multi-surface refactor",
+      workspace_path: vault.dir,
+    },
+    { workspacePath: vault.dir, sessionId: "check-45-compaction" },
+  );
+
+  assert.equal(result.value.status, "review-constraints");
+  assert.equal(result.value.constraints.length, 45);
+  assert.ok((result.value.relatedDocs?.length ?? 0) >= 4);
+  assert.equal(result.value.tombstones.length, 2);
+
+  const markdown = result.value.checklistMarkdown;
+  assert.ok(
+    markdown.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
+    `Expected compacted checklist <= ${WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS} chars, got ${markdown.length}`,
+  );
+  assertWithinPrunerBudget(markdown, "wikiwiz_check 45-constraint render");
+  assert.equal(
+    markdown.includes("WikiWiz truncated output"),
+    false,
+    "progressive compaction must fit all 45 constraints + relatedDocs + tombstones without hard truncation",
+  );
+  assert.equal(
+    /\{"[a-zA-Z]+":/u.test(markdown),
+    false,
+    "wikiwiz_check checklist must never emit raw JSON object literals",
+  );
+
+  // Every single one of the 45 constraint IDs — including D018..D024 — must survive compaction.
+  for (const id of expectedConstraintIds) {
+    assert.ok(markdown.includes(`\`${id}\``), `missing constraint ID in checklist: ${id}`);
+  }
+  for (const dCode of ["D018", "D019", "D020", "D021", "D022", "D023", "D024"]) {
+    assert.ok(markdown.includes(dCode), `missing ${dCode} in compacted checklist`);
+  }
+
+  // `relatedDocs` section and all related doc IDs must survive compaction.
+  assert.ok(
+    markdown.includes("## Related canonical docs to keep in sync"),
+    "missing relatedDocs heading",
+  );
+  for (const doc of relatedDocNodes) {
+    assert.ok(markdown.includes(`\`${doc.id}\``), `missing relatedDoc ID in checklist: ${doc.id}`);
+  }
+
+  // `tombstones` section and all tombstones must survive compaction.
+  assert.ok(markdown.includes("Superseded guidance (never revive):"), "missing tombstones heading");
+  assert.ok(markdown.includes("TOMBSTONE: D002-superseded-legacy-sync is superseded by D018-decoupled-storage-background-sync-and-undo"));
+  assert.ok(markdown.includes("TOMBSTONE: D004-superseded-two-pane-inbox is superseded by D020-readable-inbox-and-inline-drafts"));
 });
 
 test("wikiwiz_capture saves an autonomous note and coalesces a near-duplicate (D010)", async (t) => {

@@ -903,6 +903,7 @@ function mountFiber(
       : root.document.createElement(type as string);
     fiber.dom = dom;
     applyHostProps(dom, vnode.props as Props, null, type as string);
+    fiberProps.set(fiber, vnode.props as Props);
     attachHostRef(fiber, vnode);
     registerDelegatedHandlers(root, dom, vnode.props as Props);
     const children = flattenVNodeChildren((vnode.props as Props).children).map((child) =>

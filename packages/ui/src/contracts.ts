@@ -81,6 +81,8 @@ import type {
   ProposalHumanBrief,
   ProposalReviewParams,
   ProposalReviewResult,
+  ProposalsGetRevisionParams,
+  ProposalsGetRevisionResult,
   ProposalsListParams,
   ProposalsListResult,
   ProposalSubmitParams,
@@ -266,6 +268,12 @@ export interface WikiWizRpcClient {
     params?: ProposalsListParams,
     options?: WikiWizRpcCallOptions,
   ): Promise<ProposalsListResult>;
+
+  /** Lightweight local staging revision probe for live Inbox auto-refresh (`D005`, `D019`, Sprint 17). */
+  getProposalsRevision?(
+    params?: ProposalsGetRevisionParams,
+    options?: WikiWizRpcCallOptions,
+  ): Promise<ProposalsGetRevisionResult>;
 
   submitProposal(
     params: ProposalSubmitParams,
@@ -649,6 +657,10 @@ export interface WikiWebShellHostAdapter {
   readonly updateChannel?: UpdateCheckHostChannel;
   /** Optional host capability override for coding-agent handoff (`D020`, `WOS-156` / `WOS-159`). */
   readonly supportsCodingAgentHandoff?: boolean;
+  /** Optional Plane A coding-agent handoff delivery mode (`D023` §1, `WOS-182`). */
+  readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
+  /** Optional host push subscription fired when `.wikiwiz/staging.sqlite` changes (VS Code / DSH file watcher, Sprint 17). */
+  readonly subscribeInboxChanges?: (listener: () => void) => () => void;
 }
 
 /**

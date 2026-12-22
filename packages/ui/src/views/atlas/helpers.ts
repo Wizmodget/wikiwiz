@@ -36,7 +36,7 @@ import {
   groupScopesForHumans,
   resolveNodeNavTitle,
   snapExcerptToCompleteSentences,
-  spineChapterForNodeType,
+  spineChapterForNode,
   stripMarkdownInlineFormatting,
   WIKIWIZ_SPINE_CHAPTERS,
   type WikiWizChapterMeta,
@@ -198,7 +198,7 @@ export function groupCatalogBySpineChapter(
 ): readonly GroupedChapterBucket[] {
   const map = new Map<WikiWizSpineChapterId, NodeCatalogItem[]>();
   for (const item of items) {
-    const chapterId = spineChapterForNodeType(item.type);
+    const chapterId = spineChapterForNode(item);
     const list = map.get(chapterId);
     if (list) {
       list.push(item);

@@ -865,3 +865,74 @@ test("WOS-109: normalizeExternalPreToolPayload covers Windsurf, Cline, VS Code C
   assert.equal(kiroShell?.category, "shell-command");
   assert.equal(kiroShell?.gitAction, "git commit");
 });
+
+test("WOS-177: PreToolUse stays zero-friction on read/discovery/unrelated MCP calls and accepts scope-only wikiwiz_check coverage", (t) => {
+  const vault = seedVault(t, {
+    workspaceId: "wos177-pretooluse-scope",
+    nodes: [
+      {
+        id: "landmine-wos177-runtime",
+        title: "Runtime guardrail",
+        type: "landmine",
+        scopes: ["path:packages/runtime/**"],
+      },
+      {
+        id: "arch-federated-context-and-execution-seam",
+        title: "Two-Horizon seam",
+        type: "architecture",
+        scopes: ["domain:wizos"],
+      },
+    ],
+  });
+
+  const ledger = new SessionGuardrailLedger();
+  // Read-only discovery tools and unrelated MCP servers pass with zero friction (`D008`/`D013`).
+  for (const rawPayload of [
+    { tool_name: "read_file", tool_input: { Path: "packages/runtime/src/prompts.ts" }, cwd: vault.dir },
+    { tool_name: "grep_search", tool_input: { Query: "wikiwiz_check" }, cwd: vault.dir },
+    { tool_name: "mcp__cloudflare__docs", tool_input: { query: "workers" }, cwd: vault.dir },
+    { tool_name: "mcp__linear__list_issues", tool_input: { team: "WizOS" }, cwd: vault.dir },
+  ]) {
+    const normalized = normalizeExternalPreToolPayload(rawPayload, {
+      sessionId: "wos177-readonly-sess",
+      workspacePath: vault.dir,
+    });
+    assert.ok(normalized !== null);
+    assert.equal(normalized.category, "other");
+    const decision = evaluatePreToolGuardrail(normalized, { ledger });
+    assert.equal(decision.kind, "allow");
+  }
+
+  // A pre-proposal scope-only `wikiwiz_check` (no `paths`, only `scopes`) records coverage on the
+  // ledger and replays cleanly from session events so subsequent edits in that scope pass once.
+  const scopeLedger = new SessionGuardrailLedger();
+  const replayed = scopeLedger.hydrateFromEvents("session:scope-only-replay", [
+    {
+      type: "tool/call",
+      seq: 1,
+      data: {
+        callId: "scope-check-1",
+        name: "wikiwiz_check",
+        arguments: {
+          scopes: ["path:packages/runtime/**"],
+          plan_summary: "Pre-proposal audit of runtime contracts",
+        },
+      },
+    },
+    {
+      type: "tool/result",
+      seq: 2,
+      data: { message: { toolCallId: "scope-check-1", isError: false } },
+    },
+  ]);
+  assert.equal(replayed.replayedInspections, 1);
+  assert.equal(
+    evaluatePreToolGuardrail(
+      fileMutation(vault.dir, "packages/runtime/src/contracts.ts", {
+        sessionId: "scope-only-replay",
+      }),
+      { ledger: scopeLedger },
+    ).kind,
+    "allow",
+  );
+});

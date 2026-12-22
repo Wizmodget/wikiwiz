@@ -65,7 +65,9 @@ describe("Sprint 4 Contracts, Tool Schemas, Diff Thresholds & Host Prompts (`D00
     assert.equal(searchSchema.additionalProperties, false);
 
     const checkSchema = compileAuthorParameterMap(WIKIWIZ_CHECK_TOOL_PARAMETERS);
-    assert.deepEqual(checkSchema.required, ["paths", "plan_summary"]);
+    assert.deepEqual(checkSchema.required, ["plan_summary"]);
+    assert.ok(checkSchema.properties?.paths);
+    assert.ok(checkSchema.properties?.scopes);
     assert.equal(checkSchema.additionalProperties, false);
 
     const captureSchema = compileAuthorParameterMap(WIKIWIZ_CAPTURE_TOOL_PARAMETERS);
@@ -106,7 +108,7 @@ describe("Sprint 4 Contracts, Tool Schemas, Diff Thresholds & Host Prompts (`D00
         sourceRef: "refs/heads/main",
         commitSha: "675111b",
         status: "clear",
-        checkedPaths: args.paths,
+        checkedPaths: args.paths ?? [],
         resolvedScopes: [],
         constraints: [],
         tombstones: [],

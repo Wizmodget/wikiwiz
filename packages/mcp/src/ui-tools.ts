@@ -230,11 +230,31 @@ function executeOpenTool(
   };
 }
 
+function summarizeUiRpcResponseText(
+  method: string,
+  response: WikiWizRpcResponse,
+): string {
+  if (response.ok) {
+    return "ok";
+  }
+  const code = response.error?.code ?? "INTERNAL_ERROR";
+  const rawMessage = response.error?.message ?? `RPC "${method}" failed`;
+  const compactMessage =
+    rawMessage.length > 240 ? `${rawMessage.slice(0, 237)}...` : rawMessage;
+  return `error (${code}): ${compactMessage}`;
+}
+
+export interface ResolveZeroWorkspaceOutcome {
+  readonly zeroWorkspace: boolean;
+  readonly fallbackWorkspacePath?: string;
+}
+
 async function executeUiRpcTool(
   toolName: typeof WIKIWIZ_MCP_UI_QUERY_TOOL_NAME | typeof WIKIWIZ_MCP_UI_MUTATE_TOOL_NAME,
   args: Readonly<Record<string, unknown>>,
   getService: () => WikiWizHostService,
   signal: AbortSignal,
+  resolveZeroWorkspace?: () => Promise<ResolveZeroWorkspaceOutcome>,
 ): Promise<McpCallToolResult> {
   const unexpectedKeys = Object.keys(args)
     .filter((key) => !UI_RPC_ALLOWED_TOP_LEVEL_KEY_SET.has(key))
@@ -273,7 +293,7 @@ async function executeUiRpcTool(
       },
     };
     return {
-      content: [{ type: "text", text: JSON.stringify(unknownResponse) }],
+      content: [{ type: "text", text: summarizeUiRpcResponseText(methodName, unknownResponse) }],
       structuredContent: { response: unknownResponse as unknown as Readonly<Record<string, unknown>> },
     };
   }
@@ -290,7 +310,7 @@ async function executeUiRpcTool(
       },
     };
     return {
-      content: [{ type: "text", text: JSON.stringify(mismatchResponse) }],
+      content: [{ type: "text", text: summarizeUiRpcResponseText(method, mismatchResponse) }],
       structuredContent: { response: mismatchResponse as unknown as Readonly<Record<string, unknown>> },
     };
   }
@@ -312,7 +332,44 @@ async function executeUiRpcTool(
       },
     );
   }
-  const rpcParams = (rawParams ?? {}) as never;
+  let effectiveParams: Readonly<Record<string, unknown>> = rawParams ?? {};
+  if (method === "workspace.status" && resolveZeroWorkspace !== undefined) {
+    const explicitWp =
+      typeof effectiveParams["workspacePath"] === "string"
+        ? effectiveParams["workspacePath"].trim()
+        : "";
+    if (explicitWp.length === 0) {
+      const outcome = await resolveZeroWorkspace();
+      if (outcome.zeroWorkspace) {
+        const zeroWorkspaceResponse: WikiWizRpcResponse = {
+          id: requestId,
+          ok: true,
+          result: {
+            activeScopeMode: "workspace",
+            currentWorkspace: null,
+            availableWorkspaces: [],
+            initialized: false,
+            noWorkspace: true,
+          } as never,
+        };
+        return {
+          content: [
+            { type: "text", text: summarizeUiRpcResponseText(method, zeroWorkspaceResponse) },
+          ],
+          structuredContent: {
+            response: zeroWorkspaceResponse as unknown as Readonly<Record<string, unknown>>,
+          },
+        };
+      }
+      if (outcome.fallbackWorkspacePath !== undefined) {
+        effectiveParams = {
+          ...effectiveParams,
+          workspacePath: outcome.fallbackWorkspacePath,
+        };
+      }
+    }
+  }
+  const rpcParams = effectiveParams as never;
 
   let response: WikiWizRpcResponse;
   const maybeSecret =
@@ -347,11 +404,12 @@ async function executeUiRpcTool(
     };
   }
 
-  // Note: `wikiwiz_ui_query` / `wikiwiz_ui_mutate` are app-only (`visibility: ["app"]`) and carry
-  // full untruncated `WikiWizRpcResponse` payloads (e.g. L2 Markdown or graph nodes), never clipped
-  // to the model-facing 8,000-char pruner budget.
+  // Note: `wikiwiz_ui_query` / `wikiwiz_ui_mutate` are app-only (`visibility: ["app"]`).
+  // `structuredContent.response` carries the full untruncated `WikiWizRpcResponse` payload,
+  // while `content[0].text` emits a compact MCP-compliant summary stub to avoid duplicating
+  // multi-hundred-KB JSON payloads over the bridge.
   return {
-    content: [{ type: "text", text: JSON.stringify(response) }],
+    content: [{ type: "text", text: summarizeUiRpcResponseText(method, response) }],
     structuredContent: { response: response as unknown as Readonly<Record<string, unknown>> },
   };
 }
@@ -362,6 +420,7 @@ export async function callMcpUiTool(input: {
   readonly defaultWorkspacePath: string | null;
   readonly getService: () => WikiWizHostService;
   readonly signal: AbortSignal;
+  readonly resolveZeroWorkspace?: (() => Promise<ResolveZeroWorkspaceOutcome>) | undefined;
 }): Promise<McpCallToolResult> {
   if (input.rawArguments !== undefined && !isPlainObject(input.rawArguments)) {
     throw invalidParams(`"arguments" must be an object when present`, { name: input.name });
@@ -371,5 +430,11 @@ export async function callMcpUiTool(input: {
   if (input.name === WIKIWIZ_MCP_OPEN_TOOL_NAME) {
     return executeOpenTool(args, input.defaultWorkspacePath);
   }
-  return executeUiRpcTool(input.name, args, input.getService, input.signal);
+  return executeUiRpcTool(
+    input.name,
+    args,
+    input.getService,
+    input.signal,
+    input.resolveZeroWorkspace,
+  );
 }

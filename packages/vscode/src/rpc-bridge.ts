@@ -39,6 +39,8 @@ import {
   unimplemented,
 } from "@wikiwiz/runtime";
 import type {
+  AiHandoffActionParams,
+  AiHandoffDispatcher,
   BuiltLlmPrompt,
   DiscoveredOpenFolderCandidate,
   HostSecretStorageAdapter,
@@ -53,6 +55,7 @@ import type {
 
 import {
   VSCODE_RPC_WORKER_FLAG,
+  VSCODE_RPC_WORKER_HANDOFF_FLAG,
   VSCODE_RPC_WORKER_HOST_BRIDGE_FLAG,
   VSCODE_RPC_WORKER_HOST_LABEL_FLAG,
   VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG,
@@ -112,6 +115,7 @@ export interface CreateStdioHostServiceProxyOptions {
   ) => Promise<string | null> | string | null;
   readonly supportsNativePicker?: boolean;
   readonly hostLabel?: string;
+  readonly dispatchHandoff?: AiHandoffDispatcher;
   readonly shutdownGraceMs?: number;
 }
 
@@ -532,6 +536,17 @@ export function createStdioHostServiceProxy(
         reply({ ok: true, result: models });
         return;
       }
+      if (op === "ai.dispatchHandoff") {
+        const input = args["input"] as
+          | (AiHandoffActionParams & { readonly copyablePrompt: string })
+          | undefined;
+        const result =
+          options.dispatchHandoff && input
+            ? await options.dispatchHandoff(input)
+            : null;
+        reply({ ok: true, result });
+        return;
+      }
       reply({ ok: false, error: `Unsupported host callback op: ${op}` });
     } catch (error) {
       reply({ ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -624,7 +639,8 @@ export function createStdioHostServiceProxy(
       options.secretStorage !== undefined ||
       options.openFolders !== undefined ||
       options.pickFolder !== undefined ||
-      options.llm !== undefined
+      options.llm !== undefined ||
+      options.dispatchHandoff !== undefined
     ) {
       workerArgs.push(VSCODE_RPC_WORKER_HOST_BRIDGE_FLAG);
     }
@@ -642,6 +658,9 @@ export function createStdioHostServiceProxy(
       if (options.llm.isAvailable()) {
         workerArgs.push(VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG);
       }
+    }
+    if (options.dispatchHandoff !== undefined) {
+      workerArgs.push(VSCODE_RPC_WORKER_HANDOFF_FLAG);
     }
 
     const spawned = spawn(options.nodeBin, workerArgs, {

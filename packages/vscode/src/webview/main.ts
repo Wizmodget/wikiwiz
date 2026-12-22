@@ -46,6 +46,7 @@ import type {
 
 /** Default per-request ceiling before the shell surfaces a calm "host did not answer" state. */
 export const WIKIWIZ_WEBVIEW_RPC_TIMEOUT_MS = 30_000;
+const WIKIWIZ_INBOX_CHANGED_MESSAGE_TYPE = "ww:inbox-changed" as const;
 
 /** The slice of `acquireVsCodeApi()` this bundle uses (`WOS-86` ambient declaration). */
 export interface VsCodeWebviewApi {
@@ -152,11 +153,14 @@ export function mountWikiWizWebview(
   const bridge = createCodeOssWebviewBridge(api, eventTarget);
   const surface = readSurface(documentRef);
   let colorScheme = readColorScheme(documentRef);
+  const inboxListeners = new Set<() => void>();
 
   const host: WikiWebShellHostAdapter = {
     surface,
     colorScheme,
     updateChannel: "vscode",
+    supportsCodingAgentHandoff: true,
+    codingAgentHandoffMode: "direct-chat",
     ...(typeof navigator !== "undefined" && typeof navigator.language === "string"
       ? { locale: navigator.language }
       : {}),
@@ -171,6 +175,12 @@ export function mountWikiWizWebview(
         ...(target !== undefined ? { focusTarget: target } : {}),
       } satisfies WikiWizWebviewToExtensionMessage);
     },
+    subscribeInboxChanges(listener: () => void): () => void {
+      inboxListeners.add(listener);
+      return () => {
+        inboxListeners.delete(listener);
+      };
+    },
   };
 
   const handle = mountStandaloneWikiWeb(root, {
@@ -184,6 +194,16 @@ export function mountWikiWizWebview(
   removeBootPlaceholder(documentRef);
 
   bridge.subscribe((message: unknown) => {
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      (message as { readonly type?: unknown }).type === WIKIWIZ_INBOX_CHANGED_MESSAGE_TYPE
+    ) {
+      for (const listener of [...inboxListeners]) {
+        listener();
+      }
+      return;
+    }
     if (
       typeof message === "object" &&
       message !== null &&
@@ -253,6 +273,7 @@ export function mountWikiWizWebview(
       api.postMessage(message);
     },
     dispose(): void {
+      inboxListeners.clear();
       handle.unmount();
     },
   };

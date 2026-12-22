@@ -190,23 +190,137 @@ export const INBOX_VIEW_CSS = `
 
 .ww-inbox-stale-notice {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   margin: 4px 0 0;
   padding: 10px 12px;
-  border-radius: var(--ww-radius-panel, 14px);
+  border-radius: var(--ww-radius-control, 10px);
   border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 26%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 6.5%, var(--dsw-alias-bg-layer-1));
-  font-size: 12px;
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1));
+  font-size: 12.5px;
   color: var(--dsw-alias-label-primary);
 }
 
-.ww-inbox-stale-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
+.ww-overlap-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--ww-radius-control, 10px);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 28%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1));
+}
+
+.ww-overlap-notice-title {
+  font-size: 13px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.ww-overlap-notice-body {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-overlap-section-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.ww-overlap-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--ww-accent);
+  cursor: pointer;
+}
+
+.ww-overlap-link-btn:hover {
+  text-decoration: underline;
+}
+
+.ww-overlap-ready-note {
+  padding: 6px 8px;
+  border-radius: var(--ww-radius-chip, 6px);
+  background: var(--dsw-alias-bg-base);
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-overlap-keepboth-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ww-radius-control, 10px);
+  border: 1px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.ww-overlap-keepboth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-overlap-keepboth-body {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ww-accent-subtle);
+  font-size: 13px;
+}
+
+.ww-overlap-keepboth-label {
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.ww-inbox-meta-sep {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.ww-inbox-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
-  background: var(--dsw-alias-state-warn-primary);
+}
+
+.ww-inline-hunk-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ww-soft-border, var(--dsw-alias-border-l3));
+}
+
+.ww-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-btn-ghost:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
 }
 
 .ww-inbox-cards {
@@ -279,13 +393,88 @@ export const INBOX_VIEW_CSS = `
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ww-soft-border, var(--dsw-alias-border-l3));
+}
+
+.ww-overlap-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ww-overlap-actions-primary,
+.ww-overlap-actions-secondary {
+  display: contents;
+}
+
+.ww-overlap-dismiss-btn {
+  margin-inline-start: auto;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-overlap-actions[data-overlap-has-ai="true"] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-overlap-actions[data-overlap-has-ai="true"] .ww-overlap-actions-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-overlap-actions[data-overlap-has-ai="true"] .ww-overlap-actions-primary .ww-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ww-shell[data-ww-compact="true"] .ww-overlap-actions[data-overlap-has-ai="true"] .ww-overlap-actions-secondary {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+@media (max-width: 520px) {
+  .ww-overlap-actions[data-overlap-has-ai="true"] {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+  }
+
+  .ww-overlap-actions[data-overlap-has-ai="true"] .ww-overlap-actions-primary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .ww-overlap-actions[data-overlap-has-ai="true"] .ww-overlap-actions-primary .ww-btn {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .ww-overlap-actions[data-overlap-has-ai="true"] .ww-overlap-actions-secondary {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
 }
 
 .ww-inbox-card-btn {
   height: 26px;
-  padding: 0 9px;
-  font-size: 11.5px;
+  padding: 0 8px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
@@ -463,6 +652,11 @@ export const INBOX_VIEW_CSS = `
 
 .ww-inbox-status-superseded {
   color: var(--dsw-alias-label-tertiary);
+}
+
+.ww-inbox-card-shell[data-inbox-proposal-undone="true"] .ww-inbox-card-title,
+.ww-inbox-group-row[data-inbox-proposal-undone="true"] .ww-inbox-card-title {
+  color: var(--dsw-alias-label-secondary);
 }
 
 /* ========================================================================== */
@@ -1402,29 +1596,29 @@ export const INBOX_VIEW_CSS = `
   align-items: center;
   flex-shrink: 0;
   white-space: nowrap;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  padding: 0;
+  border-radius: 0;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.35;
 }
 
 .ww-reason-pill-info {
   color: var(--ww-accent);
-  background: color-mix(in srgb, var(--ww-accent) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ww-accent) 22%, transparent);
+  background: transparent;
+  border: none;
 }
 
 .ww-reason-pill-warn {
   color: var(--dsw-alias-state-warn-primary);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 24%, transparent);
+  background: transparent;
+  border: none;
 }
 
 .ww-reason-pill-danger {
   color: var(--dsw-alias-state-error-primary);
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 24%, transparent);
+  background: transparent;
+  border: none;
 }
 
 .ww-read-brief-v2 {
@@ -1743,9 +1937,28 @@ export const INBOX_VIEW_CSS = `
 .ww-recent-row-head {
   display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 10px;
+}
+
+.ww-recent-meta {
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+
+.ww-recent-origin-text {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-recent-footer {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ww-soft-border, var(--dsw-alias-border-l3));
 }
 
 .ww-recent-row-title-group {
@@ -1774,8 +1987,7 @@ export const INBOX_VIEW_CSS = `
   text-decoration: underline;
 }
 
-.ww-recent-origin-pill,
-.ww-recent-undone-badge {
+.ww-recent-origin-pill {
   display: inline-flex;
   align-items: center;
   padding: 1px 8px;
@@ -1789,7 +2001,8 @@ export const INBOX_VIEW_CSS = `
 
 .ww-recent-undone-badge {
   color: var(--dsw-alias-state-warn-primary);
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 26%, transparent);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .ww-recent-time {
@@ -1820,8 +2033,12 @@ export const INBOX_VIEW_CSS = `
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+  font-size: 12.5px;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -1855,18 +2072,8 @@ export const INBOX_VIEW_CSS = `
 .ww-inline-hunk-stale-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   margin-top: 8px;
-}
-
-.ww-inbox-stale-notice {
-  margin: 0 0 8px;
-  padding: 6px 10px;
-  font-size: 12px;
-  color: var(--dsw-alias-label-secondary);
-  background: var(--dsw-alias-bg-layer-1);
-  border: 1px solid var(--ww-accent-border);
-  border-radius: var(--ww-radius-control, 10px);
 }
 
 @media (max-width: 960px) {

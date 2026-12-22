@@ -231,6 +231,116 @@ describe("AtlasEditorPane mounts the Markdown-Backed WYSIWYG editor (`D006`)", (
     mounted.unmount();
   });
 
+  it("collapses properties by default behind a 1-line summary strip and expands all fields in one unified drawer (WOS-198)", async () => {
+    const { mounted } = await mountEditorFor(
+      makeDecisionNode({
+        type: "spec",
+        status: "active-truth",
+        topic: "API Core",
+        scopes: ["domain:orbit", "path:src/**"],
+        rawMarkdown: DECISION_RAW_MARKDOWN.replace(
+          "status: ratified-decision",
+          "status: active-truth\ntopic: API Core",
+        ),
+      }),
+      makeStagedResult(),
+    );
+
+    const toggle = mounted.findByAttr("data-wysiwyg-properties-toggle", "true");
+    assert.ok(toggle, "expected Edit properties toggle");
+    assert.equal(toggle.props["aria-expanded"], "false");
+    assert.match(mounted.textContent(toggle), /Edit properties/);
+
+    const summary = mounted.findByAttr("data-wysiwyg-properties-summary", "true");
+    assert.ok(summary, "expected 1-line metadata summary strip");
+    assert.match(mounted.textContent(summary), /Specification · Active truth · API Core · 2 scopes/);
+
+    const drawerClosed = mounted.findByAttr("data-wysiwyg-properties-drawer", "closed");
+    assert.ok(drawerClosed, "expected properties drawer to start collapsed");
+    assert.equal(drawerClosed.props.hidden, true);
+
+    // No duplicate status pill in editor header and no mismatched "Working notes save directly..." copy.
+    const header = mounted.find((el) => el.props.className === "ww-atlas-editor-head");
+    assert.ok(header);
+    assert.equal(mounted.textContent(header).includes("Active truth"), false);
+    assert.equal(
+      mounted.textContent(mounted.findByAttr("data-atlas-editor", "true")).includes("Working notes save directly"),
+      false,
+    );
+
+    // Rationale input lives inside the save footer alongside the primary save CTA.
+    const footer = mounted.find((el) => el.props.className === "ww-atlas-editor-footer");
+    assert.ok(footer);
+    assert.ok(
+      mounted.findByAttr("data-atlas-editor-field", "rationale"),
+      "expected rationale input inside the save footer",
+    );
+    const footerChildren = JSON.stringify(footer);
+    assert.match(footerChildren, /"data-atlas-editor-field":"rationale"/);
+    assert.match(footerChildren, /"data-atlas-save":"default"/);
+
+    // Expand the unified drawer: all metadata + identity fields are inside one drawer.
+    toggle.props.onClick();
+    await settle(mounted);
+    assert.equal(
+      mounted.findByAttr("data-wysiwyg-properties-toggle", "true")?.props["aria-expanded"],
+      "true",
+    );
+    const drawerOpen = mounted.findByAttr("data-wysiwyg-properties-drawer", "open");
+    assert.ok(drawerOpen, "expected properties drawer to open after click");
+    assert.equal(drawerOpen.props.hidden, false);
+    const drawerJson = JSON.stringify(drawerOpen);
+    for (const marker of [
+      "candidateNodeType",
+      "candidateEpistemicStatus",
+      "delivery",
+      "topic",
+      "navTitle",
+      "scopes",
+      "nodeId",
+      "targetRelativePath",
+    ]) {
+      assert.match(drawerJson, new RegExp(marker), `expected ${marker} inside unified drawer`);
+    }
+
+    // Zero native <select> elements anywhere in the editor.
+    assert.equal(mounted.find((el) => el.type === "select"), null);
+
+    // Clicking again collapses it back down.
+    mounted.findByAttr("data-wysiwyg-properties-toggle", "true")?.props.onClick();
+    await settle(mounted);
+    assert.equal(
+      mounted.findByAttr("data-wysiwyg-properties-drawer", "closed")?.props.hidden,
+      true,
+    );
+
+    mounted.unmount();
+  });
+
+  it("auto-expands the properties drawer when validation fails on missing Document ID (WOS-198)", async () => {
+    const node = makeWikiNode({ id: "note-atlas", type: "note", status: "exploratory" });
+    const { mock, mounted } = await mountEditorFor(node, makeSavedDirectResult(node));
+
+    assert.equal(
+      mounted.findByAttr("data-wysiwyg-properties-drawer", "closed")?.props.hidden,
+      true,
+    );
+
+    mounted
+      .findByAttr("data-atlas-editor-field", "nodeId")
+      ?.props.onChange({ currentTarget: { value: "   " } });
+    await save(mounted);
+
+    assert.equal(mock.calls.saveAtlasNode.length, 0);
+    assert.ok(mounted.findByAttr("data-atlas-alert", "save"));
+    assert.equal(
+      mounted.findByAttr("data-wysiwyg-properties-drawer", "open")?.props.hidden,
+      false,
+    );
+
+    mounted.unmount();
+  });
+
   it("reveals the raw Markdown source only through the secondary toggle", async () => {
     const { mounted } = await mountEditorFor(makeDecisionNode(), makeStagedResult());
 

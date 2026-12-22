@@ -197,7 +197,7 @@ export const WIKIWIZ_SPINE_CHAPTERS: readonly WikiWizChapterMeta<WikiWizSpineCha
   {
     id: "why-we-build",
     title: "Foundations",
-    subtitle: "Mission, principles, user problems, evidence, and metrics",
+    subtitle: "Mission, principles, user problems, evidence, metrics, and shipped bets",
     types: ["vision", "principle", "persona", "problem", "evidence", "metric"],
   },
   {
@@ -221,7 +221,7 @@ export const WIKIWIZ_SPINE_CHAPTERS: readonly WikiWizChapterMeta<WikiWizSpineCha
   {
     id: "future-direction",
     title: "Future direction",
-    subtitle: "Planned initiatives and strategic bets",
+    subtitle: "Planned and in-progress strategic bets",
     types: ["strategic-bet"],
     hideWhenEmpty: true,
   },
@@ -241,6 +241,43 @@ export function spineChapterForNodeType(type: NodeType): WikiWizSpineChapterId {
     }
   }
   return "working-notes";
+}
+
+export interface SpineChapterNodeInput {
+  readonly type: NodeType;
+  readonly delivery?: DeliveryState;
+  readonly status?: EpistemicStatus;
+  readonly relativePath?: string;
+}
+
+/**
+ * Resolves the reading-priority spine chapter for a catalog item (`WOS-193` Theme 11).
+ *
+ * - `exploratory` documents stored under `wiki/notes/` stay in `working-notes`.
+ * - `strategic-bet` documents with `delivery === "shipped"` graduate into `Foundations`
+ *   (`why-we-build`, matching `WIKIWIZ_FLOW_COLUMNS`), while `retired` bets step out of
+ *   `Future direction` into `working-notes`. Only active forward-looking bets (`planned`,
+ *   `in-progress`, or unset) remain in `Future direction` so the chapter hides automatically
+ *   (`hideWhenEmpty: true`) when no active bets remain.
+ * - All other node types resolve through `spineChapterForNodeType(node.type)`.
+ */
+export function spineChapterForNode(node: SpineChapterNodeInput): WikiWizSpineChapterId {
+  if (node.status === "exploratory" && typeof node.relativePath === "string") {
+    const normalizedRelPath = node.relativePath.replace(/\\/gu, "/");
+    if (normalizedRelPath.startsWith("wiki/notes/")) {
+      return "working-notes";
+    }
+  }
+  if (node.type === "strategic-bet") {
+    if (node.delivery === "shipped") {
+      return "why-we-build";
+    }
+    if (node.delivery === "retired") {
+      return "working-notes";
+    }
+    return "future-direction";
+  }
+  return spineChapterForNodeType(node.type);
 }
 
 export function flowColumnForNodeType(type: NodeType): WikiWizFlowColumnId {
@@ -697,38 +734,35 @@ function compareTopicItems<T extends TopicGroupableItem>(left: T, right: T): num
   return compareCodeUnits(leftLabel, rightLabel) || compareCodeUnits(left.id, right.id);
 }
 
-/**
- * Groups chapter items into deterministic, collapsible nested topic folders (`WOS-33` / `WOS-37`).
- */
-export function groupChapterItemsByTopic<T extends TopicGroupableItem>(
-  items: readonly T[],
+export interface GroupChapterItemsByTopicOptions {
+  /**
+   * When `true`, folds isolated 1-document topics so multi-topic chapters never fragment into
+   * noisy 1-item topic folders (`WOS-193` Theme 11). Defaults to `false` to preserve raw topic
+   * bucket diagnostics for existing callers.
+   */
+  readonly foldSingletons?: boolean;
+}
+
+export interface ChapterTopicPartition<T extends TopicGroupableItem = NodeCatalogItem> {
+  /** Collapsible multi-document (or explicit small-chapter) topic folders, deterministically sorted. */
+  readonly folders: readonly ChapterTopicGroup<T>[];
+  /**
+   * Singleton items folded out of 1-document topics so they render directly as top-level chapter
+   * rows without creating noisy 1-item folders (`WOS-193` Theme 11).
+   */
+  readonly unfolderedItems: readonly T[];
+}
+
+interface RawTopicBucket<T extends TopicGroupableItem> {
+  readonly topicId: string;
+  readonly label: string;
+  readonly items: T[];
+  hasExplicitTopic: boolean;
+}
+
+function sortTopicGroups<T extends TopicGroupableItem>(
+  groups: ChapterTopicGroup<T>[],
 ): readonly ChapterTopicGroup<T>[] {
-  if (items.length === 0) {
-    return [];
-  }
-
-  const buckets = new Map<string, { label: string; list: T[] }>();
-  for (const item of items) {
-    const label = deriveTopicLabel(item);
-    const topicId = slugifyTopicId(label);
-    const existing = buckets.get(topicId);
-    if (existing) {
-      existing.list.push(item);
-    } else {
-      buckets.set(topicId, { label, list: [item] });
-    }
-  }
-
-  const groups: ChapterTopicGroup<T>[] = [];
-  for (const [topicId, bucket] of buckets) {
-    const sortedItems = [...bucket.list].sort(compareTopicItems);
-    groups.push({
-      topicId,
-      label: bucket.label,
-      items: sortedItems,
-    });
-  }
-
   groups.sort((left, right) => {
     const leftGeneral = left.topicId === "topic:general" ? 1 : 0;
     const rightGeneral = right.topicId === "topic:general" ? 1 : 0;
@@ -740,8 +774,151 @@ export function groupChapterItemsByTopic<T extends TopicGroupableItem>(
       compareCodeUnits(left.topicId, right.topicId)
     );
   });
-
   return groups;
+}
+
+function collectRawTopicBuckets<T extends TopicGroupableItem>(
+  items: readonly T[],
+): RawTopicBucket<T>[] {
+  const buckets = new Map<string, RawTopicBucket<T>>();
+  for (const item of items) {
+    const hasExplicitTopic = typeof item.topic === "string" && item.topic.trim().length > 0;
+    const label = deriveTopicLabel(item);
+    const topicId = slugifyTopicId(label);
+    const existing = buckets.get(topicId);
+    if (existing) {
+      existing.items.push(item);
+      if (hasExplicitTopic) {
+        existing.hasExplicitTopic = true;
+      }
+    } else {
+      buckets.set(topicId, {
+        topicId,
+        label,
+        items: [item],
+        hasExplicitTopic,
+      });
+    }
+  }
+  return [...buckets.values()];
+}
+
+function toSortedTopicGroup<T extends TopicGroupableItem>(
+  bucket: RawTopicBucket<T>,
+): ChapterTopicGroup<T> {
+  return {
+    topicId: bucket.topicId,
+    label: bucket.label,
+    items: [...bucket.items].sort(compareTopicItems),
+  };
+}
+
+/**
+ * Partitions a chapter's items into collapsible topic folders plus unfoldered top-level rows,
+ * preventing isolated 1-document topics from fragmenting multi-topic chapters (`WOS-193` Theme 11).
+ *
+ * Deterministic rule:
+ * - Single-topic chapters (`<= 1` topic bucket) return that bucket in `folders` with zero
+ *   `unfolderedItems`, so `flatten_single_topic_chapters` flattens them directly.
+ * - Multi-topic chapters with `>= 1` multi-document topic (`>= 2` items) keep every multi-document
+ *   topic as a folder and fold every 1-document topic into sorted `unfolderedItems`.
+ * - Chapters with zero multi-document topics preserve explicit author-declared `topic:` folders
+ *   only when `>= 2` explicit topics exist (folding any auto-derived singletons into
+ *   `unfolderedItems`); otherwise all items become `unfolderedItems` so the chapter flattens cleanly.
+ */
+export function partitionChapterItemsByTopic<T extends TopicGroupableItem>(
+  items: readonly T[],
+): ChapterTopicPartition<T> {
+  if (items.length === 0) {
+    return { folders: [], unfolderedItems: [] };
+  }
+
+  const rawBuckets = collectRawTopicBuckets(items);
+  if (rawBuckets.length <= 1) {
+    return {
+      folders: rawBuckets.map(toSortedTopicGroup),
+      unfolderedItems: [],
+    };
+  }
+
+  const multiDocBuckets = rawBuckets.filter((bucket) => bucket.items.length >= 2);
+  if (multiDocBuckets.length > 0) {
+    const foldedItems = rawBuckets
+      .filter((bucket) => bucket.items.length < 2)
+      .flatMap((bucket) => bucket.items)
+      .sort(compareTopicItems);
+    return {
+      folders: sortTopicGroups(multiDocBuckets.map(toSortedTopicGroup)),
+      unfolderedItems: foldedItems,
+    };
+  }
+
+  const explicitBuckets = rawBuckets.filter((bucket) => bucket.hasExplicitTopic);
+  if (explicitBuckets.length >= 2) {
+    const autoDerivedSingletons = rawBuckets
+      .filter((bucket) => !bucket.hasExplicitTopic)
+      .flatMap((bucket) => bucket.items)
+      .sort(compareTopicItems);
+    return {
+      folders: sortTopicGroups(explicitBuckets.map(toSortedTopicGroup)),
+      unfolderedItems: autoDerivedSingletons,
+    };
+  }
+
+  return {
+    folders: [],
+    unfolderedItems: [...items].sort(compareTopicItems),
+  };
+}
+
+/**
+ * Groups chapter items into deterministic, collapsible nested topic folders (`WOS-33` / `WOS-37`).
+ * Pass `{ foldSingletons: true }` to fold isolated 1-document topics into `"General"` (or flatten
+ * all-singleton chapters into one `"General"` bucket) per `WOS-193` Theme 11.
+ */
+export function groupChapterItemsByTopic<T extends TopicGroupableItem>(
+  items: readonly T[],
+  options: GroupChapterItemsByTopicOptions = {},
+): readonly ChapterTopicGroup<T>[] {
+  if (items.length === 0) {
+    return [];
+  }
+
+  if (options.foldSingletons === true) {
+    const partition = partitionChapterItemsByTopic(items);
+    if (partition.unfolderedItems.length === 0) {
+      return partition.folders;
+    }
+    if (partition.folders.length === 0) {
+      return [
+        {
+          topicId: "topic:general",
+          label: "General",
+          items: partition.unfolderedItems,
+        },
+      ];
+    }
+    const existingGeneral = partition.folders.find(
+      (folder) => folder.topicId === "topic:general",
+    );
+    const otherFolders = partition.folders.filter(
+      (folder) => folder.topicId !== "topic:general",
+    );
+    const mergedGeneralItems = existingGeneral
+      ? [...existingGeneral.items, ...partition.unfolderedItems].sort(compareTopicItems)
+      : partition.unfolderedItems;
+    return sortTopicGroups([
+      ...otherFolders,
+      {
+        topicId: "topic:general",
+        label: "General",
+        items: mergedGeneralItems,
+      },
+    ]);
+  }
+
+  const rawBuckets = collectRawTopicBuckets(items);
+  return sortTopicGroups(rawBuckets.map(toSortedTopicGroup));
 }
 
 /**

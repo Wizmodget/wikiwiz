@@ -11,6 +11,7 @@ import {
   GRAPH_IMPACT_TOOL_PARAMETERS,
   NODE_READ_TOOL_PARAMETERS,
   PRE_TOOL_USE_HARNESSES,
+  PROPOSALS_GET_REVISION_METHOD,
   PROPOSALS_SUBMIT_TOOL_PARAMETERS,
   RATIFICATION_COMMIT_MODES,
   STOP_HOOK_CONTINUATION_MAX_TOKENS,
@@ -68,7 +69,9 @@ test("@wikiwiz/runtime contracts lock 20 RPC methods, 7 canonical tools, PreTool
   assert.equal(contractsSrc.includes("DSH_HOME"), false, "contracts.ts must not reference DSH_HOME");
 
   // 2. RPC method map & envelopes
-  assert.equal(WIKIWIZ_RPC_METHODS.length, 46);
+  assert.equal(WIKIWIZ_RPC_METHODS.length, 47);
+  assert.equal(PROPOSALS_GET_REVISION_METHOD, "proposals.getRevision");
+  assert.equal(isWikiWizRpcMethod("proposals.getRevision"), true);
   assert.equal(isWikiWizRpcMethod("workspace.configurePlanning"), true);
   assert.equal(isWikiWizRpcMethod("workspace.register"), true);
   assert.equal(isWikiWizRpcMethod("storage.getStatus"), true);
@@ -91,6 +94,7 @@ test("@wikiwiz/runtime contracts lock 20 RPC methods, 7 canonical tools, PreTool
     currentWorkspace: uninit,
     availableWorkspaces: [uninit],
     initialized: false,
+    noWorkspace: true,
   });
   assert.equal(okEnv.ok, true);
   assert.equal(okEnv.id, "req-1");
@@ -292,30 +296,57 @@ test("Sprint 12 D015 contracts: Stop/SessionStart hooks, canonical SKILL.md, rel
     `CANONICAL_WIKIWIZ_SKILL_MD must stay < ${WIKIWIZ_SKILL_MAX_CHARS} chars, got ${CANONICAL_WIKIWIZ_SKILL_MD.length}`,
   );
   assert.match(CANONICAL_WIKIWIZ_SKILL_MD, /proposals_submit/);
+  assert.match(CANONICAL_WIKIWIZ_SKILL_MD, /Mandatory Pre-Proposal, Pre-Plan & Pre-Ticketing Context Audit/);
   assert.match(CANONICAL_WIKIWIZ_SKILL_MD, /Mandatory End-of-Task & Pre-Commit Knowledge Sync/);
+  assert.match(CANONICAL_WIKIWIZ_SKILL_MD, /`scopes`/);
   assert.equal(CANONICAL_WIKIWIZ_SKILL_MD.includes("@deepseek-ai/"), false);
 
-  // Turn-1 Tripwire Map names `proposals_submit` while remaining strictly <= 250 tokens on large vaults
-  const largeMap = formatStaticTurn1TripwireMap({
-    workspaceId: "wizmodget-com",
-    workspaceName: "Wizmodget.com",
-    scopeCounts: Array.from({ length: 40 }, (_, i) => ({
-      scope: `packages/pkg-${i}/**`,
-      landmineCount: 2,
-      guardrailCount: 5,
-      totalCount: 7,
-    })),
-    totalGuardrailCount: 280,
-    totalLandmineCount: 80,
-    totalDecisionCount: 15,
-    decisionIds: Array.from({ length: 15 }, (_, i) => `D${String(i + 1).padStart(3, "0")}-decision`),
-    landmineIds: Array.from({ length: 10 }, (_, i) => `landmine-rule-${i}`),
+  // Turn-1 Tripwire Map directs pre-proposal/plan/ticket checking, avoids raw `{...}` JSON
+  // (`avoid-raw-compactjson-objects-in-dsh-tool-markdown-r`), and stays <= 250 tokens on both
+  // 20-doc and 2,000-doc vaults (`D007`, `D008`, `WOS-177`).
+  const small20DocMap = formatStaticTurn1TripwireMap({
+    workspaceId: "small-20-doc",
+    workspaceName: "Small Vault",
+    scopeCounts: [
+      { scope: "packages/runtime/**", landmineCount: 2, guardrailCount: 4, totalCount: 6 },
+      { scope: "packages/ui/**", landmineCount: 1, guardrailCount: 3, totalCount: 4 },
+      { scope: "domain:governance", landmineCount: 0, guardrailCount: 3, totalCount: 3 },
+    ],
+    totalGuardrailCount: 13,
+    totalLandmineCount: 3,
+    totalDecisionCount: 7,
+    decisionIds: Array.from({ length: 7 }, (_, i) => `D${String(i + 1).padStart(3, "0")}-decision`),
+    landmineIds: ["landmine-a", "landmine-b", "landmine-c"],
   });
-  assert.match(largeMap.text, /proposals_submit/);
-  assert.match(largeMap.text, /wikiwiz_capture/);
+  assert.match(small20DocMap.text, /proposing fixes\/plans\/tickets/u);
+  assert.equal(small20DocMap.text.includes("{"), false, "Turn-1 map must avoid raw JSON braces");
   assert.ok(
-    largeMap.tokensUsed <= WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS,
-    `Expected <= ${WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS} tokens, got ${largeMap.tokensUsed}`,
+    small20DocMap.tokensUsed <= WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS,
+    `Expected 20-doc Turn-1 map <= ${WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS} tokens, got ${small20DocMap.tokensUsed}`,
+  );
+
+  const large2000DocMap = formatStaticTurn1TripwireMap({
+    workspaceId: "enterprise-2000-doc",
+    workspaceName: "Enterprise 2000-Doc Monorepo",
+    scopeCounts: Array.from({ length: 80 }, (_, i) => ({
+      scope: i % 2 === 0 ? `packages/pkg-${i}/**` : `domain:subsystem-${i}`,
+      landmineCount: 5,
+      guardrailCount: 20,
+      totalCount: 25,
+    })),
+    totalGuardrailCount: 2000,
+    totalLandmineCount: 400,
+    totalDecisionCount: 120,
+    decisionIds: Array.from({ length: 120 }, (_, i) => `D${String(i + 1).padStart(3, "0")}-decision`),
+    landmineIds: Array.from({ length: 40 }, (_, i) => `landmine-rule-${i}`),
+  });
+  assert.match(large2000DocMap.text, /proposals_submit/);
+  assert.match(large2000DocMap.text, /wikiwiz_capture/);
+  assert.match(large2000DocMap.text, /proposing fixes\/plans\/tickets/u);
+  assert.equal(large2000DocMap.text.includes("{"), false, "Turn-1 map must avoid raw JSON braces");
+  assert.ok(
+    large2000DocMap.tokensUsed <= WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS,
+    `Expected 2000-doc Turn-1 map <= ${WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS} tokens, got ${large2000DocMap.tokensUsed}`,
   );
 
   // Bounded prose-safe Stop hook continuation reason (`<= 350` tokens, zero raw JSON literals)

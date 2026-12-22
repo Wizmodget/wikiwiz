@@ -148,7 +148,28 @@ export function toRepositoryPath(vaultPrefix: string, vaultRelativePath: string)
 
 /** `true` when `workspacePath` is inside a Git working tree. */
 export function isGitWorkingTree(workspacePath: string): boolean {
-  return tryGitText(gitCwd(workspacePath), ["rev-parse", "--is-inside-work-tree"]) === "true";
+  const cwd = gitCwd(workspacePath);
+  if (
+    process.env["GIT_DIR"] === undefined &&
+    process.env["GIT_WORK_TREE"] === undefined
+  ) {
+    const dotGit = path.join(cwd, ".git");
+    try {
+      const stat = fs.lstatSync(dotGit);
+      if (stat.isDirectory() && fs.existsSync(path.join(dotGit, "HEAD"))) {
+        return true;
+      }
+      if (stat.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        if (/^gitdir:\s*.+/mu.test(raw)) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to `git rev-parse` for nested subdirectories inside a Git repo.
+    }
+  }
+  return tryGitText(cwd, ["rev-parse", "--is-inside-work-tree"]) === "true";
 }
 
 /** Current `HEAD` commit OID, or `null` on an unborn/failed repository. */
@@ -263,6 +284,9 @@ export function readUncommittedWikiFiles(
   try {
     entries = readWorktreePorcelainStatus(root, nodesDir);
   } catch {
+    return [];
+  }
+  if (entries.length === 0) {
     return [];
   }
   const limit =

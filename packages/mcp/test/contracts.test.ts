@@ -32,13 +32,25 @@ test("@wikiwiz/mcp contracts lock protocol versions, JSON-RPC 2.0 envelopes, and
   const contractsSrc = fs.readFileSync(path.join(pkgRoot, "src/contracts.ts"), "utf8");
   assert.equal(contractsSrc.includes("@deepseek-ai/"), false);
 
-  assert.deepEqual(MCP_SUPPORTED_PROTOCOL_VERSIONS, ["2025-03-26", "2024-11-05"]);
-  assert.equal(DEFAULT_MCP_PROTOCOL_VERSION, "2025-03-26");
+  assert.deepEqual(MCP_SUPPORTED_PROTOCOL_VERSIONS, [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+  ]);
+  assert.equal(DEFAULT_MCP_PROTOCOL_VERSION, "2025-11-25");
+  assert.equal(isSupportedMcpProtocolVersion("2025-11-25"), true);
+  assert.equal(isSupportedMcpProtocolVersion("2025-06-18"), true);
   assert.equal(isSupportedMcpProtocolVersion("2025-03-26"), true);
   assert.equal(isSupportedMcpProtocolVersion("2024-11-05"), true);
+  assert.equal(isSupportedMcpProtocolVersion("2025-12-11"), false);
   assert.equal(isSupportedMcpProtocolVersion("1999-01-01"), false);
+  assert.equal(negotiateMcpProtocolVersion("2025-11-25"), "2025-11-25");
+  assert.equal(negotiateMcpProtocolVersion("2025-06-18"), "2025-06-18");
+  assert.equal(negotiateMcpProtocolVersion("2025-03-26"), "2025-03-26");
   assert.equal(negotiateMcpProtocolVersion("2024-11-05"), "2024-11-05");
-  assert.equal(negotiateMcpProtocolVersion("unknown"), "2025-03-26");
+  assert.equal(negotiateMcpProtocolVersion("2025-12-11"), "2025-11-25");
+  assert.equal(negotiateMcpProtocolVersion("unknown"), "2025-11-25");
 
   assert.equal(JSONRPC_VERSION, "2.0");
   assert.equal(MCP_JSONRPC_ERROR_CODES.PARSE_ERROR, -32700);

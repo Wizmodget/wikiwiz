@@ -36,7 +36,8 @@ import type {
 
 import { defineWikiWizTool } from "./define-tool.js";
 import type { WikiWizToolCallContext } from "../contracts.js";
-import { WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS } from "../contracts.js";
+import { WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS, isScopeSelector } from "../contracts.js";
+import { validationError } from "../errors.js";
 import { scopesFromWorkspacePaths } from "../prompts.js";
 import {
   WIKIWIZ_CHECK_CONSTRAINT_KINDS,
@@ -59,8 +60,8 @@ import { assertNotAborted, resolveToolWorkspacePath } from "../runtime.js";
 import {
   asArgsRecord,
   readOptionalString,
+  readOptionalStringArray,
   readRequiredString,
-  readRequiredStringArray,
 } from "./args.js";
 import {
   assertWithinPrunerBudget,
@@ -341,23 +342,135 @@ export function resolveCheckRelatedDocs(input: {
   return items.slice(0, limit).map(({ rank: _rank, tie: _tie, ...item }) => item);
 }
 
-function renderRelatedDocLine(item: WikiWizCheckRelatedDocItem): string {
-  return `- [${item.type}] \`${item.nodeId}\` · ${item.title} (matched by ${item.matchedBy})`;
+type CheckRenderTier = "full" | "no-summaries" | "invariant-keys" | "compact-titles" | "ids-only";
+
+function truncateInline(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
-function renderConstraintLine(item: WikiWizCheckConstraintItem): string {
+function formatBoundedList(items: readonly string[], maxShown: number): string {
+  if (items.length <= maxShown) {
+    return items.join(", ");
+  }
+  const shown = items.slice(0, maxShown).join(", ");
+  return `${shown} (+${items.length - maxShown} more)`;
+}
+
+function renderRelatedDocLine(item: WikiWizCheckRelatedDocItem, tier: CheckRenderTier): string {
+  if (tier === "ids-only") {
+    return `- [${item.type}] \`${item.nodeId}\` (${item.matchedBy})`;
+  }
+  const title =
+    tier === "compact-titles" ? truncateInline(item.title, 64) : item.title;
+  return `- [${item.type}] \`${item.nodeId}\` · ${title} (matched by ${item.matchedBy})`;
+}
+
+function renderConstraintLine(item: WikiWizCheckConstraintItem, tier: CheckRenderTier): string {
+  if (tier === "ids-only") {
+    return `- [${item.kind}] \`${item.nodeId}\``;
+  }
+  if (tier === "compact-titles") {
+    return `- [${item.kind}] \`${item.nodeId}\` · ${truncateInline(item.title, 68)}`;
+  }
   const invariantEntries = Object.entries(item.invariants);
   const invariantSuffix =
     invariantEntries.length === 0
       ? ""
-      : ` · invariants: ${invariantEntries
-          .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join("|") : String(value)}`)
-          .join(", ")}`;
+      : tier === "invariant-keys"
+        ? ` · invariants: ${invariantEntries.map(([key]) => key).join(", ")}`
+        : ` · invariants: ${invariantEntries
+            .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join("|") : String(value)}`)
+            .join(", ")}`;
   const head = `- [${item.kind}] \`${item.nodeId}\` · ${item.title}${invariantSuffix}`;
-  return item.summary.length > 0 ? `${head}\n  ${item.summary}` : head;
+  if (tier === "full" && item.summary.length > 0) {
+    return `${head}\n  ${item.summary}`;
+  }
+  return head;
 }
 
-/** Deterministic, pruner-safe checklist rendering for one `wikiwiz_check` call. */
+function buildCheckContextSection(
+  input: {
+    readonly planSummary: string;
+    readonly checkedPaths: readonly string[];
+    readonly resolvedScopes: readonly ScopeSelector[];
+  },
+  tier: CheckRenderTier,
+): string {
+  if (tier === "ids-only") {
+    return [
+      `Plan: ${truncateInline(input.planSummary, 140)}`,
+      input.checkedPaths.length > 0 ? `Paths: ${input.checkedPaths.length} checked` : undefined,
+      input.resolvedScopes.length > 0 ? `Scopes: ${input.resolvedScopes.length} resolved` : undefined,
+    ]
+      .filter((line): line is string => line !== undefined)
+      .join("\n");
+  }
+  if (tier === "invariant-keys" || tier === "compact-titles") {
+    return [
+      `Plan: ${truncateInline(input.planSummary, 220)}`,
+      input.checkedPaths.length > 0 ? `Paths: ${formatBoundedList(input.checkedPaths, 6)}` : undefined,
+      input.resolvedScopes.length > 0
+        ? `Scopes: ${formatBoundedList(input.resolvedScopes, 6)}`
+        : undefined,
+    ]
+      .filter((line): line is string => line !== undefined)
+      .join("\n");
+  }
+  return [
+    `Plan: ${input.planSummary}`,
+    input.checkedPaths.length > 0 ? `Paths: ${input.checkedPaths.join(", ")}` : undefined,
+    input.resolvedScopes.length > 0 ? `Scopes: ${input.resolvedScopes.join(", ")}` : undefined,
+  ]
+    .filter((line): line is string => line !== undefined)
+    .join("\n");
+}
+
+function buildRelatedSection(
+  relatedDocs: readonly WikiWizCheckRelatedDocItem[] | undefined,
+  tier: CheckRenderTier,
+): string | undefined {
+  if (relatedDocs === undefined || relatedDocs.length === 0) {
+    return undefined;
+  }
+  const footer =
+    tier === "ids-only"
+      ? "Non-blocking recall (`D015`): inspect stale docs with `node_read` and stage diffs via `proposals_submit`."
+      : "Non-blocking recall (`D015`): inspect any that this work makes stale with `node_read`, then stage real diffs via `proposals_submit`.";
+  return [
+    "## Related canonical docs to keep in sync",
+    relatedDocs.map((item) => renderRelatedDocLine(item, tier)).join("\n"),
+    footer,
+  ].join("\n");
+}
+
+function compactionFooterNote(tier: CheckRenderTier, constraintCount: number): string {
+  const readHint = 'Pull any body you need with `node_read` (node_id, resolution: "L1").';
+  if (tier === "full") {
+    return readHint;
+  }
+  const omitted =
+    tier === "no-summaries"
+      ? "body summaries omitted"
+      : tier === "invariant-keys"
+        ? "body summaries omitted, invariants compacted to key names"
+        : tier === "compact-titles"
+          ? "body summaries and inline invariants omitted, titles trimmed"
+          : "compacted to IDs only";
+  return `Compacted (${omitted}) to preserve all ${constraintCount} constraint IDs, relatedDocs, and tombstones under ${WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS} chars. ${readHint}`;
+}
+
+/**
+ * Deterministic, pruner-safe checklist rendering for one `wikiwiz_check` call (`D007`, `D015`,
+ * `require-pre-proposal-context-check-before-plans-fixe`).
+ *
+ * Uses progressive compaction inside `maxChars` (default `8,000` chars per
+ * `landmine-dsh-web-presets-and-tool-result-pruner`), dropping verbose 180-char body summaries
+ * first, then collapsing invariant values to key names, then trimming titles, before ever
+ * truncating matched constraint IDs, `relatedDocs`, or `tombstones`.
+ */
 export function renderCheckOutput(input: {
   readonly status: WikiWizCheckToolOutput["status"];
   readonly planSummary: string;
@@ -366,52 +479,59 @@ export function renderCheckOutput(input: {
   readonly constraints: readonly WikiWizCheckConstraintItem[];
   readonly relatedDocs?: readonly WikiWizCheckRelatedDocItem[];
   readonly tombstones: readonly string[];
+  readonly maxChars?: number;
 }): string {
+  const maxChars =
+    typeof input.maxChars === "number" && Number.isFinite(input.maxChars) && input.maxChars >= 1
+      ? Math.floor(input.maxChars)
+      : WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS;
   const header = `# wikiwiz_check: ${input.status}`;
-  const context = [
-    `Plan: ${input.planSummary}`,
-    `Paths: ${input.checkedPaths.join(", ")}`,
-    input.resolvedScopes.length > 0 ? `Scopes: ${input.resolvedScopes.join(", ")}` : undefined,
-  ]
-    .filter((line): line is string => line !== undefined)
-    .join("\n");
-
-  const relatedSection =
-    input.relatedDocs !== undefined && input.relatedDocs.length > 0
-      ? [
-          `## Related canonical docs to keep in sync`,
-          input.relatedDocs.map((item) => renderRelatedDocLine(item)).join("\n"),
-          "Non-blocking recall (`D015`): inspect any that this work makes stale with `node_read`, then stage real diffs via `proposals_submit`.",
-        ].join("\n")
-      : undefined;
 
   if (input.status === "clear") {
-    return truncateForPruner(
-      joinSections([
+    const clearTiers: readonly CheckRenderTier[] = ["full", "compact-titles", "ids-only"];
+    let lastRendered = "";
+    for (const tier of clearTiers) {
+      const rendered = joinSections([
         header,
-        context,
-        "No matching landmine, ratified decision, invariant, killed approach, or spec governs these paths.",
-        relatedSection,
+        buildCheckContextSection(input, tier),
+        "No matching landmine, ratified decision, invariant, killed approach, or spec governs these paths or scopes.",
+        buildRelatedSection(input.relatedDocs, tier),
         "Re-run `wikiwiz_check` once you know the exact files you will edit.",
-      ]),
-      WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
-    ).text;
+      ]);
+      lastRendered = rendered;
+      if (rendered.length <= maxChars) {
+        return rendered;
+      }
+    }
+    return truncateForPruner(lastRendered, maxChars).text;
   }
 
-  const constraintLines = input.constraints.map((item) => renderConstraintLine(item));
-  return truncateForPruner(
-    joinSections([
+  const tiers: readonly CheckRenderTier[] = [
+    "full",
+    "no-summaries",
+    "invariant-keys",
+    "compact-titles",
+    "ids-only",
+  ];
+  let lastRendered = "";
+  for (const tier of tiers) {
+    const constraintLines = input.constraints.map((item) => renderConstraintLine(item, tier));
+    const rendered = joinSections([
       header,
-      context,
+      buildCheckContextSection(input, tier),
       `Constraints to verify before finishing (${input.constraints.length}):\n${constraintLines.join("\n")}`,
-      relatedSection,
+      buildRelatedSection(input.relatedDocs, tier),
       input.tombstones.length > 0
         ? `Superseded guidance (never revive):\n${input.tombstones.map((line) => `- ${line}`).join("\n")}`
         : undefined,
-      "Pull any body you need with `node_read({ node_id, resolution: \"L1\" })`.",
-    ]),
-    WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
-  ).text;
+      compactionFooterNote(tier, input.constraints.length),
+    ]);
+    lastRendered = rendered;
+    if (rendered.length <= maxChars) {
+      return rendered;
+    }
+  }
+  return truncateForPruner(lastRendered, maxChars).text;
 }
 
 /**
@@ -421,9 +541,12 @@ export function createWikiWizCheckTool(deps: HostToolDependencies) {
   return defineWikiWizTool<WikiWizCheckToolArgs, WikiWizCheckToolOutput>({
     name: WIKIWIZ_CHECK_TOOL_NAME,
     description:
-      "Resolve every WikiWiz guardrail governing the files you plan to touch (landmines, " +
-      "ratified decisions, invariants, killed approaches, specs, and superseded tombstones) on " +
-      "refs/heads/main, and return a concise checklist of constraints to verify before finishing.",
+      "Mandatory Pre-Proposal, Pre-Plan & Pre-Ticketing Context Audit — and pre-edit / pre-commit " +
+      "guardrail check. Call BEFORE proposing fixes, recommending product/architecture/UX changes, " +
+      "writing implementation plans, or filing sprint tickets, as well as before editing governed " +
+      "files and before committing. Resolves every governing landmine, ratified decision, " +
+      "invariant, killed approach, spec, related canonical doc, and superseded tombstone on " +
+      "refs/heads/main for the given `paths` and/or `scopes` (`domain:*`, `surface:*`, `path:*`).",
     parameters: WIKIWIZ_CHECK_TOOL_PARAMETERS,
     output: {
       schema: WIKIWIZ_CHECK_TOOL_OUTPUT_SCHEMA,
@@ -434,9 +557,23 @@ export function createWikiWizCheckTool(deps: HostToolDependencies) {
     execute: async (args: WikiWizCheckToolArgs, context: WikiWizToolCallContext) => {
       assertNotAborted(context.signal);
       const record = asArgsRecord(args, WIKIWIZ_CHECK_TOOL_NAME);
-      const paths = readRequiredStringArray(record, "paths", `${WIKIWIZ_CHECK_TOOL_NAME}.paths`, {
-        minItems: 1,
-      });
+      const paths = readOptionalStringArray(record, "paths", `${WIKIWIZ_CHECK_TOOL_NAME}.paths`) ?? [];
+      const rawScopes =
+        readOptionalStringArray(record, "scopes", `${WIKIWIZ_CHECK_TOOL_NAME}.scopes`) ?? [];
+      if (paths.length === 0 && rawScopes.length === 0) {
+        throw validationError(
+          `${WIKIWIZ_CHECK_TOOL_NAME} requires at least 1 entry in paths or scopes`,
+        );
+      }
+      const explicitScopes: ScopeSelector[] = [];
+      for (const [index, entry] of rawScopes.entries()) {
+        if (!isScopeSelector(entry)) {
+          throw validationError(
+            `${WIKIWIZ_CHECK_TOOL_NAME}.scopes[${index}] must be a valid scope selector (path:, domain:, or surface:)`,
+          );
+        }
+        explicitScopes.push(entry);
+      }
       const planSummary = readRequiredString(
         record,
         "plan_summary",
@@ -453,7 +590,9 @@ export function createWikiWizCheckTool(deps: HostToolDependencies) {
       );
       assertNotAborted(context.signal);
 
-      const resolvedScopes = scopesFromWorkspacePaths(paths);
+      const resolvedScopes: readonly ScopeSelector[] = [
+        ...new Set([...scopesFromWorkspacePaths(paths), ...explicitScopes]),
+      ];
       const runtime = deps.openRuntime(workspacePath);
       try {
         const prepared = runtime.prepare(context.signal);
@@ -506,6 +645,7 @@ export function createWikiWizCheckTool(deps: HostToolDependencies) {
           getDefaultSessionGuardrailLedger();
         ledger.recordCheck(sessionKeyForContext(context), {
           paths,
+          ...(explicitScopes.length > 0 ? { scopes: explicitScopes } : {}),
           nodeIds: constraints.map((constraint) => constraint.nodeId),
           workspacePath,
         });

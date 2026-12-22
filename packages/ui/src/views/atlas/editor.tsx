@@ -37,8 +37,8 @@ import type {
   ScopeSelector,
   WikiNode,
 } from "@wikiwiz/core/contracts/ontology.js";
-import { getGovernanceZone, isScopeSelector } from "@wikiwiz/core/contracts/ontology.js";
-import { CertificationBadge, cleanDisplayTitle } from "../../design-system/index.js";
+import { isScopeSelector } from "@wikiwiz/core/contracts/ontology.js";
+import { cleanDisplayTitle } from "../../design-system/index.js";
 import { buildDraftSeedInitialValues, findPassageRangeInMarkdown } from "./helpers.js";
 import {
   AtlasMarkdownProse,
@@ -172,6 +172,7 @@ export function AtlasEditorPane({
   );
   const [rationale, setRationale] = useState<string>(initialRationale ?? "");
   const [showSource, setShowSource] = useState<boolean>(false);
+  const [propertiesExpanded, setPropertiesExpanded] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<AtlasEditorOutcome | null>(null);
@@ -217,7 +218,6 @@ export function AtlasEditorPane({
         existing.provenance.originKind === "inherited-parent" ||
         existing.provenance.originKind === "peer-workspace"),
   );
-  const candidateZone = getGovernanceZone(candidateNodeType, candidateEpistemicStatus);
   // `D019` §1: local human edits (including ratified docs) direct-save via `auto-governed`;
   // only inherited/peer read-only docs remain gated to proposal staging.
   const requiresStaging = isReadOnlyOrigin;
@@ -252,10 +252,12 @@ export function AtlasEditorPane({
     const trimmedPath = targetRelativePath.trim();
 
     if (trimmedNodeId.length === 0) {
+      setPropertiesExpanded(true);
       setError(atlasText(t, "editorValidationNodeId"));
       return;
     }
     if (trimmedPath.length === 0) {
+      setPropertiesExpanded(true);
       setError(atlasText(t, "editorValidationPath"));
       return;
     }
@@ -300,11 +302,9 @@ export function AtlasEditorPane({
   const showWritePane = layoutMode === "split" || layoutMode === "write";
   const showPreviewPane = layoutMode === "split" || layoutMode === "preview";
 
-  const titleKey = existing
-    ? "editorTitleEdit"
-    : seedDefaults?.candidateNodeType === "spec"
-      ? "editorTitleDraftSpec"
-      : "editorTitleCreate";
+  const saveLabel = saving
+    ? atlasText(t, "editorSaving")
+    : atlasText(t, requiresStaging ? "editorStageInstead" : "editorSave");
 
   return (
     <div
@@ -326,11 +326,15 @@ export function AtlasEditorPane({
           : {})}
       >
         <div className="ww-atlas-editor-head">
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-            <h2 className="ww-atlas-editor-title">
-              {atlasText(t, titleKey)}
-            </h2>
-            <CertificationBadge status={candidateEpistemicStatus} />
+          <div className="ww-atlas-editor-head-left">
+            <button
+              type="button"
+              className="ww-atlas-text-btn"
+              data-atlas-action="cancel-editor"
+              onClick={onCancel}
+            >
+              {atlasText(t, existing ? "editorBackToArticle" : "editorCancel")}
+            </button>
             {initialFocusMatch ? (
               <span className="ww-atlas-caption" data-atlas-editor-focus-indicator="true">
                 {atlasText(t, "editorFocusedPassageHint", {
@@ -340,25 +344,49 @@ export function AtlasEditorPane({
             ) : null}
           </div>
 
-          <div
-            className="ww-atlas-segmented"
-            role="group"
-            aria-label={atlasText(t, "editorModeGroupLabel")}
-            data-atlas-editor-view-switch="true"
-            hidden={!showSource}
-          >
-            {ATLAS_EDITOR_LAYOUT_MODES.map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                className="ww-atlas-segment-btn"
-                data-atlas-editor-mode={mode}
-                aria-pressed={layoutMode === mode ? "true" : "false"}
-                onClick={() => setLayoutMode(mode)}
-              >
-                {atlasText(t, EDITOR_MODE_KEYS[mode])}
-              </button>
-            ))}
+          <div className="ww-atlas-editor-head-right">
+            <div
+              className="ww-atlas-segmented"
+              role="group"
+              aria-label={atlasText(t, "editorModeGroupLabel")}
+              data-atlas-editor-view-switch="true"
+              hidden={!showSource}
+            >
+              {ATLAS_EDITOR_LAYOUT_MODES.map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className="ww-atlas-segment-btn"
+                  data-atlas-editor-mode={mode}
+                  aria-pressed={layoutMode === mode ? "true" : "false"}
+                  onClick={() => setLayoutMode(mode)}
+                >
+                  {atlasText(t, EDITOR_MODE_KEYS[mode])}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className="ww-atlas-text-btn"
+              data-atlas-editor-source-toggle="true"
+              aria-pressed={showSource ? "true" : "false"}
+              onClick={() => setShowSource((current) => !current)}
+            >
+              {wysiwygText(t, showSource ? "modeVisual" : "modeSource")}
+            </button>
+
+            <button
+              type="button"
+              className="ww-btn ww-btn-primary"
+              data-atlas-save="header"
+              disabled={saving}
+              onClick={() => {
+                void submit(false);
+              }}
+            >
+              {saveLabel}
+            </button>
           </div>
         </div>
 
@@ -375,81 +403,29 @@ export function AtlasEditorPane({
               {atlasText(t, "editorStagingWarning")}
             </div>
           </div>
-        ) : (
-          <p className="ww-atlas-caption" data-atlas-editor-zone={candidateZone}>
-            {atlasText(t, "editorAutonomousHint")}
-          </p>
-        )}
+        ) : null}
 
         <WysiwygPropertiesBar
           properties={properties}
           onChange={handlePropertiesChange}
+          nodeId={nodeId}
+          onChangeNodeId={setNodeId}
+          targetRelativePath={targetRelativePath}
+          onChangeTargetRelativePath={setTargetRelativePath}
+          expanded={propertiesExpanded}
+          onExpandedChange={setPropertiesExpanded}
           {...(catalogIndex ? { catalogItems: [...catalogIndex.values()] } : {})}
           t={t}
         />
 
-        <div className="ww-atlas-editor-meta-grid">
-          <label className="ww-atlas-editor-field">
-            <span>{atlasText(t, "editorNodeId")}</span>
-            <input
-              className="ww-input"
-              data-atlas-editor-field="nodeId"
-              placeholder="note-topic-slug"
-              value={nodeId}
-              onChange={(event) => setNodeId(event.currentTarget.value)}
-            />
-          </label>
-
-          <label className="ww-atlas-editor-field">
-            <span>{atlasText(t, "editorTargetPath")}</span>
-            <input
-              className="ww-input"
-              data-atlas-editor-field="targetRelativePath"
-              placeholder="wiki/notes/note-topic-slug.md"
-              value={targetRelativePath}
-              onChange={(event) => setTargetRelativePath(event.currentTarget.value)}
-            />
-          </label>
-
-          <label className="ww-atlas-editor-field">
-            <span>{atlasText(t, "editorRationale")}</span>
-            <input
-              className="ww-input"
-              data-atlas-editor-field="rationale"
-              placeholder="Summarize why this document is changing…"
-              value={rationale}
-              onChange={(event) => setRationale(event.currentTarget.value)}
-            />
-          </label>
-        </div>
-
         <div className="ww-atlas-editor-workspace" data-mode={layoutMode}>
           {showWritePane ? (
             <div className="ww-atlas-editor-pane">
-              <div
-                className="ww-atlas-editor-pane-head"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                }}
-              >
+              {showSource ? (
                 <span className="ww-atlas-editor-pane-label">
-                  {showSource
-                    ? atlasText(t, "editorPaneWriteLabel")
-                    : wysiwygText(t, "modeVisual")}
+                  {atlasText(t, "editorPaneWriteLabel")}
                 </span>
-                <button
-                  type="button"
-                  className="ww-btn"
-                  data-atlas-editor-source-toggle="true"
-                  aria-pressed={showSource ? "true" : "false"}
-                  onClick={() => setShowSource((current) => !current)}
-                >
-                  {wysiwygText(t, showSource ? "modeVisual" : "modeSource")}
-                </button>
-              </div>
+              ) : null}
 
               <div data-wysiwyg-surface={showSource ? "source" : "visual"} hidden={showSource}>
                 <WysiwygBodyEditor
@@ -549,21 +525,16 @@ export function AtlasEditorPane({
         ) : null}
 
         <div className="ww-atlas-editor-footer">
-          <div className="ww-atlas-editor-actions">
-            <button
-              type="button"
-              className="ww-btn ww-btn-primary"
-              data-atlas-save="default"
-              disabled={saving}
-              onClick={() => {
-                void submit(false);
-              }}
-            >
-              {saving
-                ? atlasText(t, "editorSaving")
-                : atlasText(t, requiresStaging ? "editorStageInstead" : "editorSave")}
-            </button>
+          <input
+            className="ww-input ww-atlas-editor-rationale"
+            data-atlas-editor-field="rationale"
+            aria-label={atlasText(t, "editorRationale")}
+            placeholder={atlasText(t, "editorRationalePlaceholder")}
+            value={rationale}
+            onChange={(event) => setRationale(event.currentTarget.value)}
+          />
 
+          <div className="ww-atlas-editor-actions">
             {!requiresStaging ? (
               <button
                 type="button"
@@ -577,16 +548,19 @@ export function AtlasEditorPane({
                 {atlasText(t, "editorStage")}
               </button>
             ) : null}
-          </div>
 
-          <button
-            type="button"
-            className="ww-btn"
-            data-atlas-action="cancel-editor"
-            onClick={onCancel}
-          >
-            {atlasText(t, "editorCancel")}
-          </button>
+            <button
+              type="button"
+              className="ww-btn ww-btn-primary"
+              data-atlas-save="default"
+              disabled={saving}
+              onClick={() => {
+                void submit(false);
+              }}
+            >
+              {saveLabel}
+            </button>
+          </div>
         </div>
       </div>
     </div>

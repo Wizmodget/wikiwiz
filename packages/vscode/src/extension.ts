@@ -87,6 +87,148 @@ export const WIKIWIZ_EXTENSION_ICON_PATH = "icon.svg";
 /** Title of the full-viewport editor tab. */
 export const WIKIWIZ_PANEL_TITLE = "WikiWiz";
 
+/** Extension -> Webview notification fired when `.wikiwiz/staging.sqlite` changes (Sprint 17). */
+export const WIKIWIZ_INBOX_CHANGED_MESSAGE_TYPE = "ww:inbox-changed" as const;
+
+export interface WikiWizInboxChangedMessage {
+  readonly type: typeof WIKIWIZ_INBOX_CHANGED_MESSAGE_TYPE;
+  readonly workspacePath?: string;
+}
+
+const DEFAULT_STAGING_WATCH_DEBOUNCE_MS = 300;
+
+function isStagingDatabaseFilename(filename: string | Buffer | null | undefined): boolean {
+  if (filename === null || filename === undefined) {
+    return true;
+  }
+  const base = path.basename(String(filename));
+  return (
+    base === "staging.sqlite" ||
+    base === "staging.sqlite-wal" ||
+    base === "staging.sqlite-shm" ||
+    base === "staging.sqlite-journal"
+  );
+}
+
+/**
+ * Watches the active workspace's `.wikiwiz/staging.sqlite` (and `-wal`/`-shm`/`-journal`) with a
+ * debounced `fs.watch`, falling back to watching `workspaceRoot` until `.wikiwiz/` exists.
+ * Never throws when the directory is missing or unwritable on uninitialized workspaces.
+ */
+function createStagingDbWatcher(
+  workspaceRoot: string | null,
+  onChange: () => void,
+  debounceMs = DEFAULT_STAGING_WATCH_DEBOUNCE_MS,
+): vscode.Disposable {
+  if (workspaceRoot === null || workspaceRoot.trim().length === 0) {
+    return { dispose: () => undefined };
+  }
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const wikiwizDir = path.join(resolvedRoot, ".wikiwiz");
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let dirWatcher: fs.FSWatcher | null = null;
+  let rootWatcher: fs.FSWatcher | null = null;
+
+  const schedule = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (!disposed) {
+        onChange();
+      }
+    }, debounceMs);
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref(): void }).unref();
+    }
+  };
+
+  const closeWatcher = (target: fs.FSWatcher | null): void => {
+    if (target === null) {
+      return;
+    }
+    try {
+      target.close();
+    } catch {
+      // Closing an already-closed or detached watcher must never throw.
+    }
+  };
+
+  const attachDirWatcher = (): boolean => {
+    if (disposed || dirWatcher !== null) {
+      return dirWatcher !== null;
+    }
+    try {
+      if (!fs.existsSync(wikiwizDir)) {
+        return false;
+      }
+      const next = fs.watch(wikiwizDir, { persistent: false }, (_event, filename) => {
+        if (isStagingDatabaseFilename(filename)) {
+          schedule();
+        }
+      });
+      next.on?.("error", () => {
+        if (dirWatcher === next) {
+          dirWatcher = null;
+        }
+        closeWatcher(next);
+      });
+      dirWatcher = next;
+      closeWatcher(rootWatcher);
+      rootWatcher = null;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (!attachDirWatcher()) {
+    try {
+      if (fs.existsSync(resolvedRoot)) {
+        const nextRoot = fs.watch(resolvedRoot, { persistent: false }, (_event, filename) => {
+          const base = filename !== null && filename !== undefined ? path.basename(String(filename)) : "";
+          if (base === "" || base === ".wikiwiz") {
+            if (attachDirWatcher()) {
+              schedule();
+            }
+          }
+        });
+        nextRoot.on?.("error", () => {
+          if (rootWatcher === nextRoot) {
+            rootWatcher = null;
+          }
+          closeWatcher(nextRoot);
+        });
+        rootWatcher = nextRoot;
+      }
+    } catch {
+      // Uninitialized or non-watchable workspace roots simply skip live push.
+    }
+  }
+
+  return {
+    dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      closeWatcher(dirWatcher);
+      dirWatcher = null;
+      closeWatcher(rootWatcher);
+      rootWatcher = null;
+    },
+  };
+}
+
 /** The resolved workspace shape handed to `createWikiWizHostService` (`D012`). */
 export interface WikiWizWorkspaceRoots {
   readonly primary: string;
@@ -304,7 +446,10 @@ function resolveColorScheme(): WikiWebColorScheme {
 /** Posts one envelope, swallowing a rejection from an already-disposed Webview. */
 function postToWebview(
   webview: vscode.Webview,
-  message: WikiWizExtensionToWebviewMessage | WikiWizVscodeWorkspaceFoldersChangedMessage,
+  message:
+    | WikiWizExtensionToWebviewMessage
+    | WikiWizVscodeWorkspaceFoldersChangedMessage
+    | WikiWizInboxChangedMessage,
 ): void {
   try {
     const pending = webview.postMessage(message);
@@ -470,6 +615,33 @@ function openExtensionHostService(
   const additionalWorkspacePaths = roots !== null ? hostHooks.getAdditionalWorkspacePaths : [];
   const hostLabel = vscode.env.appName || "VS Code";
 
+  const dispatchHandoff = async (
+    input: Parameters<
+      NonNullable<Parameters<typeof createWikiWizHostService>[0]["dispatchHandoff"]>
+    >[0],
+  ): Promise<
+    Awaited<
+      ReturnType<
+        NonNullable<Parameters<typeof createWikiWizHostService>[0]["dispatchHandoff"]>
+      >
+    >
+  > => {
+    try {
+      await vscode.commands.executeCommand("workbench.action.chat.open", {
+        query: input.copyablePrompt,
+      });
+      return {
+        dispatched: true,
+        plane: "coding-agent-handoff",
+        mode: "chat-message",
+        message: "Opened chat with starter-pack instructions.",
+        copyablePrompt: input.copyablePrompt,
+      };
+    } catch {
+      return null;
+    }
+  };
+
   if (options.forceStdioFallback !== true && isNodeSqliteAvailable()) {
     return {
       handle: createWikiWizHostService({
@@ -485,8 +657,9 @@ function openExtensionHostService(
           hostId: "vscode",
           hostLabel,
           hostBuiltinAvailable: llm.isAvailable(),
-          supportsCodingAgentHandoff: false,
+          supportsCodingAgentHandoff: true,
         }),
+        dispatchHandoff,
         ...(hostHooks.secretStorage !== undefined
           ? { secretStorage: hostHooks.secretStorage }
           : {}),
@@ -521,6 +694,7 @@ function openExtensionHostService(
           : {}),
         llm,
         hostLabel,
+        dispatchHandoff,
         ...(hostHooks.secretStorage !== undefined
           ? { secretStorage: hostHooks.secretStorage }
           : {}),
@@ -844,11 +1018,30 @@ export function activate(
     }
   }
 
+  const broadcastInboxChanged = (): void => {
+    if (liveWebviews.size === 0) {
+      return;
+    }
+    const payload: WikiWizInboxChangedMessage = {
+      type: WIKIWIZ_INBOX_CHANGED_MESSAGE_TYPE,
+      ...(roots?.primary !== undefined ? { workspacePath: roots.primary } : {}),
+    };
+    for (const [webview] of liveWebviews) {
+      postToWebview(webview, payload);
+    }
+  };
+  let inboxWatcher: vscode.Disposable = createStagingDbWatcher(
+    roots?.primary ?? null,
+    broadcastInboxChanged,
+  );
+
   const reconfigureWorkspaceRoots = (nextRoots: WikiWizWorkspaceRoots | null): void => {
     const primaryChanged = nextRoots?.primary !== roots?.primary;
     const emptinessChanged = (nextRoots === null) !== (roots === null);
     roots = nextRoots;
     if (primaryChanged || emptinessChanged) {
+      inboxWatcher.dispose();
+      inboxWatcher = createStagingDbWatcher(nextRoots?.primary ?? null, broadcastInboxChanged);
       hostService?.close();
       const nextBackend = openExtensionHostService(nextRoots, context, llm, options, hostHooks);
       hostService = nextBackend.handle;
@@ -912,6 +1105,7 @@ export function activate(
     colorScheme: resolveColorScheme,
     dispose(): void {
       abort.abort();
+      inboxWatcher.dispose();
       for (const disposable of disposables) {
         try {
           disposable.dispose();

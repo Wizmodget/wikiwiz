@@ -278,14 +278,19 @@ test("workspace.commitWiki is exposed through wikiwiz_ui_mutate and rejected by 
   })) as JsonRpcSuccessResponse;
   const mutation = mutated.result as {
     readonly content: ReadonlyArray<{ readonly text: string }>;
+    readonly structuredContent?: {
+      readonly response?: {
+        ok: boolean;
+        result?: { dryRun: boolean; committedPaths: string[]; targetRef: string };
+      };
+    };
     readonly isError?: boolean;
   };
   assert.notEqual(mutation.isError, true, mutation.content[0]?.text);
-  const envelope = JSON.parse(mutation.content[0]?.text ?? "{}") as {
-    ok: boolean;
-    result?: { dryRun: boolean; committedPaths: string[]; targetRef: string };
-  };
-  assert.equal(envelope.ok, true, mutation.content[0]?.text);
+  assert.equal(mutation.content[0]?.text, "ok");
+  const envelope = mutation.structuredContent?.response;
+  assert.ok(envelope);
+  assert.equal(envelope.ok, true, JSON.stringify(envelope));
   assert.equal(envelope.result?.dryRun, true);
   assert.equal(envelope.result?.committedPaths.includes("wiki/notes/note-uncommitted.md"), true);
   assert.match(envelope.result?.targetRef ?? "", /refs\/heads/u);
@@ -297,15 +302,20 @@ test("workspace.commitWiki is exposed through wikiwiz_ui_mutate and rejected by 
   })) as JsonRpcSuccessResponse;
   const queryResult = viaQuery.result as {
     readonly content: ReadonlyArray<{ readonly text: string }>;
+    readonly structuredContent?: {
+      readonly response?: {
+        ok: boolean;
+        error?: { code: string; message: string };
+      };
+    };
     readonly isError?: boolean;
   };
-  const queryEnvelope = JSON.parse(queryResult.content[0]?.text ?? "{}") as {
-    ok: boolean;
-    error?: { code: string; message: string };
-  };
+  const queryEnvelope = queryResult.structuredContent?.response;
+  assert.ok(queryEnvelope);
   assert.equal(queryEnvelope.ok, false);
   assert.equal(queryEnvelope.error?.code, "BAD_REQUEST");
   assert.match(queryEnvelope.error?.message ?? "", /wikiwiz_ui_mutate/u);
+  assert.match(queryResult.content[0]?.text ?? "", /BAD_REQUEST/u);
   // The UI bridge is not subject to the agent-tool boundary: the human switcher keeps its reach.
   assert.equal(session.server.workspacePath, fs.realpathSync(vault.dir));
 });

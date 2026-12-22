@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS proposals (
   )),
   target_relative_path TEXT NOT NULL,
   base_content_sha256 TEXT CHECK (base_content_sha256 IS NULL OR length(base_content_sha256) = 64),
+  base_markdown TEXT,
   proposed_markdown TEXT NOT NULL,
   structured_patch_json TEXT CHECK (structured_patch_json IS NULL OR json_valid(structured_patch_json)),
   rationale TEXT NOT NULL,

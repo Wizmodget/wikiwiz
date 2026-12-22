@@ -80,7 +80,11 @@ import { scanStopHookCanonicalDocs } from "../hook-docs.js";
 import type { CanonicalHookEvent, HarnessTargetLayout } from "../harness-targets.js";
 import { jsonDocument } from "../output.js";
 import type { CliStreams } from "../streams.js";
-import { detectIncompatibleNodeBinary, resolveHarnessCompanionPaths } from "./install.js";
+import {
+  detectIncompatibleNodeBinary,
+  isWikiwizHookCommand,
+  resolveHarnessCompanionPaths,
+} from "./install.js";
 
 /** Names of the seven-pillar parity matrix (`bet-harness-conformance-and-smoke-protocol`). */
 export const CONFORMANCE_PILLARS = [
@@ -220,6 +224,21 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
   }
 }
 
+function entryHasWikiwizHookCommand(entry: unknown): boolean {
+  if (!isRecord(entry)) {
+    return false;
+  }
+  if (typeof entry["command"] === "string" && isWikiwizHookCommand(entry["command"])) {
+    return true;
+  }
+  const action = entry["action"];
+  if (isRecord(action) && typeof action["command"] === "string" && isWikiwizHookCommand(action["command"])) {
+    return true;
+  }
+  const nested = entry["hooks"];
+  return Array.isArray(nested) ? nested.some((item) => entryHasWikiwizHookCommand(item)) : false;
+}
+
 /** `true` when `hooks` carries a structurally valid WikiWiz command for the given native event. */
 function hasWikiwizHook(
   hooks: Record<string, unknown>,
@@ -247,7 +266,7 @@ function hasWikiwizHook(
             (handler) =>
               isRecord(handler) &&
               typeof handler["command"] === "string" &&
-              handler["command"].toLowerCase().includes("wikiwiz"),
+              isWikiwizHookCommand(handler["command"]),
           )
         );
       }
@@ -255,11 +274,11 @@ function hasWikiwizHook(
       return (
         !Array.isArray(entry["hooks"]) &&
         typeof entry["command"] === "string" &&
-        entry["command"].toLowerCase().includes("wikiwiz")
+        isWikiwizHookCommand(entry["command"])
       );
     });
   }
-  return JSON.stringify(list).toLowerCase().includes("wikiwiz");
+  return list.some((entry) => entryHasWikiwizHookCommand(entry));
 }
 
 /** Extracts the event->entry map of a hooks document, whatever the harness's wrapper key is. */
@@ -533,7 +552,7 @@ function hasClineHookScript(hooksDir: string, scriptName: string): boolean {
       return false;
     }
     const raw = fs.readFileSync(scriptPath, "utf8");
-    return raw.toLowerCase().includes("wikiwiz");
+    return isWikiwizHookCommand(raw);
   } catch {
     return false;
   }
@@ -552,7 +571,7 @@ function hasKiroHook(document: Record<string, unknown>, triggerName: string): bo
     return (
       isRecord(action) &&
       typeof action["command"] === "string" &&
-      action["command"].toLowerCase().includes("wikiwiz")
+      isWikiwizHookCommand(action["command"])
     );
   });
 }

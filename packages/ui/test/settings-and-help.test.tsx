@@ -24,6 +24,8 @@ import {
   SettingsModal,
   WIKIWIZ_DESIGN_SYSTEM_CSS,
   WIKIWIZ_FEEDBACK_URL,
+  WIKIWIZ_HOMEPAGE_URL,
+  WIKIWIZ_UI_VERSION,
 } from "../src/design-system/index.js";
 import { enMessages, zhMessages } from "../src/shell/locales.js";
 import { createStandaloneRoot, flushPendingWork } from "../src/standalone/runtime.js";
@@ -223,7 +225,8 @@ test("SettingsModal renders desktop scope-grouped rail and compact <= 720px shee
     const projectGroup = container.querySelector('[data-settings-scope-group="project"]');
     const globalGroup = container.querySelector('[data-settings-scope-group="global"]');
     assert.ok(projectGroup && globalGroup);
-    assert.match(projectGroup.textContent, /This project \(My App\)/u);
+    assert.match(projectGroup.textContent, /^This projectConnections/u);
+    assert.equal(projectGroup.textContent.includes("This project (My App)"), false);
     assert.match(globalGroup.textContent, /All projects/u);
 
     // Compact <= 720px switches to full-pane sheet with grouped custom section dropdown + Done.
@@ -632,6 +635,72 @@ test("SettingsModal covers Connections SVG + reciprocal toggles, Storage & backu
   }
 });
 
+test("WOS-197: SettingsModal Background AI uses 'Use built-in app model' fallback and unifies unavailable-model card actions", async () => {
+  const env = installFakeGlobals();
+  const win = installFakeWindow();
+  try {
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createStandaloneRoot(asNode(container), asDocument(env.document));
+
+    const genericAi: AiGlobalSettings = {
+      source: "host-builtin",
+      autoReviewFinishedChats: true,
+      modelId: null,
+      credential: { hasApiKey: false, storageKind: "none", keyHint: null },
+      capabilities: {
+        planeA: "rules-only",
+        planeB: "rules-only",
+        hostLabel: "This app",
+        hostBuiltinAvailable: false,
+        hostAgentAvailable: false,
+        supportsInlineAsk: false,
+        supportsInlineSimplify: false,
+        reason: "Offline rules are running.",
+      },
+    };
+
+    root.render(
+      <SettingsModal
+        open={true}
+        compact={false}
+        initialTab="background-ai"
+        initialGlobalAiSettings={genericAi}
+        workspace={makeWorkspace({ name: "Orbit Platform" })}
+        onClose={() => {}}
+      />,
+    );
+    flushPendingWork();
+
+    // Desktop rail heading must stay clean "This project" without duplicating active project name.
+    const projectGroup = container.querySelector('[data-settings-scope-group="project"]');
+    assert.ok(projectGroup);
+    assert.match(projectGroup.textContent, /^This projectConnections/u);
+    assert.equal(projectGroup.textContent.includes("Orbit Platform"), false);
+
+    // Generic hostLabel "This app" must render "Use built-in app model", never "Use This app".
+    const sourceDropdown = container.querySelector(
+      '[data-testid="background-ai-source-dropdown"]',
+    ) as FakeElement;
+    assert.ok(sourceDropdown);
+    assert.equal(sourceDropdown.textContent.includes("Use This app"), false);
+    assert.match(sourceDropdown.textContent, /Use built-in app model/u);
+
+    // Unavailable built-in model card must contain Local model, API key, and Test connection in one row.
+    const hostPanel = container.querySelector('[data-ai-source-panel="host-builtin"]');
+    assert.ok(hostPanel);
+    assert.ok(hostPanel.querySelector('[data-ai-action="switch-to-ollama"]'));
+    assert.ok(hostPanel.querySelector('[data-ai-action="switch-to-api-key"]'));
+    assert.ok(hostPanel.querySelector('[data-ai-action="test-connection"]'));
+    assert.equal(container.querySelectorAll('[data-ai-action="test-connection"]').length, 1);
+
+    root.unmount();
+  } finally {
+    win.restore();
+    env.restore();
+  }
+});
+
 test("Reworked HelpMenuPopover renders D024 dual-surface copy, collapsed shortcuts without Cmd+K, and clean footer in en + zh", () => {
   const env = installFakeGlobals();
   const win = installFakeWindow();
@@ -691,7 +760,11 @@ test("Reworked HelpMenuPopover renders D024 dual-surface copy, collapsed shortcu
     // Footer shows feedback link and version status
     const feedback = container.querySelector('[data-wikiwiz-help-action="submit-feedback"]') as FakeElement;
     assert.equal(feedback.getAttribute("href"), WIKIWIZ_FEEDBACK_URL);
-    assert.match(text, /v1\.0\.0 · Up to date/u);
+    assert.equal(
+      text.includes(`v${WIKIWIZ_UI_VERSION} · Up to date`),
+      true,
+      `expected footer to contain v${WIKIWIZ_UI_VERSION} · Up to date`,
+    );
 
     // Update available switches footer status to clickable jump to Settings -> Updates
     const updateAvailableResult: AppCheckUpdateResult = {
@@ -1046,6 +1119,83 @@ test("WOS-152: slide-over sheet CSS, softened callouts, Help spacing, Background
     await flushAsync();
     assert.equal(container.querySelector('[data-settings-update-result="true"]'), null);
     assert.equal(container.textContent.includes("—"), false);
+
+    root.unmount();
+  } finally {
+    win.restore();
+    env.restore();
+  }
+});
+
+test("SettingsModal renders one quiet WikiWiz by Wizmodget link in desktop rail footer and compact sheet footer without duplicating inside Updates", () => {
+  const env = installFakeGlobals();
+  const win = installFakeWindow();
+  try {
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createStandaloneRoot(asNode(container), asDocument(env.document));
+    const openedUrls: string[] = [];
+    const active = makeWorkspace({ workspaceId: "wikiwiz", name: "WikiWiz" });
+
+    // Desktop (> 720px): attribution pinned once inside the left rail, absent from Updates panel.
+    root.render(
+      <SettingsModal
+        open={true}
+        compact={false}
+        initialTab="updates"
+        workspace={active}
+        workspaces={[active]}
+        openExternalUrl={(url) => {
+          openedUrls.push(url);
+        }}
+        onClose={() => {}}
+      />,
+    );
+    flushPendingWork();
+
+    const desktopFooters = container.querySelectorAll('[data-settings-attribution="true"]');
+    assert.equal(desktopFooters.length, 1);
+    assert.equal(desktopFooters[0]?.getAttribute("class"), "ww-settings-rail-footer");
+    const rail = container.querySelector('[data-settings-rail="true"]') as FakeElement | null;
+    assert.ok(rail?.querySelector('[data-settings-attribution="true"]'));
+    const updatesPanel = container.querySelector('[data-settings-panel="updates"]') as FakeElement | null;
+    assert.ok(updatesPanel);
+    assert.equal(updatesPanel.querySelector('[data-settings-attribution="true"]'), null);
+    assert.equal(updatesPanel.textContent.includes("Wizmodget"), false);
+
+    const desktopLink = container.querySelector('[data-settings-action="open-attribution"]') as FakeElement | null;
+    assert.ok(desktopLink);
+    assert.equal(desktopLink.getAttribute("href"), WIKIWIZ_HOMEPAGE_URL);
+    assert.equal(desktopLink.textContent.trim(), "WikiWiz by Wizmodget ↗");
+    desktopLink.dispatchEvent(new FakeEvent("click", { bubbles: true, cancelable: true }));
+    assert.deepEqual(openedUrls, [String(WIKIWIZ_HOMEPAGE_URL)]);
+
+    // Compact (<= 720px, no rail): same single link pinned once in the compact sheet footer.
+    root.render(
+      <SettingsModal
+        open={true}
+        viewportWidthPx={360}
+        initialTab="updates"
+        workspace={active}
+        workspaces={[active]}
+        openExternalUrl={(url) => {
+          openedUrls.push(url);
+        }}
+        onClose={() => {}}
+      />,
+    );
+    flushPendingWork();
+
+    assert.equal(container.querySelector('[data-settings-rail="true"]'), null);
+    const compactFooters = container.querySelectorAll('[data-settings-attribution="true"]');
+    assert.equal(compactFooters.length, 1);
+    assert.equal(compactFooters[0]?.getAttribute("class"), "ww-settings-sheet-footer");
+    const compactLink = container.querySelector('[data-settings-action="open-attribution"]') as FakeElement | null;
+    assert.ok(compactLink);
+    assert.equal(compactLink.getAttribute("href"), WIKIWIZ_HOMEPAGE_URL);
+    assert.equal(compactLink.textContent.trim(), "WikiWiz by Wizmodget ↗");
+    compactLink.dispatchEvent(new FakeEvent("click", { bubbles: true, cancelable: true }));
+    assert.deepEqual(openedUrls, [String(WIKIWIZ_HOMEPAGE_URL), String(WIKIWIZ_HOMEPAGE_URL)]);
 
     root.unmount();
   } finally {

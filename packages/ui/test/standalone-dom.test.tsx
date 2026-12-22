@@ -1474,5 +1474,49 @@ test("cleans up removed handlers on re-render and releases delegated listeners o
   }
 });
 
+test("first update after initial mount removes stale DOM attributes recorded on mount", () => {
+  const { globals, container, root } = setup();
+  try {
+    function StepButton({ step }: { step: 1 | 2 }): JSX.Element {
+      return step === 1 ? (
+        <button
+          type="button"
+          role="radio"
+          aria-checked="true"
+          data-active="true"
+          disabled={true}
+          className="step-one-radio"
+        >
+          Storage choice
+        </button>
+      ) : (
+        <button type="button" data-action="submit">
+          Set up &amp; draft starter docs
+        </button>
+      );
+    }
+
+    root.render(<StepButton step={1} />);
+    const btn = container.querySelector("button") as FakeElement;
+    assert.equal(btn.getAttribute("role"), "radio");
+    assert.equal(btn.getAttribute("aria-checked"), "true");
+    assert.equal(btn.getAttribute("data-active"), "true");
+    assert.equal(btn.getAttribute("disabled"), "");
+    assert.equal(btn.getAttribute("class"), "step-one-radio");
+
+    // Very first update after initial mount must strip every prop omitted from next render.
+    root.render(<StepButton step={2} />);
+    assert.equal(btn.getAttribute("role"), null);
+    assert.equal(btn.getAttribute("aria-checked"), null);
+    assert.equal(btn.getAttribute("data-active"), null);
+    assert.equal(btn.getAttribute("disabled"), null);
+    assert.equal(btn.getAttribute("class"), null);
+    assert.equal(btn.getAttribute("data-action"), "submit");
+  } finally {
+    globals.restore();
+  }
+});
+
+
 
 

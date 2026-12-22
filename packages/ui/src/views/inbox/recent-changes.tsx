@@ -458,12 +458,17 @@ export function RecentChangesView({
             const isDiffOpen = expandedDiffIds.has(receipt.changeId);
             const askSaved = askedChangeIds.has(receipt.changeId);
             const rowError = rowErrors[receipt.changeId] ?? null;
-            const canAskNextTime = receipt.category !== null && isUndone;
+            const canAskNextTime =
+              receipt.category !== null &&
+              isUndone &&
+              (receipt.origin === "auto-saved" ||
+                (receipt.origin == null && receipt.tier === "auto-saved"));
             const categoryLabel =
               receipt.category !== null ? formatApprovalCategoryLabel(receipt.category, tr) : "";
             const beforeBody = parseFrontmatter(receipt.beforeMarkdown ?? "").body;
             const afterBody = parseFrontmatter(receipt.afterMarkdown ?? "").body;
             const cleanSummary = stripCaptureProvenanceFooter(receipt.summary);
+            const dateLabel = formatCalmTimestamp(receipt.createdAt, locale);
 
             return (
               <li
@@ -474,59 +479,34 @@ export function RecentChangesView({
                 data-recent-undone={isUndone ? "true" : undefined}
               >
                 <div className="ww-recent-row-head">
-                  <div className="ww-recent-row-title-group">
-                    <button
-                      type="button"
-                      className="ww-recent-row-title"
-                      data-action="open-recent-doc"
-                      data-node-id={receipt.nodeId}
-                      onClick={() => handleOpenDoc(receipt.nodeId)}
-                    >
-                      {title}
-                    </button>
-                    <span className="ww-recent-origin-pill" data-recent-origin-pill="true">
-                      {tr(originLabelKey(receipt))}
-                    </span>
-                    <span className="ww-recent-time">
-                      {formatCalmTimestamp(receipt.createdAt, locale)}
-                    </span>
+                  <button
+                    type="button"
+                    className="ww-recent-row-title"
+                    data-action="open-recent-doc"
+                    data-node-id={receipt.nodeId}
+                    onClick={() => handleOpenDoc(receipt.nodeId)}
+                  >
+                    {title}
+                  </button>
+                  <span className="ww-recent-meta">
                     {isUndone ? (
-                      <span className="ww-recent-undone-badge" data-recent-undone-badge="true">
-                        {tr("recentUndoneBadge")}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <div className="ww-recent-row-actions">
-                    <button
-                      type="button"
-                      className="ww-btn ww-inbox-card-btn"
-                      data-action="toggle-recent-diff"
-                      data-change-id={receipt.changeId}
-                      aria-expanded={isDiffOpen}
-                      onClick={() => toggleDiff(receipt.changeId)}
-                    >
-                      {isDiffOpen ? tr("recentHideDiffAction") : tr("recentShowDiffAction")}
-                    </button>
-                    {!isUndone ? (
-                      <button
-                        type="button"
-                        className="ww-btn ww-inbox-card-btn"
-                        data-action="undo-recent-change"
-                        data-change-id={receipt.changeId}
-                        disabled={isUndoing}
-                        onClick={() => {
-                          void handleUndo(receipt);
-                        }}
-                      >
-                        {isUndoing
-                          ? tr("recentUndoing")
-                          : receipt.gitCommitSha
-                            ? tr("recentRestoreAction")
-                            : tr("recentUndoAction")}
-                      </button>
-                    ) : null}
-                  </div>
+                      <>
+                        <span className="ww-recent-time">{dateLabel}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span className="ww-recent-undone-badge" data-recent-undone-badge="true">
+                          {tr("recentUndoneBadge")}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="ww-recent-origin-text" data-recent-origin-pill="true">
+                          {tr(originLabelKey(receipt))}
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span className="ww-recent-time">{dateLabel}</span>
+                      </>
+                    )}
+                  </span>
                 </div>
 
                 {cleanSummary.length > 0 ? (
@@ -550,6 +530,23 @@ export function RecentChangesView({
                   </blockquote>
                 ) : null}
 
+                {isDiffOpen ? (
+                  <div className="ww-recent-diff-wrap" data-recent-diff={receipt.changeId}>
+                    <ProposalBeforeAfter
+                      beforeMarkdown={beforeBody}
+                      afterMarkdown={afterBody}
+                      {...(catalogIndex !== undefined ? { catalogIndex } : {})}
+                      t={tr}
+                    />
+                    <div className="ww-recent-technical-body" data-recent-technical-details="true">
+                      <span>{receipt.relativePath}</span>
+                      {receipt.gitCommitSha ? (
+                        <span> · {receipt.gitCommitSha.slice(0, 7)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
                 {canAskNextTime ? (
                   <div className="ww-recent-ask-row" data-recent-ask-row={receipt.changeId}>
                     {askSaved ? (
@@ -558,15 +555,13 @@ export function RecentChangesView({
                         data-ask-next-time-saved="true"
                         role="status"
                       >
-                        {tr("recentAskNextTimeSaved")}
+                        {tr("recentAskNextTimeSaved", { category: categoryLabel })}
                       </span>
                     ) : (
                       <>
-                        {isUndone ? (
-                          <span className="ww-recent-ask-prompt">
-                            {tr("recentAskNextTimePrompt", { category: categoryLabel })}
-                          </span>
-                        ) : null}
+                        <span className="ww-recent-ask-prompt">
+                          {tr("recentAskNextTimePrompt", { category: categoryLabel })}
+                        </span>
                         <button
                           type="button"
                           className="ww-btn ww-inbox-card-btn"
@@ -585,26 +580,36 @@ export function RecentChangesView({
                   </div>
                 ) : null}
 
-                {isDiffOpen ? (
-                  <div className="ww-recent-diff-wrap" data-recent-diff={receipt.changeId}>
-                    <ProposalBeforeAfter
-                      beforeMarkdown={beforeBody}
-                      afterMarkdown={afterBody}
-                      {...(catalogIndex !== undefined ? { catalogIndex } : {})}
-                      t={tr}
-                    />
-                  </div>
-                ) : null}
-
-                <details className="ww-recent-technical" data-recent-technical-details="true">
-                  <summary>{tr("recentTechnicalDetails")}</summary>
-                  <div className="ww-recent-technical-body">
-                    <span>{receipt.relativePath}</span>
-                    {receipt.gitCommitSha ? (
-                      <span> · {receipt.gitCommitSha.slice(0, 7)}</span>
-                    ) : null}
-                  </div>
-                </details>
+                <div className="ww-recent-footer">
+                  <button
+                    type="button"
+                    className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                    data-action="toggle-recent-diff"
+                    data-change-id={receipt.changeId}
+                    aria-expanded={isDiffOpen}
+                    onClick={() => toggleDiff(receipt.changeId)}
+                  >
+                    {isDiffOpen ? tr("recentHideDiffAction") : tr("recentShowDiffAction")}
+                  </button>
+                  {!isUndone ? (
+                    <button
+                      type="button"
+                      className="ww-btn ww-inbox-card-btn"
+                      data-action="undo-recent-change"
+                      data-change-id={receipt.changeId}
+                      disabled={isUndoing}
+                      onClick={() => {
+                        void handleUndo(receipt);
+                      }}
+                    >
+                      {isUndoing
+                        ? tr("recentUndoing")
+                        : receipt.gitCommitSha
+                          ? tr("recentRestoreAction")
+                          : tr("recentUndoAction")}
+                    </button>
+                  ) : null}
+                </div>
 
                 {rowError !== null ? (
                   <p className="ww-inline-hunk-error" role="alert" data-recent-row-error="true">

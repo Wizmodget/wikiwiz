@@ -126,13 +126,13 @@ describe("proposal freshness & plain summaries (`D007` / `WOS-46`)", () => {
     assert.equal(item.plainSummary!.includes("—"), false);
   });
 
-  it("flags stale-base once the canonical target moves after staging", () => {
+  it("auto-rebases a disjoint patch once the canonical target moves after staging", () => {
     const fixture = makeFixture();
     const runtime = makeRuntime(fixture);
     const baseSha = headShaFor(fixture, "spec-freshness-target");
     stageProposal(runtime, submissionFor(fixture, { baseContentSha256: baseSha }));
 
-    // A human edits the target on `main` after the proposal was staged.
+    // A human edits a different section on `main` after the proposal was staged.
     fixture.write(
       "wiki/spec-freshness-target.md",
       fixture.read("wiki/spec-freshness-target.md").replace("Old paragraph", "Rewritten paragraph"),
@@ -141,7 +141,37 @@ describe("proposal freshness & plain summaries (`D007` / `WOS-46`)", () => {
 
     const listed = listProposals(runtime, {});
     const item = listed.items[0]!;
+    assert.equal(item.baseFreshness, "rebased");
+    assert.equal(item.rebaseStatus, "auto-rebased");
+    assert.ok(typeof item.rebasedMarkdown === "string");
+    assert.match(item.rebasedMarkdown!, /Rewritten paragraph/);
+    assert.match(item.rebasedMarkdown!, /## Daily Loop/);
+    assert.notEqual(item.currentHeadSha256, baseSha);
+    assert.equal(item.currentHeadSha256, headShaFor(fixture, "spec-freshness-target"));
+  });
+
+  it("flags stale-base conflict when both human and proposal edit the same paragraph", () => {
+    const fixture = makeFixture();
+    const runtime = makeRuntime(fixture);
+    const baseSha = headShaFor(fixture, "spec-freshness-target");
+    const baseMarkdown = fixture.read("wiki/spec-freshness-target.md");
+    stageProposal(runtime, {
+      ...submissionFor(fixture, { baseContentSha256: baseSha }),
+      baseMarkdown,
+      proposedMarkdown: baseMarkdown.replace("Old paragraph", "Proposed conflicting paragraph"),
+    });
+
+    // A human edits the exact same paragraph on `main` after staging.
+    fixture.write(
+      "wiki/spec-freshness-target.md",
+      baseMarkdown.replace("Old paragraph", "Human conflicting paragraph"),
+    );
+    fixture.gitCommitAll("conflicting rewrite of the same paragraph");
+
+    const listed = listProposals(runtime, {});
+    const item = listed.items[0]!;
     assert.equal(item.baseFreshness, "stale-base");
+    assert.equal(item.rebaseStatus, "conflict");
     assert.notEqual(item.currentHeadSha256, baseSha);
     assert.equal(item.currentHeadSha256, headShaFor(fixture, "spec-freshness-target"));
   });

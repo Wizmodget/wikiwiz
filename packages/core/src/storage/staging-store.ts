@@ -35,11 +35,16 @@ import {
 } from "../contracts/ontology.js";
 import type { ApprovalCategory, RoutingTier, ScopeSelector } from "../contracts/ontology.js";
 import {
+  PROPOSAL_ADDITIVE_PATCH_MODES,
   PROPOSAL_OPERATIONS,
   PROPOSAL_PRODUCER_TIERS,
   PROPOSAL_REVIEW_DECISIONS,
+  PROPOSAL_REVIEW_RESOLUTIONS,
   PROVENANCE_REF_KINDS,
   computeProposalBaseFreshness,
+  isProposalAdditivePatchMode,
+  isProposalAdditiveStructuredPatch,
+  isProposalReviewResolution,
 } from "../contracts/proposals.js";
 import type {
   ProposalBaseFreshness,
@@ -48,6 +53,7 @@ import type {
   ProposalProducerTier,
   ProposalReviewInput,
   ProposalStatus,
+  ProposalStructuredPatch,
   ProposalSubmission,
   ProvenanceRef,
   ProvenanceRefKind,
@@ -69,13 +75,58 @@ const PROVENANCE_REF_KIND_SET: ReadonlySet<string> = new Set(PROVENANCE_REF_KIND
 
 const STAGING_ERROR_PREFIX = "[wikiwiz]";
 
+export interface ProposalCountFilters {
+  readonly producerId?: string;
+  readonly modelTier?: ProposalProducerTier;
+  readonly candidateNodeType?: StagedProposalRecord["candidateNodeType"];
+  readonly candidateEpistemicStatus?: StagedProposalRecord["candidateEpistemicStatus"];
+  readonly targetNodeId?: string;
+}
+
+export interface StagingRevisionSnapshot {
+  readonly revision: string;
+  readonly pendingCount: number;
+  readonly latestUpdatedAt: string | null;
+}
+
+export interface RetireStaleProposalsOptions {
+  readonly headSha256ByNodeId:
+    | ReadonlyMap<string, string>
+    | Readonly<Record<string, string>>;
+  readonly producerIds?: readonly string[];
+  readonly operations?: readonly ProposalSubmission["operation"][];
+  readonly reviewedBy?: string;
+  readonly reason?: string;
+  /**
+   * Optional `D007` Sprint 18 predicate (`WOS-190` / `WOS-191`): returns `true` when a proposal
+   * whose `baseContentSha256` differs from `currentHeadSha256` cleanly auto-rebases against the
+   * current document head, preventing Harvester from auto-retiring still-valid concurrent drafts.
+   */
+  readonly canAutoRebase?: (record: StagedProposalRecord) => boolean;
+  /**
+   * When `true`, disables the default preservation of additive `structuredPatch` drafts targeting
+   * still-existing documents (used only when forcing full retirement).
+   */
+  readonly retireRebasableAdditiveDrafts?: boolean;
+}
+
 export interface StagingStore extends StagingStoreContract {
   readonly database: DatabaseSync;
   /**
    * Required on the concrete store: every `staging.sqlite` handle supports stale-base draft
-   * retirement (`D007`, `WOS-45`). The contract keeps it optional only for downstream mocks.
+   * retirement (`D007`, `WOS-45`, amended in `WOS-190` to preserve cleanly rebasable drafts).
    */
-  retireStaleProposals: NonNullable<StagingStoreContract["retireStaleProposals"]>;
+  retireStaleProposals(options: RetireStaleProposalsOptions): readonly StagedProposalRecord[];
+  /**
+   * Counts staged proposals grouped by canonical status using SQL `GROUP BY` without hydrating
+   * `proposed_markdown` blobs or provenance refs.
+   */
+  countProposalsByStatus(filters?: ProposalCountFilters): Record<ProposalStatus, number>;
+  /**
+   * Lightweight revision snapshot for live Inbox polling (`< 1 ms`, zero `proposed_markdown`
+   * reads and zero `runtime.prepare()` full-vault scan).
+   */
+  getStagingRevision(): StagingRevisionSnapshot;
 }
 
 /** Row shape of the locked `proposals` table (`spec-sqlite-ddl-v1` §3). */
@@ -90,6 +141,7 @@ interface ProposalRow {
   readonly candidate_epistemic_status: string;
   readonly target_relative_path: string;
   readonly base_content_sha256: string | null;
+  readonly base_markdown?: string | null;
   readonly proposed_markdown: string;
   readonly structured_patch_json: string | null;
   readonly rationale: string;
@@ -258,6 +310,30 @@ function validateProposalSubmission(submission: ProposalSubmission): void {
       throw stagingError("baseContentSha256 must be a 64-character SHA-256 hex string when provided");
     }
   }
+  if (submission.baseMarkdown !== undefined && submission.baseMarkdown !== null) {
+    if (typeof submission.baseMarkdown !== "string") {
+      throw stagingError("baseMarkdown must be a string or null when provided");
+    }
+  }
+  if (submission.structuredPatch !== undefined && submission.structuredPatch !== null) {
+    if (typeof submission.structuredPatch !== "object" || Array.isArray(submission.structuredPatch)) {
+      throw stagingError("structuredPatch must be a JSON object when provided");
+    }
+    const patchKind = (submission.structuredPatch as Readonly<Record<string, unknown>>).kind;
+    if (patchKind === "additive-section" || patchKind === "additive-append") {
+      const patchMode = (submission.structuredPatch as Readonly<Record<string, unknown>>).mode;
+      if (!isProposalAdditivePatchMode(patchMode)) {
+        throw stagingError(
+          `structuredPatch.mode is not valid for ${patchKind}: ${String(patchMode)} (expected one of ${PROPOSAL_ADDITIVE_PATCH_MODES.join(", ")})`,
+        );
+      }
+      if (!isProposalAdditiveStructuredPatch(submission.structuredPatch)) {
+        throw stagingError(
+          `structuredPatch (${patchKind}) requires a non-empty sectionBody string and valid optional heading/title/scope fields`,
+        );
+      }
+    }
+  }
   for (const scope of submission.scopes ?? []) {
     if (typeof scope !== "string" || parseScopeSelector(scope) === null) {
       throw stagingError(`scope is not a valid <namespace>:<pattern> selector: ${String(scope)}`);
@@ -325,7 +401,7 @@ function clampListLimit(limit: number | undefined): number {
   return Math.min(floored, MAX_PROPOSAL_LIST_LIMIT);
 }
 
-function parseStructuredPatch(text: string | null): Readonly<Record<string, unknown>> | null {
+function parseStructuredPatch(text: string | null): ProposalStructuredPatch | null {
   if (text === null) {
     return null;
   }
@@ -336,7 +412,7 @@ function parseStructuredPatch(text: string | null): Readonly<Record<string, unkn
   if (typeof parsed !== "object" || Array.isArray(parsed)) {
     throw stagingError("structured_patch_json must decode to a JSON object");
   }
-  return parsed as Readonly<Record<string, unknown>>;
+  return parsed as ProposalStructuredPatch;
 }
 
 function parseScopesJson(text: string): readonly ScopeSelector[] {
@@ -442,6 +518,7 @@ function mapProposalRow(
       row.candidate_epistemic_status as StagedProposalRecord["candidateEpistemicStatus"],
     targetRelativePath: row.target_relative_path,
     baseContentSha256: row.base_content_sha256,
+    baseMarkdown: row.base_markdown ?? null,
     proposedMarkdown: row.proposed_markdown,
     structuredPatch: parseStructuredPatch(row.structured_patch_json),
     rationale: row.rationale,
@@ -551,6 +628,27 @@ function validateProposalReviewInput(input: ProposalReviewInput): void {
   if (input.appliedCommitSha !== undefined && typeof input.appliedCommitSha !== "string") {
     throw stagingError("appliedCommitSha must be a string when provided");
   }
+  if (input.expectedHeadSha256 !== undefined && input.expectedHeadSha256 !== null) {
+    if (
+      typeof input.expectedHeadSha256 !== "string" ||
+      !/^[0-9a-f]{64}$/iu.test(input.expectedHeadSha256)
+    ) {
+      throw stagingError("expectedHeadSha256 must be a 64-character SHA-256 hex string when provided");
+    }
+  }
+  if (input.resolution !== undefined) {
+    if (!isProposalReviewResolution(input.resolution)) {
+      throw stagingError(
+        `review resolution is not supported: ${String(input.resolution)} (expected one of ${PROPOSAL_REVIEW_RESOLUTIONS.join(", ")})`,
+      );
+    }
+    if (input.decision === "reject") {
+      throw stagingError("reject decision cannot specify a merge resolution");
+    }
+    if (input.resolution === "manual-combine" && input.decision !== "edit-and-ratify") {
+      throw stagingError("manual-combine resolution requires decision 'edit-and-ratify'");
+    }
+  }
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -565,12 +663,20 @@ function isDatabaseNotOpenError(error: unknown): boolean {
   );
 }
 
-function ensureProposalsMetadataColumn(database: DatabaseSync): void {
+function ensureProposalsAdditiveColumns(database: DatabaseSync): void {
   const columns = database
     .prepare("PRAGMA table_info(proposals)")
     .all() as Array<{ readonly name?: unknown }>;
-  const hasMetadata = columns.some((col) => col.name === "metadata_json");
-  if (!hasMetadata) {
+  const existing = new Set(columns.map((col) => String(col.name ?? "")));
+  if (!existing.has("base_markdown")) {
+    database.exec("ALTER TABLE proposals ADD COLUMN base_markdown TEXT");
+  }
+  if (!existing.has("structured_patch_json")) {
+    database.exec(
+      "ALTER TABLE proposals ADD COLUMN structured_patch_json TEXT CHECK (structured_patch_json IS NULL OR json_valid(structured_patch_json))",
+    );
+  }
+  if (!existing.has("metadata_json")) {
     database.exec(
       "ALTER TABLE proposals ADD COLUMN metadata_json TEXT CHECK (metadata_json IS NULL OR json_valid(metadata_json))",
     );
@@ -584,7 +690,7 @@ function ensureProposalsMetadataColumn(database: DatabaseSync): void {
  */
 function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): StagingStore {
   database.exec(STAGING_SQLITE_DDL);
-  ensureProposalsMetadataColumn(database);
+  ensureProposalsAdditiveColumns(database);
 
   let closed = false;
 
@@ -678,6 +784,7 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     proposalId: string,
     provenanceRefs: readonly ProvenanceRef[],
     incomingMetadata: ProposalMetadataRecord | null,
+    incomingBaseMarkdown: string | null,
   ): StagedProposalRecord {
     const now = new Date().toISOString();
     const existingRow = database
@@ -686,9 +793,13 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     const nextMetadataJson = mergeMetadata(existingRow?.metadata_json, incomingMetadata);
     const result = database
       .prepare(
-        "UPDATE proposals SET updated_at = ?, metadata_json = ? WHERE proposal_id = ? AND status = 'pending'",
+        `UPDATE proposals
+            SET updated_at = ?,
+                metadata_json = ?,
+                base_markdown = COALESCE(base_markdown, ?)
+          WHERE proposal_id = ? AND status = 'pending'`,
       )
-      .run(now, nextMetadataJson, proposalId);
+      .run(now, nextMetadataJson, incomingBaseMarkdown, proposalId);
     if (Number(result.changes) === 0) {
       throw stagingError(`pending proposal ${proposalId} was resolved while coalescing a duplicate`);
     }
@@ -702,6 +813,8 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     const fingerprint = computeProposalFingerprint(submission);
     const scopes = submission.scopes ?? [];
     const scopesJson = JSON.stringify(scopes);
+    const baseMarkdown =
+      typeof submission.baseMarkdown === "string" ? submission.baseMarkdown : null;
     const structuredPatchJson =
       submission.structuredPatch === undefined || submission.structuredPatch === null
         ? null
@@ -714,7 +827,7 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
       return withTransaction(database, () => {
         const pendingProposalId = findPendingProposalId(fingerprint);
         if (pendingProposalId !== null) {
-          return coalescePendingProposal(pendingProposalId, provenanceRefs, metadata);
+          return coalescePendingProposal(pendingProposalId, provenanceRefs, metadata, baseMarkdown);
         }
         const now = new Date().toISOString();
         const proposalId = randomUUID();
@@ -723,10 +836,10 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
             `INSERT INTO proposals (
                proposal_id, fingerprint_sha256, operation, status, target_node_id,
                supersedes_node_id, candidate_node_type, candidate_epistemic_status,
-               target_relative_path, base_content_sha256, proposed_markdown,
+               target_relative_path, base_content_sha256, base_markdown, proposed_markdown,
                structured_patch_json, rationale, producer_id, model_tier, confidence,
                scopes_json, created_at, updated_at, metadata_json
-             ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             proposalId,
@@ -738,6 +851,7 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
             submission.candidateEpistemicStatus,
             submission.targetRelativePath,
             submission.baseContentSha256 ?? null,
+            baseMarkdown,
             submission.proposedMarkdown,
             structuredPatchJson,
             submission.rationale,
@@ -764,7 +878,7 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
         if (pendingProposalId === null) {
           throw error;
         }
-        return coalescePendingProposal(pendingProposalId, provenanceRefs, metadata);
+        return coalescePendingProposal(pendingProposalId, provenanceRefs, metadata, baseMarkdown);
       });
     }
   }
@@ -838,15 +952,7 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
    * offers a blind one-click "accept" that would overwrite newer canonical prose. Reviewed cards
    * (`accepted` / `edited-and-accepted` / `rejected`) are never touched.
    */
-  function retireStaleProposals(options: {
-    readonly headSha256ByNodeId:
-      | ReadonlyMap<string, string>
-      | Readonly<Record<string, string>>;
-    readonly producerIds?: readonly string[];
-    readonly operations?: readonly ProposalSubmission["operation"][];
-    readonly reviewedBy?: string;
-    readonly reason?: string;
-  }): readonly StagedProposalRecord[] {
+  function retireStaleProposals(options: RetireStaleProposalsOptions): readonly StagedProposalRecord[] {
     ensureOpen();
     const operations: readonly ProposalOperation[] = options.operations ?? ["patch-node"];
     for (const operation of operations) {
@@ -881,6 +987,20 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
         headShaForNode(options.headSha256ByNodeId, record.targetNodeId),
       );
       if (annotated.baseFreshness === "stale-base") {
+        // `D007` Sprint 18 amendment (`WOS-190` / `WOS-191`): never auto-retire drafts that can
+        // cleanly auto-rebase onto the current document head (via caller 3-way merge predicate or
+        // explicit additive capture metadata targeting a still-existing document).
+        if (options.canAutoRebase !== undefined) {
+          if (options.canAutoRebase(annotated)) {
+            continue;
+          }
+        } else if (
+          options.retireRebasableAdditiveDrafts !== true &&
+          annotated.currentHeadSha256 !== null &&
+          isProposalAdditiveStructuredPatch(annotated.structuredPatch)
+        ) {
+          continue;
+        }
         stale.push(annotated);
       }
     }
@@ -944,6 +1064,13 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
       switch (input.decision) {
         case "accept":
           status = "accepted";
+          if (
+            (input.resolution === "rebased" || input.resolution === "keep-both") &&
+            typeof input.editedMarkdown === "string" &&
+            input.editedMarkdown.trim().length > 0
+          ) {
+            editedMarkdown = input.editedMarkdown;
+          }
           break;
         case "edit-and-ratify":
           status = "edited-and-accepted";
@@ -1027,6 +1154,113 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     });
   }
 
+  function countProposalsByStatus(
+    filters: ProposalCountFilters = {},
+  ): Record<ProposalStatus, number> {
+    ensureOpen();
+    const counts: Record<ProposalStatus, number> = {
+      pending: 0,
+      accepted: 0,
+      "edited-and-accepted": 0,
+      rejected: 0,
+      superseded: 0,
+    };
+    const clauses: string[] = [];
+    const parameters: Array<string | number> = [];
+    if (typeof filters.producerId === "string" && filters.producerId.trim().length > 0) {
+      clauses.push("producer_id = ?");
+      parameters.push(filters.producerId.trim());
+    }
+    if (filters.modelTier !== undefined) {
+      clauses.push("model_tier = ?");
+      parameters.push(filters.modelTier);
+    }
+    if (filters.candidateNodeType !== undefined) {
+      clauses.push("candidate_node_type = ?");
+      parameters.push(filters.candidateNodeType);
+    }
+    if (filters.candidateEpistemicStatus !== undefined) {
+      clauses.push("candidate_epistemic_status = ?");
+      parameters.push(filters.candidateEpistemicStatus);
+    }
+    if (typeof filters.targetNodeId === "string" && filters.targetNodeId.trim().length > 0) {
+      clauses.push("target_node_id = ?");
+      parameters.push(filters.targetNodeId.trim());
+    }
+    const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
+    const rows = database
+      .prepare(`SELECT status, COUNT(*) AS count FROM proposals${where} GROUP BY status`)
+      .all(...parameters) as unknown as readonly {
+      readonly status?: unknown;
+      readonly count?: unknown;
+    }[];
+    for (const row of rows) {
+      const status = typeof row.status === "string" ? row.status : "";
+      if (Object.prototype.hasOwnProperty.call(counts, status)) {
+        const count = Number(row.count);
+        counts[status as ProposalStatus] = Number.isFinite(count) ? count : 0;
+      }
+    }
+    return counts;
+  }
+
+  function getStagingRevision(): StagingRevisionSnapshot {
+    ensureOpen();
+    const statusRows = database
+      .prepare(
+        `SELECT status, COUNT(*) AS count, MAX(updated_at) AS max_updated_at
+           FROM proposals
+          GROUP BY status
+          ORDER BY status ASC`,
+      )
+      .all() as unknown as readonly {
+      readonly status?: unknown;
+      readonly count?: unknown;
+      readonly max_updated_at?: unknown;
+    }[];
+
+    let pendingCount = 0;
+    let pendingLatestUpdatedAt: string | null = null;
+    const statusParts: string[] = [];
+    for (const row of statusRows) {
+      const status = typeof row.status === "string" ? row.status : "";
+      const count = Number(row.count);
+      const safeCount = Number.isFinite(count) ? count : 0;
+      const maxUpdatedAt = typeof row.max_updated_at === "string" ? row.max_updated_at : null;
+      statusParts.push(`${status}:${safeCount}:${maxUpdatedAt ?? ""}`);
+      if (status === "pending") {
+        pendingCount = safeCount;
+        pendingLatestUpdatedAt = maxUpdatedAt;
+      }
+    }
+
+    const pendingRows = database
+      .prepare(
+        `SELECT proposal_id, updated_at
+           FROM proposals
+          WHERE status = 'pending'
+          ORDER BY proposal_id ASC`,
+      )
+      .all() as unknown as readonly {
+      readonly proposal_id?: unknown;
+      readonly updated_at?: unknown;
+    }[];
+
+    const pendingParts = pendingRows.map(
+      (row) => `${String(row.proposal_id ?? "")}@${String(row.updated_at ?? "")}`,
+    );
+    const digest = createHash("sha256")
+      .update(`${statusParts.join("|")}#${pendingParts.join(",")}`, "utf8")
+      .digest("hex")
+      .slice(0, 16);
+
+    return {
+      revision: `${pendingCount}:${pendingLatestUpdatedAt ?? "none"}:${digest}`,
+      pendingCount,
+      latestUpdatedAt: pendingLatestUpdatedAt,
+    };
+  }
+
   function close(): void {
     if (closed) {
       return;
@@ -1050,6 +1284,8 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     reviewProposal,
     updateRejectedReason,
     retireStaleProposals,
+    countProposalsByStatus,
+    getStagingRevision,
     close,
   };
 }

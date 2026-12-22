@@ -642,9 +642,12 @@ describe("wikiwiz — help & version exit 0", () => {
 
   for (const flag of ["--version", "-v"]) {
     it(`prints branded version for: wikiwiz ${flag}`, () => {
+      const pkg = JSON.parse(
+        fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+      ) as { version: string };
       const result = runCli([flag]);
       assertStatus(result, 0, `wikiwiz ${flag}`);
-      assert.equal(result.stdout.trim(), "WikiWiz by Wizmodget v1.0.0");
+      assert.equal(result.stdout.trim(), `WikiWiz by Wizmodget v${pkg.version}`);
     });
   }
 });

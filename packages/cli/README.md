@@ -57,7 +57,7 @@ Matches the exact classifications emitted by `wikiwiz doctor` (`Native Hook` vs.
 | **Grok Build CLI** (`grok-build`) | 7 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
 | **AWS Kiro** (`kiro`) | 7 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
 
-> **Unsupported & deprecated:** Claude Desktop, `claude.ai`, and ChatGPT web/app are unsupported in `v1.0.0`. Legacy CLI targets `windsurf` (**Devin**, formerly Windsurf) and `cline` (**Replit / Cline**, formerly Cline) remain installable with a deprecation warning for backwards compatibility only.
+> **Unsupported & deprecated:** Claude Desktop, `claude.ai`, and ChatGPT web/app are unsupported in `v1.0.x`. Legacy CLI targets `windsurf` (**Devin**, formerly Windsurf) and `cline` (**Replit / Cline**, formerly Cline) remain installable with a deprecation warning for backwards compatibility only.
 
 ## Privacy & Offline Guarantee (`D014`)
 

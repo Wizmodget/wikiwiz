@@ -40,6 +40,7 @@ export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 
 export const PROPOSAL_BASE_FRESHNESS_VALUES = [
   "fresh",
+  "rebased",
   "stale-base",
 ] as const;
 
@@ -53,14 +54,248 @@ export function isProposalBaseFreshness(value: unknown): value is ProposalBaseFr
 }
 
 /**
+ * 3-way rebase evaluation outcomes for a staged proposal against current canonical document head
+ * (`D007` Sprint 18 amendment, `WOS-190` / `WOS-191` / `WOS-192`):
+ * - `"up-to-date"`: recorded `baseContentSha256` still matches current head (or fresh `create-node`).
+ * - `"auto-rebased"`: target advanced, but 3-way merge / additive composition succeeded with zero
+ *   overlapping edits or frontmatter conflicts; proposal stays 1-click approvable (`baseFreshness: "rebased"`).
+ * - `"conflict"`: genuine overlapping edit on the same paragraph/section or conflicting scalar
+ *   frontmatter; requires explicit `Keep both`, `Edit & combine`, or `Dismiss`.
+ * - `"missing-ancestor"`: target advanced and no common ancestor could be recovered (legacy draft
+ *   without `base_markdown`, `recent_changes.before_markdown`, or Git blob); requires explicit
+ *   `Keep both`, `Edit & combine`, or `Dismiss` rather than blind overwrite.
+ */
+export const PROPOSAL_REBASE_STATUSES = [
+  "up-to-date",
+  "auto-rebased",
+  "conflict",
+  "missing-ancestor",
+] as const;
+
+export type ProposalRebaseStatus = (typeof PROPOSAL_REBASE_STATUSES)[number];
+
+export function isProposalRebaseStatus(value: unknown): value is ProposalRebaseStatus {
+  return (
+    typeof value === "string" &&
+    (PROPOSAL_REBASE_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Where the 3-way proposal merger recovered the common ancestor Markdown (`WOS-190` / `WOS-191`).
+ */
+export type ProposalAncestorSource =
+  | "proposal-base-markdown"
+  | "recent-changes-receipt"
+  | "git-blob"
+  | "structured-patch"
+  | "none";
+
+/**
+ * Explicit additive composition modes carried by `ProposalAdditiveStructuredPatch`
+ * (`D007` Sprint 18 amendment, `WOS-190` / `WOS-191`).
+ */
+export const PROPOSAL_ADDITIVE_PATCH_MODES = [
+  "append-section",
+  "append-to-section",
+  "append-document-end",
+] as const;
+
+export type ProposalAdditivePatchMode = (typeof PROPOSAL_ADDITIVE_PATCH_MODES)[number];
+
+export function isProposalAdditivePatchMode(value: unknown): value is ProposalAdditivePatchMode {
+  return (
+    typeof value === "string" &&
+    (PROPOSAL_ADDITIVE_PATCH_MODES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Typed additive patch metadata persisted in `proposals.structured_patch_json` for `wikiwiz_capture`
+ * and append-only `patch-node` proposals (`WOS-190` / `WOS-191`).
+ *
+ * Preserving the descriptive heading, target section, and appended Markdown body explicitly allows
+ * concurrent independent captures targeting the same document to compose cleanly without colliding
+ * on a hardcoded heading or invalidating sibling drafts.
+ */
+export interface ProposalAdditiveStructuredPatch {
+  readonly kind: "additive-section" | "additive-append";
+  readonly mode: ProposalAdditivePatchMode;
+  /** Descriptive section heading (e.g. `"## Rate limit fallback"` or `"## Notes"`). */
+  readonly heading?: string;
+  /** Existing section heading to append under when `mode === "append-to-section"`. */
+  readonly targetSectionHeading?: string;
+  /** Concise plain-English capture title used to derive the heading. */
+  readonly captureTitle?: string;
+  /** Appended Markdown prose (paragraphs or bullets) added by this draft. */
+  readonly sectionBody: string;
+  /** Optional `wikiwiz_capture` kind (`"decision-hint" | "design-research" | "landmine-trap" | "working-note"`). */
+  readonly captureKind?: string;
+  /** Optional extra scopes introduced by the additive capture. */
+  readonly addedScopes?: readonly ScopeSelector[];
+  readonly [key: string]: unknown;
+}
+
+/**
+ * Structured JSON patch metadata persisted in `proposals.structured_patch_json`.
+ * Covers typed additive patches (`ProposalAdditiveStructuredPatch`), `D018` multi-author sync
+ * conflicts, Harvester plain titles, housekeeping markers, and forward-compatible patch objects.
+ */
+export type ProposalStructuredPatch =
+  | ProposalAdditiveStructuredPatch
+  | (Readonly<Record<string, unknown>> & {
+      readonly kind?: string;
+      readonly housekeeping?: boolean;
+      readonly harvesterPlainTitle?: string;
+    });
+
+/**
+ * Runtime type guard validating a `ProposalAdditiveStructuredPatch` payload (`WOS-190` / `WOS-191`).
+ */
+export function isProposalAdditiveStructuredPatch(
+  value: unknown,
+): value is ProposalAdditiveStructuredPatch {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.kind !== "additive-section" && record.kind !== "additive-append") {
+    return false;
+  }
+  if (!isProposalAdditivePatchMode(record.mode)) {
+    return false;
+  }
+  if (typeof record.sectionBody !== "string" || record.sectionBody.trim().length === 0) {
+    return false;
+  }
+  for (const optionalTextKey of [
+    "heading",
+    "targetSectionHeading",
+    "captureTitle",
+    "captureKind",
+  ] as const) {
+    if (record[optionalTextKey] !== undefined && typeof record[optionalTextKey] !== "string") {
+      return false;
+    }
+  }
+  if (
+    record.addedScopes !== undefined &&
+    (!Array.isArray(record.addedScopes) ||
+      record.addedScopes.some((entry) => typeof entry !== "string"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** One section-level overlap reported by the 3-way Markdown merger (zero Git conflict markers). */
+export interface MarkdownConflictSection {
+  readonly key: string;
+  readonly heading: string;
+  /** Current canonical document text (`ours`) for this section. */
+  readonly oursText: string;
+  /** Incoming/proposed draft text (`theirs`) for this section. */
+  readonly theirsText: string;
+  /** Common ancestor text for this section (`null` when unavailable or absent in base). */
+  readonly baseText: string | null;
+}
+
+/**
+ * Shared 3-way Markdown merger input contract (`packages/runtime/src/merge.ts`, `WOS-190` / `WOS-191`),
+ * reused by both `D018` Git sync (`storage.ts`) and `D007` Inbox proposal auto-rebasing (`proposals.ts`).
+ */
+export interface ThreeWayMarkdownMergeInput {
+  /** Common ancestor Markdown (`null` when unavailable). */
+  readonly baseMarkdown: string | null;
+  /** Current canonical document Markdown on disk / head (`ours`). */
+  readonly currentMarkdown: string;
+  /** Incoming or proposed Markdown document (`theirs`). */
+  readonly proposedMarkdown: string;
+  /** Optional additive patch intent enabling clean append/section composition. */
+  readonly structuredPatch?: ProposalStructuredPatch | null;
+}
+
+/**
+ * Deterministic 3-way frontmatter + section + append/paragraph-level Markdown merge result
+ * (`D018` §5 + `D007` Sprint 18 amendment, `sync_never_writes_git_conflict_markers: true`).
+ */
+export interface ThreeWayMarkdownMergeResult {
+  /** `true` when frontmatter and every body section composed cleanly with zero overlaps. */
+  readonly clean: boolean;
+  /** Composed Markdown preferring `currentMarkdown` (`ours`) on any conflicting section. */
+  readonly mergedMarkdown: string;
+  /** Composed Markdown preferring `proposedMarkdown` (`theirs`) on any conflicting section. */
+  readonly theirsPreferredMarkdown: string;
+  /**
+   * Deterministic non-destructive "Keep both" candidate composing current head plus incoming
+   * changes with zero Git `<<<<<<<` conflict markers (`WOS-190` / `WOS-191` / `WOS-192`).
+   */
+  readonly keepBothMarkdown?: string;
+  /** Conflicting sections requiring explicit human resolution (empty when `clean === true`). */
+  readonly conflictingSections: readonly MarkdownConflictSection[];
+  /** Count of disjoint or append-only sections composed automatically (collapsible in `Before & after`). */
+  readonly autoMergedSectionCount: number;
+  /** `true` when scalar YAML frontmatter keys conflicted (outside auto-merged `scopes` / `links`). */
+  readonly frontmatterConflict: boolean;
+  /** Conflicting frontmatter field names when `frontmatterConflict === true`. */
+  readonly conflictingFrontmatterKeys?: readonly string[];
+}
+
+/** Alias matching `storage.ts` naming so Git sync and proposal auto-rebase share one contract. */
+export type ThreeWayMergeResult = ThreeWayMarkdownMergeResult;
+
+/** Function contract implemented by `packages/runtime/src/merge.ts` (`WOS-191`). */
+export type ThreeWayMarkdownMerger = (
+  input: ThreeWayMarkdownMergeInput,
+) => ThreeWayMarkdownMergeResult;
+
+/**
+ * Complete 3-way rebase evaluation for one staged proposal against current canonical head
+ * (`D007` Sprint 18 amendment, `WOS-190` / `WOS-191`).
+ */
+export interface ProposalRebaseEvaluation {
+  readonly baseFreshness: ProposalBaseFreshness;
+  readonly rebaseStatus: ProposalRebaseStatus;
+  readonly ancestorSource: ProposalAncestorSource;
+  readonly headContentSha256: string | null;
+  /** Cleanly composed Markdown when `rebaseStatus === "auto-rebased"` (`null` otherwise). */
+  readonly rebasedMarkdown: string | null;
+  /** Non-destructive keep-both Markdown candidate on `"conflict"` / `"missing-ancestor"` (`null` when clean). */
+  readonly keepBothMarkdown: string | null;
+  readonly conflictSections: readonly MarkdownConflictSection[];
+  readonly autoMergedSectionCount: number;
+  readonly frontmatterConflict: boolean;
+  readonly conflictingFrontmatterKeys?: readonly string[];
+}
+
+/**
  * Evaluates whether a staged proposal's recorded `baseContentSha256` still matches the
- * canonical target node on `refs/heads/main` (`D007`, `WOS-44` / `WOS-45` / `WOS-46` / `WOS-47`).
+ * canonical target node on `refs/heads/main` (`D007`, `WOS-44` / `WOS-45` / `WOS-46` / `WOS-47`,
+ * amended in Sprint 18 `WOS-190` for 3-way auto-rebase).
+ *
+ * Callers supplying only SHAs keep exact legacy `"fresh" | "stale-base"` behavior. Callers
+ * supplying an evaluated `rebaseStatus` map `"auto-rebased"` -> `"rebased"` so cleanly rebased
+ * sibling drafts stay 1-click approvable while true conflicts and missing-ancestor drafts stay
+ * `"stale-base"` until resolved via `Keep both`, `Edit & combine`, or `Dismiss`.
  */
 export function computeProposalBaseFreshness(input: {
   readonly operation: ProposalOperation;
   readonly baseContentSha256: string | null | undefined;
   readonly currentHeadSha256: string | null | undefined;
+  readonly rebaseStatus?: ProposalRebaseStatus;
 }): ProposalBaseFreshness {
+  if (input.rebaseStatus !== undefined && isProposalRebaseStatus(input.rebaseStatus)) {
+    switch (input.rebaseStatus) {
+      case "up-to-date":
+        return "fresh";
+      case "auto-rebased":
+        return "rebased";
+      case "conflict":
+      case "missing-ancestor":
+        return "stale-base";
+    }
+  }
+
   const baseSha =
     typeof input.baseContentSha256 === "string" && input.baseContentSha256.trim().length > 0
       ? input.baseContentSha256.trim()
@@ -135,10 +370,15 @@ export interface ProposalSubmission {
   readonly targetRelativePath: string;
   /** Optional expected 64-char SHA-256 of existing target file for optimistic CAS conflict detection. */
   readonly baseContentSha256?: string;
+  /**
+   * Optional full canonical ancestor Markdown at staging time (`proposals.base_markdown`, `WOS-190`),
+   * enabling deterministic 3-way auto-rebase and conflict resolution when concurrent edits land.
+   */
+  readonly baseMarkdown?: string | null;
   /** Complete proposed Markdown document (or updated node representation) for Inbox preview and ratification. */
   readonly proposedMarkdown: string;
-  /** Optional structured JSON patch metadata (e.g. frontmatter/section operations). */
-  readonly structuredPatch?: Readonly<Record<string, unknown>>;
+  /** Optional structured JSON patch metadata (e.g. additive capture intent or frontmatter/section operations). */
+  readonly structuredPatch?: ProposalStructuredPatch | null;
   /** Human-readable explanation of why this Context Diff is proposed. */
   readonly rationale: string;
   /** Producer identifier (e.g. `"daily-harvester"`, `"weekly-gardener"`, `"cli"`, `"dsh-session:..."`). */
@@ -272,8 +512,10 @@ export interface StagedProposalRecord {
   readonly candidateEpistemicStatus: EpistemicStatus;
   readonly targetRelativePath: string;
   readonly baseContentSha256: string | null;
+  /** Persisted 3-way ancestor Markdown at staging time (`null` for legacy/create-node rows, `WOS-190`). */
+  readonly baseMarkdown?: string | null;
   readonly proposedMarkdown: string;
-  readonly structuredPatch: Readonly<Record<string, unknown>> | null;
+  readonly structuredPatch: ProposalStructuredPatch | null;
   readonly rationale: string;
   readonly producerId: string;
   readonly modelTier: ProposalProducerTier;
@@ -286,8 +528,10 @@ export interface StagedProposalRecord {
   readonly reviewedBy: string | null;
   readonly reviewNote: string | null;
   readonly appliedCommitSha: string | null;
-  /** Freshness of `baseContentSha256` against canonical `refs/heads/main` (`D007`, `WOS-44`). */
+  /** Freshness of `baseContentSha256` against canonical `refs/heads/main` (`D007`, `WOS-44` / `WOS-190`). */
   readonly baseFreshness?: ProposalBaseFreshness;
+  /** Optional 3-way rebase evaluation status when evaluated against current head (`WOS-190` / `WOS-191`). */
+  readonly rebaseStatus?: ProposalRebaseStatus;
   /** Current canonical target `contentSha256` on `refs/heads/main` when evaluated (`null` if absent). */
   readonly currentHeadSha256?: string | null;
   /** Optional 1-2 sentence plain-English change summary (`D007`, `WOS-44` / `WOS-46`). */
@@ -321,18 +565,55 @@ export const PROPOSAL_REVIEW_DECISIONS = [
 
 export type ProposalReviewDecision = (typeof PROPOSAL_REVIEW_DECISIONS)[number];
 
+/**
+ * Explicit merge/conflict resolution mode supplied alongside `ProposalReviewInput.decision`
+ * (`D007` Sprint 18 amendment, `WOS-190` / `WOS-191` / `WOS-192`).
+ *
+ * Preserves immutable `ProposalReviewDecision` (`telemetry.sqlite` CHECK constraint) and
+ * `ProposalStatus` (`staging.sqlite` CHECK constraint) while encoding how a diverged draft
+ * applies atomically against `expectedHeadSha256`:
+ * - `"rebased"` — apply the cleanly 3-way auto-rebased Markdown (`decision: "accept"`).
+ * - `"keep-both"` — apply the deterministic non-destructive keep-both candidate (`decision: "accept"` or `"edit-and-ratify"`).
+ * - `"manual-combine"` — apply human-edited combined Markdown (`decision: "edit-and-ratify"` with `editedMarkdown`).
+ */
+export const PROPOSAL_REVIEW_RESOLUTIONS = [
+  "rebased",
+  "keep-both",
+  "manual-combine",
+] as const;
+
+export type ProposalReviewResolution = (typeof PROPOSAL_REVIEW_RESOLUTIONS)[number];
+
+export function isProposalReviewResolution(value: unknown): value is ProposalReviewResolution {
+  return (
+    typeof value === "string" &&
+    (PROPOSAL_REVIEW_RESOLUTIONS as readonly string[]).includes(value)
+  );
+}
+
 export interface ProposalReviewInput {
   readonly proposalId: string;
   readonly decision: ProposalReviewDecision;
   readonly reviewer: string;
   /** Required explanation on `"reject"`, optional note on `"accept"` / `"edit-and-ratify"`. */
   readonly reason?: string;
-  /** Edited Markdown supplied when `decision === "edit-and-ratify"`. */
+  /** Edited Markdown supplied when `decision === "edit-and-ratify"` (or applied rebased Markdown). */
   readonly editedMarkdown?: string;
   /** Commit SHA recorded once the ratified Markdown change is committed. */
   readonly appliedCommitSha?: string;
   /** `true` when approved directly from the Inbox card without opening the inline document (`D020` §2). */
   readonly approveDirectly?: boolean;
+  /**
+   * Optional 64-char SHA-256 hex digest of the target document head observed at preview time
+   * (`D007` Sprint 18 atomic CAS, `WOS-190` / `WOS-191`). Allows approving cleanly rebased drafts,
+   * applying `"keep-both"`, or saving `"edit-and-ratify"` against the current document head while
+   * still rejecting with `409 CONFLICT` if the document changed *again* between preview and review.
+   */
+  readonly expectedHeadSha256?: string | null;
+  /**
+   * Optional conflict/rebase resolution strategy (`"rebased" | "keep-both" | "manual-combine"`).
+   */
+  readonly resolution?: ProposalReviewResolution;
 }
 
 export const CONTEXT_MISS_REASONS = [

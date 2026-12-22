@@ -20,6 +20,7 @@
  * ```
  * [Content_Types].xml
  * extension.vsixmanifest
+ * extension/CHANGELOG.md
  * extension/LICENSE.txt
  * extension/NOTICE.txt
  * extension/package.json      (extension identity + contributes, name normalized for Code-OSS)
@@ -146,6 +147,7 @@ ${linkProperties}
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="${VSIX_EXTENSION_ROOT}/package.json" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="${VSIX_EXTENSION_ROOT}/README.md" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Changelog" Path="${VSIX_EXTENSION_ROOT}/CHANGELOG.md" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="${VSIX_EXTENSION_ROOT}/LICENSE.txt" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="${VSIX_EXTENSION_ROOT}/icon.png" Addressable="true" />
   </Assets>
@@ -190,7 +192,8 @@ export function buildVsixEntries() {
   const webviewJs = path.join(VSIX_OUT_DIR, "webview.js");
   const licensePath = path.join(REPO_ROOT, "LICENSE");
   const noticePath = path.join(REPO_ROOT, "NOTICE");
-  for (const required of [extensionCjs, webviewJs, licensePath, noticePath]) {
+  const changelogPath = path.join(REPO_ROOT, "CHANGELOG.md");
+  for (const required of [extensionCjs, webviewJs, licensePath, noticePath, changelogPath]) {
     if (!fs.existsSync(required)) {
       throw new Error(
         `package-vsix: missing ${path.relative(REPO_ROOT, required)}; run build-extension.mjs and build-webview.mjs first`,
@@ -206,6 +209,10 @@ export function buildVsixEntries() {
     {
       name: OPC_MANIFEST_PATH,
       data: Buffer.from(renderVsixManifest(pkg), "utf8"),
+    },
+    {
+      name: `${VSIX_EXTENSION_ROOT}/CHANGELOG.md`,
+      data: fs.readFileSync(changelogPath),
     },
     {
       name: `${VSIX_EXTENSION_ROOT}/LICENSE.txt`,

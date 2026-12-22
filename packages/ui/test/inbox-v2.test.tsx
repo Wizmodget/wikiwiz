@@ -822,7 +822,7 @@ test("WOS-151: single-column 660px Inbox feed, zero <select>, zero Refresh, zero
     assert.equal(findAll(container, (el) => el.tagName === "SELECT").length, 0);
     assert.equal(findOne(container, (el) => el.getAttribute("data-action") === "refresh-inbox"), null);
 
-    // 2. Stale-base draft shows amber notice + Dismiss outdated draft + Open in doc, no Caught up
+    // 2. Stale-base draft shows calm neutral overlap notice + Dismiss + Edit & combine, no Caught up
     const staleItem = makeItem(
       {
         proposalId: "prop-stale",
@@ -853,8 +853,8 @@ test("WOS-151: single-column 660px Inbox feed, zero <select>, zero Refresh, zero
       (el) => el.getAttribute("data-action") === "quick-dismiss-proposal",
     );
     assert.ok(dismissBtn);
-    assert.match(collectText(dismissBtn), /Dismiss outdated draft/);
-    assert.ok(findOne(container, (el) => el.getAttribute("data-action") === "open-in-doc"));
+    assert.equal(collectText(dismissBtn).trim(), "Dismiss");
+    assert.ok(findOne(container, (el) => el.getAttribute("data-action") === "edit-combine-proposal"));
 
     // 3. InlineDocumentProposals renders collapsed-by-default Sources (2) disclosure
     root.render(

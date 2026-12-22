@@ -142,7 +142,9 @@ export type InboxOpenForm =
 
 const CLOSED_FORM: InboxOpenForm = { kind: "closed" };
 
-function buildPendingProposalsListParams(scope: WikiWebActiveScope): ProposalsListParams {
+function buildPendingProposalsListParams(
+  scope: Pick<WikiWebActiveScope, "mode" | "workspacePath">,
+): ProposalsListParams {
   return {
     scopeMode: scope.mode,
     ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
@@ -243,7 +245,8 @@ export function InboxActions({
       ? t("retireDocAction")
       : resolvedBrief.reasonPill === "team-conflict"
         ? t("teamConflictUseTheirs")
-        : item.proposal.operation === "create-node" && item.currentTargetNode === null
+        : (item.proposal.operation === "create-node" &&
+            (item.currentTargetNode === null || item.currentTargetNode === undefined))
           ? t("inlineCertifyNewAction")
           : t("actionAccept");
   const rejectLabel =
@@ -455,10 +458,18 @@ export interface InboxViewProps extends WikiWebInboxViewProps {
   readonly onApproveDirectly?: (item: InboxProposalItem) => void | Promise<void>;
   /** Optional quick-dismiss handler for Inbox cards (`D020`). */
   readonly onQuickDismiss?: (item: InboxProposalItem) => void | Promise<void>;
-  /** Optional `✦ Draft combined` handoff for `team-conflict` drafts (`D020`). */
+  /** Optional `Edit & combine` handler for diverged Inbox cards (`WOS-192`). */
+  readonly onEditCombine?: (item: InboxProposalItem) => void | Promise<void>;
+  /** Optional `✦ Draft combined` handoff for `team-conflict` / diverged drafts (`D020`, `WOS-192`). */
   readonly onDraftCombined?: (item: InboxProposalItem) => void;
   /** Optional Undo callback for the post-approve Undo toast (`D018`). */
   readonly onUndoChange?: (changeId: string) => void | Promise<void>;
+  /**
+   * Monotonic refresh nonce from the shell (local SQLite revision poller, host push subscription,
+   * or inline mutation). Increments trigger a silent background reload preserving active selection,
+   * expanded disclosures, and any in-progress inline edit form without a full-screen loading flash.
+   */
+  readonly externalRefreshNonce?: number;
 }
 
 export function InboxView({
@@ -474,8 +485,10 @@ export function InboxView({
   onOpenRecentChanges,
   onApproveDirectly,
   onQuickDismiss,
+  onEditCombine,
   onDraftCombined,
   onUndoChange,
+  externalRefreshNonce,
 }: InboxViewProps): JSX.Element {
   const tr = useMemo(() => createInboxTranslate(t, locale), [t, locale]);
 
@@ -507,57 +520,104 @@ export function InboxView({
       buildPendingProposalsListParams({
         mode: scope.mode,
         workspacePath: scope.workspacePath,
-        workspaceSummary: scope.workspaceSummary,
       }),
-    [scope.mode, scope.workspacePath, scope.workspaceSummary],
+    [scope.mode, scope.workspacePath],
   );
 
-  const loadProposals = useCallback(async () => {
-    const requestSeq = requestSeqRef.current + 1;
-    requestSeqRef.current = requestSeq;
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const result = await rpc.listProposals(listParams);
-      if (requestSeq !== requestSeqRef.current) {
-        return;
+  const loadProposals = useCallback(
+    async (options?: { readonly silent?: boolean }) => {
+      const silent = options?.silent === true;
+      const requestSeq = requestSeqRef.current + 1;
+      requestSeqRef.current = requestSeq;
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
       }
-      setItems(result.items);
-      setCounts(result.countsByStatus);
-      setAutoSavedTodayCount(result.autoSavedTodayCount ?? 0);
-      onPendingCountChangeRef.current?.(result.countsByStatus.pending ?? 0);
+      try {
+        const result = await rpc.listProposals(listParams);
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
+        const nextItems = Array.isArray(result?.items) ? result.items : [];
+        const nextCounts =
+          result?.countsByStatus !== undefined && result?.countsByStatus !== null
+            ? result.countsByStatus
+            : null;
+        const nextAutoSaved =
+          result?.autoSavedTodayCount !== undefined && result?.autoSavedTodayCount !== null
+            ? result.autoSavedTodayCount
+            : 0;
+        const nextPendingCount =
+          nextCounts !== null && nextCounts.pending !== undefined && nextCounts.pending !== null
+            ? nextCounts.pending
+            : nextItems.filter((item) => item.proposal?.status === "pending").length;
 
-      const currentSelected = selectedProposalIdRef.current;
-      const selectionStillPresent =
-        currentSelected !== null &&
-        result.items.some((item) => item.proposal.proposalId === currentSelected);
-      if (!selectionStillPresent) {
-        onSelectProposalRef.current(result.items[0]?.proposal.proposalId ?? null);
+        setItems(nextItems);
+        setCounts(nextCounts);
+        setAutoSavedTodayCount(nextAutoSaved);
+        if (silent) {
+          setLoadError(null);
+        }
+        onPendingCountChangeRef.current?.(nextPendingCount);
+
+        const currentSelected = selectedProposalIdRef.current;
+        const selectionStillPresent =
+          currentSelected !== null &&
+          currentSelected !== undefined &&
+          nextItems.some((item) => item.proposal?.proposalId === currentSelected);
+        if (!selectionStillPresent) {
+          onSelectProposalRef.current(nextItems[0]?.proposal?.proposalId ?? null);
+        }
+      } catch (error) {
+        if (requestSeq !== requestSeqRef.current) {
+          return;
+        }
+        if (!silent) {
+          setItems([]);
+          setCounts(null);
+          setLoadError(describeError(error));
+        }
+      } finally {
+        if (!silent && requestSeq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
-    } catch (error) {
-      if (requestSeq !== requestSeqRef.current) {
-        return;
-      }
-      setItems([]);
-      setCounts(null);
-      setLoadError(describeError(error));
-    } finally {
-      if (requestSeq === requestSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [rpc, listParams]);
+    },
+    [rpc, listParams],
+  );
+
+  const prevRpcRef = useRef<InboxViewProps["rpc"] | null>(null);
+  const prevListParamsRef = useRef<ProposalsListParams | null>(null);
+  const prevReloadTokenRef = useRef<number>(reloadToken);
+  const prevExternalRefreshNonceRef = useRef<number | undefined>(externalRefreshNonce);
 
   useEffect(() => {
-    void loadProposals();
-  }, [loadProposals, reloadToken]);
+    const rpcChanged = prevRpcRef.current !== rpc;
+    const scopeChanged = prevListParamsRef.current !== listParams;
+    const reloadChanged = prevReloadTokenRef.current !== reloadToken;
+    const externalChanged =
+      externalRefreshNonce !== undefined &&
+      prevExternalRefreshNonceRef.current !== externalRefreshNonce;
+    prevRpcRef.current = rpc;
+    prevListParamsRef.current = listParams;
+    prevReloadTokenRef.current = reloadToken;
+    prevExternalRefreshNonceRef.current = externalRefreshNonce;
+
+    if (rpcChanged || scopeChanged) {
+      void loadProposals({ silent: false });
+      return;
+    }
+    if (reloadChanged || externalChanged) {
+      void loadProposals({ silent: true });
+    }
+  }, [loadProposals, rpc, listParams, reloadToken, externalRefreshNonce]);
 
   const activeItem = useMemo<InboxProposalItem | null>(() => {
     if (items.length === 0) {
       return null;
     }
-    if (selectedProposalId !== null) {
-      const selected = items.find((item) => item.proposal.proposalId === selectedProposalId);
+    if (selectedProposalId !== null && selectedProposalId !== undefined) {
+      const selected = items.find((item) => item.proposal?.proposalId === selectedProposalId);
       if (selected) {
         return selected;
       }
@@ -706,6 +766,15 @@ export function InboxView({
         decision: "edit-and-ratify",
         reviewer: WIKIWEB_INBOX_REVIEWER,
         editedMarkdown: draft,
+        ...(pendingItem.baseFreshness === "stale-base"
+          ? {
+              expectedHeadSha256:
+                (pendingItem as { readonly headContentSha256?: string | null }).headContentSha256 ??
+                pendingItem.currentHeadSha256 ??
+                null,
+              resolution: "manual-combine" as const,
+            }
+          : {}),
       },
       "editedRatifiedNotice",
     );
@@ -733,17 +802,91 @@ export function InboxView({
         }
         return;
       }
+      const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+      const headSha =
+        (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+        item.currentHeadSha256 ??
+        null;
+      const isRebased = item.baseFreshness === "rebased" || rebaseStatus === "auto-rebased";
       await runReview(
         {
           proposalId: item.proposal.proposalId,
           decision: "accept",
           reviewer: WIKIWEB_INBOX_REVIEWER,
           approveDirectly: true,
+          ...(isRebased ? { resolution: "rebased" as const, expectedHeadSha256: headSha } : {}),
         },
         "directApprovedNotice",
       );
     },
     [onApproveDirectly, runReview, tr],
+  );
+
+  const handleKeepBoth = useCallback(
+    async (item: InboxProposalItem) => {
+      const headSha =
+        (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+        item.currentHeadSha256 ??
+        null;
+      await runReview(
+        {
+          proposalId: item.proposal.proposalId,
+          decision: "accept",
+          reviewer: WIKIWEB_INBOX_REVIEWER,
+          approveDirectly: true,
+          resolution: "keep-both",
+          expectedHeadSha256: headSha,
+        },
+        "directApprovedNotice",
+      );
+    },
+    [runReview],
+  );
+
+  const handleApproveGroupAll = useCallback(
+    async (group: InboxProposalGroup) => {
+      setSubmitting(true);
+      setActionError(null);
+      setNotice(null);
+      try {
+        for (const item of group.items) {
+          if (onApproveDirectly) {
+            await onApproveDirectly(item);
+            continue;
+          }
+          const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+          const headSha =
+            (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+            item.currentHeadSha256 ??
+            null;
+          const isRebased = item.baseFreshness === "rebased" || rebaseStatus === "auto-rebased";
+          await rpc.reviewProposal({
+            ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
+              ? { workspacePath: scope.workspacePath }
+              : {}),
+            review: {
+              proposalId: item.proposal.proposalId,
+              decision: "accept",
+              reviewer: WIKIWEB_INBOX_REVIEWER,
+              approveDirectly: true,
+              ...(isRebased ? { resolution: "rebased" as const, expectedHeadSha256: headSha } : {}),
+            },
+          });
+        }
+        setNotice(tr("directApprovedNotice"));
+        setReloadToken((value) => value + 1);
+        try {
+          await navigation.refreshWorkspaceStatus();
+        } catch {
+          // Shell status refresh failure never masks approval success.
+        }
+      } catch (error) {
+        setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [navigation, onApproveDirectly, rpc, scope.workspacePath, tr],
   );
 
   const handleQuickDismiss = useCallback(
@@ -1091,9 +1234,35 @@ export function InboxView({
         onApproveDirectly={(item) => {
           void handleApproveDirectly(item);
         }}
+        onApproveGroupAll={(group) => {
+          void handleApproveGroupAll(group);
+        }}
+        onKeepBoth={(item) => {
+          void handleKeepBoth(item);
+        }}
         onQuickDismiss={(item) => {
           void handleQuickDismiss(item);
         }}
+        {...(onEditCombine
+          ? {
+              onEditCombine: (item: InboxProposalItem) => {
+                void onEditCombine(item);
+              },
+            }
+          : {
+              onEditCombine: (item: InboxProposalItem) => {
+                onSelectProposal(item.proposal.proposalId);
+                const keepBoth = (item as { readonly keepBothMarkdown?: string | null })
+                  .keepBothMarkdown;
+                setOpenForm({
+                  kind: "edit",
+                  draft:
+                    typeof keepBoth === "string" && keepBoth.trim().length > 0
+                      ? keepBoth
+                      : item.proposal.proposedMarkdown,
+                });
+              },
+            })}
         {...(onDraftCombined ? { onDraftCombined } : {})}
         onOpenGroupInDoc={handleOpenGroupInDoc}
       />

@@ -207,6 +207,71 @@ export function buildMcpAppThemeCss(defaultColorScheme: WikiWebColorScheme = "da
     "  --ww-fb-success: #4ade80;",
     "}",
     "",
+    "@media (prefers-color-scheme: dark) {",
+    "  :root {",
+    "    color-scheme: dark;",
+    "    --ww-fb-bg-base: #16171a;",
+    "    --ww-fb-bg-1: #1c1e22;",
+    "    --ww-fb-bg-2: #23262b;",
+    "    --ww-fb-bg-3: #2b2f36;",
+    "    --ww-fb-text-1: #eceef2;",
+    "    --ww-fb-text-2: #9ea4b0;",
+    "    --ww-fb-text-3: #707784;",
+    "    --ww-fb-border-1: rgba(255, 255, 255, 0.08);",
+    "    --ww-fb-border-2: rgba(255, 255, 255, 0.13);",
+    "    --ww-fb-border-3: rgba(255, 255, 255, 0.2);",
+    "    --ww-fb-accent: #4ea1ff;",
+    "    --ww-fb-button-fill: #2563eb;",
+    "    --ww-fb-button-hover: #1d4ed8;",
+    "    --ww-fb-error: #f87171;",
+    "    --ww-fb-warn: #fbbf24;",
+    "    --ww-fb-success: #4ade80;",
+    "  }",
+    "}",
+    "",
+    "@media (prefers-color-scheme: light) {",
+    "  :root {",
+    "    color-scheme: light;",
+    "    --ww-fb-bg-base: #ffffff;",
+    "    --ww-fb-bg-1: #f7f8fa;",
+    "    --ww-fb-bg-2: #eff1f5;",
+    "    --ww-fb-bg-3: #e5e8ef;",
+    "    --ww-fb-text-1: #181a1f;",
+    "    --ww-fb-text-2: #555b66;",
+    "    --ww-fb-text-3: #808794;",
+    "    --ww-fb-border-1: rgba(15, 23, 42, 0.08);",
+    "    --ww-fb-border-2: rgba(15, 23, 42, 0.13);",
+    "    --ww-fb-border-3: rgba(15, 23, 42, 0.2);",
+    "    --ww-fb-accent: #2563eb;",
+    "    --ww-fb-button-fill: #2563eb;",
+    "    --ww-fb-button-hover: #1d4ed8;",
+    "    --ww-fb-error: #dc2626;",
+    "    --ww-fb-warn: #d97706;",
+    "    --ww-fb-success: #16a34a;",
+    "  }",
+    "}",
+    "",
+    `[${WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE}="dark"],`,
+    '[data-theme="dark"] {',
+    "  color-scheme: dark;",
+    "  --ww-fb-bg-base: #16171a;",
+    "  --ww-fb-bg-1: #1c1e22;",
+    "  --ww-fb-bg-2: #23262b;",
+    "  --ww-fb-bg-3: #2b2f36;",
+    "  --ww-fb-text-1: #eceef2;",
+    "  --ww-fb-text-2: #9ea4b0;",
+    "  --ww-fb-text-3: #707784;",
+    "  --ww-fb-border-1: rgba(255, 255, 255, 0.08);",
+    "  --ww-fb-border-2: rgba(255, 255, 255, 0.13);",
+    "  --ww-fb-border-3: rgba(255, 255, 255, 0.2);",
+    "  --ww-fb-accent: #4ea1ff;",
+    "  --ww-fb-button-fill: #2563eb;",
+    "  --ww-fb-button-hover: #1d4ed8;",
+    "  --ww-fb-error: #f87171;",
+    "  --ww-fb-warn: #fbbf24;",
+    "  --ww-fb-success: #4ade80;",
+    "}",
+    "",
     `[${WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE}="light"],`,
     '[data-theme="light"] {',
     "  color-scheme: light;",
@@ -239,6 +304,7 @@ export function buildMcpAppThemeCss(defaultColorScheme: WikiWebColorScheme = "da
     "  padding: 0;",
     "  width: 100%;",
     "  height: 100%;",
+    "  background: var(--dsw-alias-bg-base);",
     "}",
     "",
     "body {",
@@ -267,6 +333,10 @@ export function buildMcpAppThemeCss(defaultColorScheme: WikiWebColorScheme = "da
     "}",
     "",
     `#${WIKIWIZ_MCP_APP_BOOT_ID} {`,
+    "  position: fixed;",
+    "  inset: 0;",
+    "  z-index: 9999;",
+    "  background: var(--dsw-alias-bg-base);",
     "  display: flex;",
     "  flex-direction: column;",
     "  gap: 6px;",
@@ -347,27 +417,61 @@ export interface RenderMcpAppHtmlOptions {
   readonly title?: string;
 }
 
+const MAX_CUSTOM_HTML_CACHE_ENTRIES = 8;
+const cachedDefaultHtml = new Map<string, string>();
+const cachedCustomHtml = new Map<string, { readonly bundleJs: string; readonly html: string }>();
+
 export function renderMcpAppHtml(options: RenderMcpAppHtmlOptions = {}): string {
-  const colorScheme = options.colorScheme ?? "dark";
+  const explicitColorScheme = options.colorScheme;
+  const colorScheme = explicitColorScheme ?? "dark";
   const locale =
     options.locale !== undefined && options.locale.trim().length > 0
       ? options.locale.trim()
       : "en";
   const title = options.title ?? "WikiWiz";
-  const bundleJs = options.bundleJs ?? readDefaultMcpAppBundle();
-  const safeInlineScript = escapeInlineScriptContent(bundleJs);
+  const useDefaultBundle = options.bundleJs === undefined;
+  const cacheKey = `${explicitColorScheme ?? "auto"}\0${locale}\0${title}`;
 
-  return `<!DOCTYPE html>
-<html lang="${escapeAttribute(locale)}" data-theme="${colorScheme === "light" ? "light" : "dark"}" ${WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE}="${colorScheme}">
+  if (useDefaultBundle) {
+    const cached = cachedDefaultHtml.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+  } else {
+    const cached = cachedCustomHtml.get(cacheKey);
+    if (cached !== undefined && cached.bundleJs === options.bundleJs) {
+      return cached.html;
+    }
+  }
+
+  const bundleJs = useDefaultBundle ? readDefaultMcpAppBundle() : (options.bundleJs as string);
+  const safeInlineScript = escapeInlineScriptContent(bundleJs);
+  const htmlThemeAttrs =
+    explicitColorScheme !== undefined
+      ? ` data-theme="${explicitColorScheme === "light" ? "light" : "dark"}" ${WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE}="${explicitColorScheme}"`
+      : "";
+  const bodyThemeAttr =
+    explicitColorScheme !== undefined
+      ? ` ${WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE}="${explicitColorScheme}"`
+      : "";
+  const metaColorScheme =
+    explicitColorScheme !== undefined
+      ? explicitColorScheme === "light"
+        ? "light"
+        : "dark"
+      : "light dark";
+
+  const html = `<!DOCTYPE html>
+<html lang="${escapeAttribute(locale)}"${htmlThemeAttrs}>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta name="color-scheme" content="${colorScheme === "light" ? "light" : "dark"}" />
+<meta name="color-scheme" content="${metaColorScheme}" />
 <title>${escapeAttribute(title)}</title>
 <style>
 ${buildMcpAppThemeCss(colorScheme)}</style>
 </head>
-<body ${WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE}="${colorScheme}">
+<body${bodyThemeAttr}>
 <div id="${WIKIWIZ_MCP_APP_BOOT_ID}" role="status" aria-live="polite">
 <span class="ww-boot-mark">WikiWiz</span>
 <span class="ww-boot-note">Opening your project knowledge...</span>
@@ -379,4 +483,18 @@ ${safeInlineScript}
 </body>
 </html>
 `;
+
+  if (useDefaultBundle) {
+    cachedDefaultHtml.set(cacheKey, html);
+  } else {
+    if (cachedCustomHtml.size >= MAX_CUSTOM_HTML_CACHE_ENTRIES) {
+      const oldestKey = cachedCustomHtml.keys().next().value;
+      if (oldestKey !== undefined) {
+        cachedCustomHtml.delete(oldestKey);
+      }
+    }
+    cachedCustomHtml.set(cacheKey, { bundleJs, html });
+  }
+
+  return html;
 }

@@ -1268,9 +1268,24 @@ body[data-ds-dark-theme] .ww-atlas-pill-btn:hover {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding-bottom: 12px;
+  gap: 8px 12px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--dsw-alias-border-l3);
+}
+
+.ww-atlas-editor-head-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ww-atlas-editor-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .ww-atlas-editor-title {
@@ -1416,9 +1431,14 @@ body[data-ds-dark-theme] .ww-atlas-pill-btn:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 8px;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l3);
+}
+
+.ww-atlas-editor-rationale {
+  flex: 1 1 200px;
+  min-width: 180px;
 }
 
 .ww-atlas-editor-actions {
