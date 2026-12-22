@@ -1,0 +1,387 @@
+name: Release WikiWiz
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (e.g. v1.0.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build, verify, and audit without publishing to external registries"
+        required: false
+        default: false
+        type: boolean
+      channels:
+        description: "Comma-separated channels to publish (all, or subset of: npm,vsce,ovsx,mcp,github)"
+        required: false
+        default: "all"
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    name: Build, Verify & Publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Resolve release tag and channels
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_CHANNELS: ${{ inputs.channels }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+            dry_run="${INPUT_DRY_RUN:-false}"
+            channels="${INPUT_CHANNELS:-all}"
+          else
+            tag="$REF_NAME"
+            dry_run="false"
+            channels="all"
+          fi
+
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$tag' (expected vX.Y.Z)."
+            exit 1
+          fi
+
+          version="${tag#v}"
+          has_channel() {
+            local needle="$1"
+            [[ "$channels" == "all" ]] && return 0
+            [[ ",${channels}," == *",${needle},"* ]]
+          }
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "dry_run=$dry_run"
+            echo "do_npm=$(has_channel npm && echo true || echo false)"
+            echo "do_vsce=$(has_channel vsce && echo true || echo false)"
+            echo "do_ovsx=$(has_channel ovsx && echo true || echo false)"
+            echo "do_mcp=$(has_channel mcp && echo true || echo false)"
+            echo "do_github=$(has_channel github && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release: tag=$tag version=$version dry_run=$dry_run channels=$channels"
+
+      - name: Checkout tagged release commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Verify cross-package version lockstep and CHANGELOG.md
+        id: changelog
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          version = os.environ["VERSION"]
+
+          def check_json_version(path: str, data: dict, key: str = "version") -> None:
+              actual = data.get(key)
+              if actual != version:
+                  raise SystemExit(f"{path}: {key} is {actual!r}, expected {version!r}")
+
+          with open("package.json", "r", encoding="utf-8") as f:
+              check_json_version("package.json", json.load(f))
+
+          with open("server.json", "r", encoding="utf-8") as f:
+              srv = json.load(f)
+              check_json_version("server.json", srv)
+              for idx, pkg in enumerate(srv.get("packages") or []):
+                  if isinstance(pkg, dict):
+                      check_json_version(f"server.json packages[{idx}]", pkg)
+
+          for name in sorted(os.listdir("packages")):
+              pkg_path = os.path.join("packages", name, "package.json")
+              if os.path.isfile(pkg_path):
+                  with open(pkg_path, "r", encoding="utf-8") as f:
+                      check_json_version(pkg_path, json.load(f))
+
+          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+              body = f.read()
+
+          m = re.search(rf"^## \[{re.escape(version)}\](?:\s*-\s*\S.*)?\s*$", body, re.MULTILINE)
+          if not m:
+              raise SystemExit(f"CHANGELOG.md is missing '## [{version}]' heading")
+          rest = body[m.end():]
+          nxt = re.search(r"^## \[", rest, re.MULTILINE)
+          section = (rest[:nxt.start()] if nxt else rest).strip()
+          if len(section) < 12:
+              raise SystemExit(f"CHANGELOG.md section '## [{version}]' is empty")
+
+          # Promote subsection headings (### -> ##) for standalone GitHub Release notes.
+          section = re.sub(r"^### ", "## ", section, flags=re.MULTILINE)
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "changelog-section.md"), "w", encoding="utf-8") as out:
+              out.write(section + "\n")
+
+          print(f"Verified version lockstep ({version}) and extracted CHANGELOG.md section ({len(section)} chars).")
+          PY
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages and package VS Code VSIX
+        id: build
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          pnpm build
+          pnpm --filter @wikiwiz/vscode build
+          pnpm typecheck
+
+          vsix_path="packages/vscode/dist/wikiwiz-vscode-${VERSION}.vsix"
+          if [[ ! -f "$vsix_path" ]]; then
+            echo "::error::Expected VSIX at $vsix_path"
+            exit 1
+          fi
+          vsix_sha="$(sha256sum "$vsix_path" | awk '{print $1}')"
+          {
+            echo "vsix_path=$vsix_path"
+            echo "vsix_sha=$vsix_sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Built $vsix_path (sha256: $vsix_sha)"
+
+      - name: Verify publish-bundle invariants and VSIX integrity
+        env:
+          WIKIWIZ_HOME: ${{ runner.temp }}/wikiwiz-ci-home
+        run: |
+          set -euo pipefail
+          mkdir -p "$WIKIWIZ_HOME"
+          node --test packages/cli/dist/publish-bundle.test.js
+          (cd packages/vscode && pnpm exec tsc -p ./tsconfig.test.json && node --import ./scripts/test-runtime.mjs --test dist/__tests__/test/vsix.test.js)
+
+      - name: Publish npm packages (wikiwiz & wikiwiz-dsh-plugin)
+        id: npm
+        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.do_npm == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npmrc_file=""
+          cleanup() { [[ -n "$npmrc_file" ]] && rm -f "$npmrc_file"; }
+          trap cleanup EXIT
+
+          auth_mode="OIDC Trusted Publishing"
+          if [[ -n "$NPM_TOKEN" ]]; then
+            npmrc_file="${RUNNER_TEMP}/npmrc-publish"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$npmrc_file"
+            chmod 600 "$npmrc_file"
+            export NPM_CONFIG_USERCONFIG="$npmrc_file"
+            auth_mode="NPM_TOKEN"
+          fi
+          echo "npm auth mode: $auth_mode (npm $(npm --version))"
+
+          published_summary=""
+          for spec in "packages/cli:wikiwiz" "packages/dsh-plugin:wikiwiz-dsh-plugin"; do
+            dir="${spec%%:*}"
+            pkg="${spec#*:}"
+            existing="$(npm view "${pkg}@${VERSION}" version 2>/dev/null || true)"
+            if [[ "$existing" == "$VERSION" ]]; then
+              echo "${pkg}@${VERSION} is already published on npm — skipping."
+              published_summary="${published_summary}${pkg}: already live; "
+              continue
+            fi
+            echo "Publishing ${pkg}@${VERSION} from ${dir}..."
+            (cd "$dir" && npm publish --access public --provenance)
+            published_summary="${published_summary}${pkg}: published; "
+          done
+          echo "status=${published_summary}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish VS Code extension to VS Code Marketplace
+        id: vsce
+        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.do_vsce == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VSIX_PATH: ${{ steps.build.outputs.vsix_path }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          latest="$(npx --yes @vscode/vsce@4.1.1 show wizmodget.wikiwiz-vscode --json 2>/dev/null \
+            | node -e 'const s = require("fs").readFileSync(0,"utf8"); try { const d = JSON.parse(s); console.log(d.versions?.[0]?.version ?? ""); } catch { console.log(""); }' \
+            || true)"
+          if [[ "$latest" == "$VERSION" ]]; then
+            echo "wizmodget.wikiwiz-vscode@${VERSION} is already live on VS Code Marketplace — skipping."
+            echo "status=already live" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$VSCE_PAT" ]]; then
+            echo "Publishing $VSIX_PATH to VS Code Marketplace via VSCE_PAT..."
+            npx --yes @vscode/vsce@4.1.1 publish --packagePath "$VSIX_PATH"
+          else
+            echo "Publishing $VSIX_PATH to VS Code Marketplace via OIDC Trusted Publishing..."
+            npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath "$VSIX_PATH"
+          fi
+          echo "status=published" >> "$GITHUB_OUTPUT"
+
+      - name: Publish VS Code extension to Open VSX
+        id: ovsx
+        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.do_ovsx == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VSIX_PATH: ${{ steps.build.outputs.vsix_path }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          ovsx_body="$(curl -fsS "https://open-vsx.org/api/wizmodget/wikiwiz-vscode/${VERSION}" 2>/dev/null || true)"
+          ovsx_ver="$(printf '%s' "$ovsx_body" \
+            | node -e 'const s = require("fs").readFileSync(0,"utf8"); try { const d = JSON.parse(s); console.log(d.version ?? ""); } catch { console.log(""); }')"
+          if [[ "$ovsx_ver" == "$VERSION" ]]; then
+            echo "wizmodget.wikiwiz-vscode@${VERSION} is already live on Open VSX — skipping."
+            echo "status=already live" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$OVSX_PAT" ]]; then
+            echo "Publishing $VSIX_PATH to Open VSX via OVSX_PAT..."
+            npx --yes ovsx@1.5.0 publish --skip-duplicate "$VSIX_PATH" -p "$OVSX_PAT"
+          else
+            echo "Publishing $VSIX_PATH to Open VSX via OIDC Trusted Publishing..."
+            npx --yes ovsx@1.5.0 publish --skip-duplicate --trusted-publishing "$VSIX_PATH"
+          fi
+          echo "status=published" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Official MCP Registry (com.wizmodget/wikiwiz)
+        id: mcp
+        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.do_mcp == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          http_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+            "https://registry.modelcontextprotocol.io/v0.1/servers/com.wizmodget%2Fwikiwiz/versions/${VERSION}" || true)"
+          if [[ "$http_code" == "200" ]]; then
+            echo "com.wizmodget/wikiwiz@${VERSION} is already live in the Official MCP Registry — skipping."
+            echo "status=already live" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "$MCP_PRIVATE_KEY" ]]; then
+            echo "::error::Missing MCP_PRIVATE_KEY secret required for DNS auth on wizmodget.com (v=MCPv1; k=ed25519)."
+            exit 1
+          fi
+
+          mcp_ver="1.8.37"
+          mcp_sha="b02fb3df0a3ae35a1ebcf66cf64f367890360ac7a143c8a2a597f541586be4e4"
+          mcp_dir="${RUNNER_TEMP}/mcp-publisher"
+          mkdir -p "$mcp_dir"
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v${mcp_ver}/mcp-publisher_linux_amd64.tar.gz" \
+            -o "${mcp_dir}/mcp-publisher.tar.gz"
+          echo "${mcp_sha}  ${mcp_dir}/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "${mcp_dir}/mcp-publisher.tar.gz" -C "$mcp_dir"
+          chmod +x "${mcp_dir}/mcp-publisher"
+
+          "${mcp_dir}/mcp-publisher" wait-for-npm --timeout 5m server.json
+          "${mcp_dir}/mcp-publisher" login dns --domain wizmodget.com
+          "${mcp_dir}/mcp-publisher" publish
+          echo "status=published" >> "$GITHUB_OUTPUT"
+
+      - name: Create or verify GitHub Release
+        id: ghrelease
+        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.do_github == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VSIX_PATH: ${{ steps.build.outputs.vsix_path }}
+          VSIX_SHA: ${{ steps.build.outputs.vsix_sha }}
+        run: |
+          set -euo pipefail
+          vsix_name="$(basename "$VSIX_PATH")"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            if printf '%s\n' "$existing_assets" | grep -qxF "$vsix_name"; then
+              echo "GitHub Release $TAG already exists with $vsix_name — skipping."
+              echo "status=already live" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            gh release upload "$TAG" "$VSIX_PATH"
+            echo "status=asset uploaded" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "# WikiWiz by Wizmodget ${TAG}"
+            echo ""
+            cat "${RUNNER_TEMP}/changelog-section.md"
+            echo ""
+            echo "## Install / Upgrade"
+            echo ""
+            echo "Requires **Node.js \`>= 22.16.0\`** (Node 24+ LTS recommended; uses built-in \`node:sqlite\` with FTS5)."
+            echo ""
+            echo "- **CLI & MCP server (npm):** \`npm install -g wikiwiz@${VERSION}\`"
+            echo "- **VS Code extension (\`.vsix\`):** Update \`wizmodget.wikiwiz-vscode\` from the VS Code Marketplace / Open VSX, or download the attached \`${vsix_name}\` (\`sha256: ${VSIX_SHA}\`)."
+            echo "- **DeepSeek Harness (DSH) plugin (npm):** \`wikiwiz-dsh-plugin@${VERSION}\`"
+            echo "- **Official MCP Registry:** \`com.wizmodget/wikiwiz\`"
+            echo ""
+            echo "## Links"
+            echo "- Full changelog: [CHANGELOG.md](https://github.com/Wizmodget/wikiwiz/blob/main/CHANGELOG.md)"
+            echo "- Privacy & offline guarantee: [PRIVACY.md](https://github.com/Wizmodget/wikiwiz/blob/main/PRIVACY.md)"
+            echo "- Website: https://wizmodget.com/wikiwiz"
+          } > "$notes_file"
+
+          gh release create "$TAG" "$VSIX_PATH" --title "$TAG" --notes-file "$notes_file"
+          echo "status=published" >> "$GITHUB_OUTPUT"
+
+      - name: Write Release Summary
+        if: always()
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          VSIX_SHA: ${{ steps.build.outputs.vsix_sha }}
+          NPM_STATUS: ${{ steps.npm.outputs.status || 'skipped' }}
+          VSCE_STATUS: ${{ steps.vsce.outputs.status || 'skipped' }}
+          OVSX_STATUS: ${{ steps.ovsx.outputs.status || 'skipped' }}
+          MCP_STATUS: ${{ steps.mcp.outputs.status || 'skipped' }}
+          GH_STATUS: ${{ steps.ghrelease.outputs.status || 'skipped' }}
+        run: |
+          {
+            echo "## WikiWiz ${TAG} Release Summary"
+            echo ""
+            echo "- **Dry run:** \`${DRY_RUN}\`"
+            echo "- **VSIX SHA-256:** \`${VSIX_SHA:-n/a}\`"
+            echo ""
+            echo "| Channel | Status |"
+            echo "| --- | --- |"
+            echo "| npm (\`wikiwiz\`, \`wikiwiz-dsh-plugin\`) | ${NPM_STATUS} |"
+            echo "| VS Code Marketplace (\`wizmodget.wikiwiz-vscode\`) | ${VSCE_STATUS} |"
+            echo "| Open VSX (\`wizmodget.wikiwiz-vscode\`) | ${OVSX_STATUS} |"
+            echo "| Official MCP Registry (\`com.wizmodget/wikiwiz\`) | ${MCP_STATUS} |"
+            echo "| GitHub Release (\`${TAG}\`) | ${GH_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
