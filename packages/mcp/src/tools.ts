@@ -1,5 +1,5 @@
 /**
- * The 7 canonical pull-first tools, published over MCP (`D007`, `D013`).
+ * The 6 canonical pull-first tools, published over MCP (`D007`, `D013`, `WOS-203`).
  *
  * `@wikiwiz/mcp` publishes no tool logic of its own. It reuses the exact
  * `WikiWizToolDefinition` objects `@wikiwiz/runtime` builds once for every harness, so the compiled
@@ -42,20 +42,19 @@ import { invalidParams } from "./jsonrpc.js";
  *
  * Titles and hints are transport-level and therefore MCP-owned: the runtime contract intentionally
  * carries no presentation strings, so every harness is free to describe the same tool in its own
- * vocabulary. Read-only hints cover the five readers plus the coverage-recording `wikiwiz_check`;
+ * vocabulary. Read-only hints cover the four readers plus the coverage-recording `wikiwiz_check`;
  * `proposals_submit` stages into `.wikiwiz/staging.sqlite` and `wikiwiz_capture` writes exploratory
  * notes under `wiki/notes/`, so both are non-read-only and non-idempotent.
  */
 const TOOL_ANNOTATIONS: Readonly<
   Record<WikiWizCanonicalToolName, { readonly title: string; readonly writes: boolean }>
 > = {
-  context_compile: { title: "Compile a bounded context pack", writes: false },
+  wikiwiz_search: { title: "Search WikiWiz nodes (BM25 + scopes)", writes: false },
   node_read: { title: "Read a canonical WikiWiz node", writes: false },
   graph_impact: { title: "Inspect WikiWiz lineage and impact", writes: false },
-  proposals_submit: { title: "Stage a Context Diff proposal", writes: true },
-  wikiwiz_search: { title: "Search WikiWiz nodes (BM25 + scopes)", writes: false },
   wikiwiz_check: { title: "Verify governing guardrails", writes: false },
   wikiwiz_capture: { title: "Capture steering, insight, or a runtime trap", writes: true },
+  proposals_submit: { title: "Stage a Context Diff proposal", writes: true },
 };
 
 /** One server's published tool surface (`tools/list` order = the locked registry order). */
@@ -248,7 +247,7 @@ export async function callMcpTool(
   const definition = catalog.definitions.find((candidate) => candidate.name === name);
   if (definition === undefined) {
     throw invalidParams(
-      `unknown tool "${name}"; call "tools/list" for the 7 canonical WikiWiz tools`,
+      `unknown tool "${name}"; call "tools/list" for the 6 canonical WikiWiz tools`,
       { name, available: catalog.definitions.map((candidate) => candidate.name) },
     );
   }

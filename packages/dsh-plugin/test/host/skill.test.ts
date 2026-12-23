@@ -110,7 +110,8 @@ describe("bundled wikiwiz skill content", () => {
   it("teaches the Turn-1 protocol and D003 governance boundaries", () => {
     const { content } = loadBundledWikiWizSkill();
     for (const required of [
-      "context_compile",
+      "wikiwiz_search",
+      "wikiwiz_check",
       "graph_impact",
       "node_read",
       "proposals_submit",

@@ -32,18 +32,31 @@
 
 import type { ResolvedExecutionWorkRef } from "../contracts/execution.js";
 import {
+  CODE_OVER_DOC_FRICTION_THRESHOLD,
   GARDENER_DRIFT_KINDS,
+  LANDMINE_FRICTION_META_KEY_PREFIX,
   PROMOTED_NOTE_MATCH_REASONS,
+  VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD,
+  VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD,
+  formatLandmineFrictionMetaKey,
 } from "../contracts/metabolism.js";
 import type {
   GardenerDriftFinding,
   GardenerDriftKind,
+  LandmineFrictionRecord,
   PromotedNoteCandidate,
   PromotedNoteMatchReason,
+  VaultEntropyFinding,
+  VaultEntropyReport,
 } from "../contracts/metabolism.js";
 import { isExternalWorkRefUri } from "../contracts/ontology.js";
-import type { WikiNode } from "../contracts/ontology.js";
-import type { ProposalProducerTier, ProposalSubmission } from "../contracts/proposals.js";
+import type { ScopeSelector, WikiNode } from "../contracts/ontology.js";
+import type {
+  ProposalProducerTier,
+  ProposalSubmission,
+  StagedProposalRecord,
+} from "../contracts/proposals.js";
+import type { VaultSnapshot } from "../contracts/validation.js";
 import {
   DELIVERY_RECONCILIATION_NODE_TYPES,
   GARDENER_MODEL_TIER,
@@ -821,5 +834,356 @@ export function buildPromotedNoteArchiveProposal(
       wikiProvenanceRef(exploratoryNode.id),
       wikiProvenanceRef(candidate.canonicalNodeId),
     ]),
+  };
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Overlapping-Scope Semantic Contradiction Candidates (`WOS-208`)                              */
+/* -------------------------------------------------------------------------------------------- */
+
+/** Candidate pair pairing a pending proposal with an overlapping live `ratified-decision` / `spec`. */
+export interface OverlappingScopeCandidate {
+  readonly proposal: StagedProposalRecord;
+  readonly conflictingNode: WikiNode;
+  readonly overlappingScopes: readonly ScopeSelector[];
+}
+
+function isTooBroadScope(scope: ScopeSelector): boolean {
+  const trimmed = scope.trim();
+  return trimmed === "path:**" || trimmed === "path:*" || trimmed === "path:./**" || trimmed === "path:";
+}
+
+/**
+ * Deterministically finds pairs of staged/pending proposals and live `ratified-decision` or
+ * `spec` nodes that share overlapping scopes (`WOS-208`).
+ *
+ * When a Plane A LLM is active (`D023`), the Sweeper inspects these candidates for implicit
+ * contradictions beyond explicit `contradicts:` frontmatter edges.
+ */
+export function findOverlappingScopeCandidates(
+  pendingProposals: readonly StagedProposalRecord[],
+  nodes: readonly WikiNode[],
+  options?: { readonly maxPairs?: number },
+): readonly OverlappingScopeCandidate[] {
+  if (pendingProposals.length === 0 || nodes.length === 0) {
+    return [];
+  }
+  const maxPairs = Math.max(1, Math.trunc(options?.maxPairs ?? 24));
+  const authorityNodes = nodes.filter(
+    (node) =>
+      node.status !== "superseded" &&
+      node.status !== "archived" &&
+      node.provenance?.inherited !== true &&
+      (node.status === "ratified-decision" || node.type === "spec"),
+  );
+  const candidates: OverlappingScopeCandidate[] = [];
+  for (const proposal of pendingProposals) {
+    const proposalScopes = new Set(proposal.scopes.filter((scope) => !isTooBroadScope(scope)));
+    if (proposalScopes.size === 0) {
+      continue;
+    }
+    for (const node of authorityNodes) {
+      if (node.id === proposal.targetNodeId) {
+        continue;
+      }
+      const overlappingScopes = node.scopes
+        .filter((scope) => !isTooBroadScope(scope) && proposalScopes.has(scope))
+        .sort(compareStrings);
+      if (overlappingScopes.length === 0) {
+        continue;
+      }
+      candidates.push({ proposal, conflictingNode: node, overlappingScopes });
+    }
+  }
+  candidates.sort((left, right) => {
+    const byProposal = compareStrings(left.proposal.proposalId, right.proposal.proposalId);
+    if (byProposal !== 0) {
+      return byProposal;
+    }
+    return compareStrings(left.conflictingNode.id, right.conflictingNode.id);
+  });
+  return candidates.slice(0, maxPairs);
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Landmine Friction Telemetry & Vault Entropy Self-Audit (`WOS-208`)                           */
+/* -------------------------------------------------------------------------------------------- */
+
+/** Minimal synchronous `telemetry_meta` database handle (satisfied by `TelemetryStore`). */
+export interface TelemetryMetaDatabaseLike {
+  readonly database: {
+    prepare(sql: string): {
+      get(...params: unknown[]): unknown;
+      all(...params: unknown[]): unknown[];
+      run(...params: unknown[]): unknown;
+    };
+  };
+}
+
+const MAX_LANDMINE_FRICTION_REASONS = 5;
+
+function parseLandmineFrictionRecord(raw: string | null | undefined): LandmineFrictionRecord | null {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<LandmineFrictionRecord>;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      typeof parsed.nodeId !== "string" ||
+      parsed.nodeId.trim().length === 0 ||
+      typeof parsed.hitCount !== "number" ||
+      !Number.isFinite(parsed.hitCount)
+    ) {
+      return null;
+    }
+    return {
+      nodeId: parsed.nodeId.trim(),
+      hitCount: Math.max(0, Math.trunc(parsed.hitCount)),
+      lastHitAt:
+        typeof parsed.lastHitAt === "string" && parsed.lastHitAt.trim().length > 0
+          ? parsed.lastHitAt.trim()
+          : new Date(0).toISOString(),
+      recentReasons: Array.isArray(parsed.recentReasons)
+        ? parsed.recentReasons
+            .filter((item): item is string => typeof item === "string")
+            .slice(-MAX_LANDMINE_FRICTION_REASONS)
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Increments a landmine node's silent `landmine_friction:<workspaceId>:<nodeId>` counter in
+ * `telemetry_meta` (`WOS-208`). Used when Sweeper/guardrails observe recurring trap friction.
+ */
+export function recordLandmineFrictionHit(
+  telemetryStore: TelemetryMetaDatabaseLike,
+  workspaceId: string,
+  nodeId: string,
+  reason: string,
+  observedAt?: string,
+): LandmineFrictionRecord {
+  const key = formatLandmineFrictionMetaKey(workspaceId, nodeId);
+  const existingRow = telemetryStore.database
+    .prepare("SELECT value FROM telemetry_meta WHERE key = ?")
+    .get(key) as { readonly value?: unknown } | undefined;
+  const existing = parseLandmineFrictionRecord(
+    typeof existingRow?.value === "string" ? existingRow.value : null,
+  );
+  const trimmedReason = reason.trim().slice(0, 200);
+  const nextReasons = [
+    ...(existing?.recentReasons ?? []).filter((entry) => entry !== trimmedReason),
+    ...(trimmedReason.length > 0 ? [trimmedReason] : []),
+  ].slice(-MAX_LANDMINE_FRICTION_REASONS);
+  const record: LandmineFrictionRecord = {
+    nodeId: nodeId.trim(),
+    hitCount: (existing?.hitCount ?? 0) + 1,
+    lastHitAt: observedAt?.trim() || new Date().toISOString(),
+    recentReasons: nextReasons,
+  };
+  telemetryStore.database
+    .prepare(
+      "INSERT INTO telemetry_meta (key, value) VALUES (?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .run(key, JSON.stringify(record));
+  return record;
+}
+
+/** Reads every persisted `landmine_friction:<workspaceId>:*` record from `telemetry_meta`. */
+export function readLandmineFrictionRecords(
+  telemetryStore: TelemetryMetaDatabaseLike | undefined,
+  workspaceId: string | undefined,
+): readonly LandmineFrictionRecord[] {
+  if (telemetryStore === undefined || workspaceId === undefined || workspaceId.trim().length === 0) {
+    return [];
+  }
+  const prefix = `${LANDMINE_FRICTION_META_KEY_PREFIX}${workspaceId.trim()}:`;
+  try {
+    const rows = telemetryStore.database
+      .prepare("SELECT value FROM telemetry_meta WHERE key LIKE ?")
+      .all(`${prefix}%`) as readonly { readonly value?: unknown }[];
+    const records: LandmineFrictionRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseLandmineFrictionRecord(typeof row?.value === "string" ? row.value : null);
+      if (parsed !== null) {
+        records.push(parsed);
+      }
+    }
+    return records.sort((left, right) => compareStrings(left.nodeId, right.nodeId));
+  } catch {
+    return [];
+  }
+}
+
+export interface AuditVaultEntropyOptions {
+  readonly generatedAt?: string;
+  readonly frictionRecords?: readonly LandmineFrictionRecord[];
+  readonly telemetryStore?: TelemetryMetaDatabaseLike;
+  readonly workspaceId?: string;
+}
+
+function collectChainFromRoot(
+  rootId: string,
+  nextEdges: ReadonlyMap<string, readonly string[]>,
+  visited: Set<string>,
+): string[] {
+  const best: string[] = [rootId];
+  visited.add(rootId);
+  const targets = nextEdges.get(rootId) ?? [];
+  for (const target of targets) {
+    if (visited.has(target)) {
+      continue;
+    }
+    const candidate = [rootId, ...collectChainFromRoot(target, nextEdges, visited)];
+    if (candidate.length > best.length) {
+      best.splice(0, best.length, ...candidate);
+    }
+  }
+  visited.delete(rootId);
+  return best;
+}
+
+/**
+ * Pure (or read-only telemetry-backed) Vault Entropy & "Code-over-Doc" self-audit (`WOS-208`).
+ *
+ * Detects:
+ * 1. **Micro-landmine clusters** (`>= 4` live `landmine` nodes sharing one tight `path:` scope).
+ * 2. **Long decision/spec amendment chains** (`>= 3` sequential `amends`/`supersedes` hops).
+ * 3. **Code-over-Doc candidates** (`>= 5` silent `landmine_friction:` hits suggesting a lint/type/test check).
+ */
+export function auditVaultEntropy(
+  snapshotOrNodes: Pick<VaultSnapshot, "nodes"> | readonly WikiNode[],
+  options: AuditVaultEntropyOptions = {},
+): VaultEntropyReport {
+  const nodes: readonly WikiNode[] = Array.isArray(snapshotOrNodes)
+    ? snapshotOrNodes
+    : (snapshotOrNodes as Pick<VaultSnapshot, "nodes">).nodes;
+  const generatedAt = options.generatedAt?.trim() || new Date().toISOString();
+  const liveNodes = nodes.filter(
+    (node) => node.status !== "superseded" && node.status !== "archived",
+  );
+  const liveLandmines = liveNodes.filter((node) => node.type === "landmine");
+  const findings: VaultEntropyFinding[] = [];
+
+  // 1. Micro-landmine clusters sharing a tight `path:` scope (`>= 4`).
+  const landminesByPathScope = new Map<ScopeSelector, WikiNode[]>();
+  for (const landmine of liveLandmines) {
+    for (const scope of landmine.scopes) {
+      if (!scope.startsWith("path:") || isTooBroadScope(scope)) {
+        continue;
+      }
+      const bucket = landminesByPathScope.get(scope);
+      if (bucket === undefined) {
+        landminesByPathScope.set(scope, [landmine]);
+      } else if (!bucket.some((entry) => entry.id === landmine.id)) {
+        bucket.push(landmine);
+      }
+    }
+  }
+  let microLandmineClusters = 0;
+  for (const [scope, cluster] of [...landminesByPathScope.entries()].sort(([a], [b]) =>
+    compareStrings(a, b),
+  )) {
+    if (cluster.length < VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD) {
+      continue;
+    }
+    microLandmineClusters += 1;
+    const nodeIds = cluster.map((node) => node.id).sort(compareStrings);
+    findings.push({
+      kind: "micro-landmine-cluster",
+      summary: `${nodeIds.length} live landmines share \`${scope}\`; consolidate them into one clear invariant doc.`,
+      suggestedAction:
+        "Merge overlapping traps into a single concise landmine or living spec (`bet-sweeper-tiered-consolidation`).",
+      nodeIds,
+      scope,
+    });
+  }
+
+  // 2. Long decision/spec amendment or supersession chains (`>= 3`).
+  const nodeById = new Map<string, WikiNode>();
+  for (const node of nodes) {
+    nodeById.set(node.id, node);
+  }
+  const chainNext = new Map<string, string[]>();
+  const hasIncoming = new Set<string>();
+  const addEdge = (from: string, to: string): void => {
+    if (from === to || !nodeById.has(from) || !nodeById.has(to)) {
+      return;
+    }
+    const existing = chainNext.get(from);
+    if (existing === undefined) {
+      chainNext.set(from, [to]);
+    } else if (!existing.includes(to)) {
+      existing.push(to);
+    }
+    hasIncoming.add(to);
+  };
+  for (const node of nodes) {
+    for (const target of node.links.supersedes ?? []) {
+      addEdge(node.id, target);
+    }
+    const amendsTargets =
+      (node.links as Readonly<Record<string, readonly string[] | undefined>>)["amends"] ?? [];
+    for (const target of amendsTargets) {
+      addEdge(node.id, target);
+    }
+  }
+  const roots = [...chainNext.keys()].filter((id) => !hasIncoming.has(id)).sort(compareStrings);
+  const seenChainSignatures = new Set<string>();
+  let amendmentChains = 0;
+  for (const rootId of roots) {
+    const chain = collectChainFromRoot(rootId, chainNext, new Set());
+    if (chain.length < VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD) {
+      continue;
+    }
+    const signature = chain.join("->");
+    if (seenChainSignatures.has(signature)) {
+      continue;
+    }
+    seenChainSignatures.add(signature);
+    amendmentChains += 1;
+    findings.push({
+      kind: "amendment-chain",
+      summary: `${chain.length}-step amendment/supersession chain starting at \`${chain[0]}\` (${chain.join(" -> ")}).`,
+      suggestedAction:
+        "Refresh the living spec or decision as a single clean entry point so agents stop chasing chained amendments.",
+      nodeIds: chain,
+    });
+  }
+
+  // 3. Code-over-Doc candidates (`>= 5` friction hits in `landmine_friction:`).
+  const frictionRecords =
+    options.frictionRecords ??
+    readLandmineFrictionRecords(options.telemetryStore, options.workspaceId);
+  let codeOverDocCandidates = 0;
+  for (const record of [...frictionRecords].sort((a, b) => compareStrings(a.nodeId, b.nodeId))) {
+    if (record.hitCount < CODE_OVER_DOC_FRICTION_THRESHOLD) {
+      continue;
+    }
+    codeOverDocCandidates += 1;
+    findings.push({
+      kind: "code-over-doc",
+      summary: `\`${record.nodeId}\` triggered ${record.hitCount} friction hits (threshold ${CODE_OVER_DOC_FRICTION_THRESHOLD}).`,
+      suggestedAction:
+        "Replace this prose landmine with an automated check (TypeScript type, lint rule, or test assertion) and retire the doc.",
+      nodeIds: [record.nodeId],
+    });
+  }
+
+  return {
+    generatedAt,
+    metrics: {
+      microLandmineClusters,
+      amendmentChains,
+      codeOverDocCandidates,
+    },
+    findings,
+    totalLiveNodes: liveNodes.length,
+    landmineCount: liveLandmines.length,
   };
 }

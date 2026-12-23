@@ -233,7 +233,7 @@ describe("Sprint 16 DSH host bridge wiring (WOS-157)", () => {
       }
       t.after(() => dispose?.());
 
-      assert.equal(registeredTools.length, 7);
+      assert.equal(registeredTools.length, 6);
       assert.ok(rpcFetch !== undefined);
       const res = await rpcFetch(
         new Request("http://localhost/api/wikiwiz/rpc", {
@@ -395,5 +395,41 @@ describe("Sprint 16 DSH host bridge wiring (WOS-157)", () => {
     assert.equal(globalSettings.capabilities.hostAgentAvailable, true);
     assert.equal(globalSettings.capabilities.planeA, "host-agent");
     assert.equal(globalSettings.capabilities.planeB, "rules-only");
+  });
+
+  it("defaults updateCheck.defaultHostChannel='dsh' and returns Plugin Manager fallback (WOS-209)", async (t) => {
+    const fixture = createVaultFixture(t);
+    const homeDir = makeTempDir(t, "wos209-dsh-update-");
+    const handle = createWikiWizHostService({
+      defaultWorkspacePath: fixture.root,
+      workspaceRegistryPath: path.join(homeDir, "registry.json"),
+      homeDir,
+      updateCheck: {
+        homeDir,
+        env: {},
+        currentVersion: "1.0.0",
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ version: "1.1.0" }),
+        }),
+      },
+    });
+    t.after(() => handle.close());
+
+    const checked = await handle.service["app.checkUpdate"]({}, {});
+    assert.equal(checked.status, "update-available");
+    assert.equal(checked.installProvenance, "dsh");
+    assert.equal(checked.canSelfUpdate, false);
+    assert.equal(checked.selfUpdateUnsupportedReason, "Update in Plugin Manager.");
+    assert.equal(checked.manualUpgradeCommand, null);
+    assert.equal(checked.releaseNotesUrl, checked.releaseUrl);
+
+    const applied = await handle.service["update.apply"]({ targetVersion: "1.1.0" }, {});
+    assert.equal(applied.applied, false);
+    assert.equal(applied.installProvenance, "dsh");
+    assert.equal(applied.restartRequired, false);
+    assert.equal(applied.manualFallbackCommand, null);
+    assert.equal(applied.error, "Update in Plugin Manager.");
   });
 });

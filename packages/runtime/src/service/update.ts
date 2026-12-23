@@ -1,11 +1,13 @@
 /**
- * `app.checkUpdate` and `app.updateSettings` RPC handlers (`D014` §1a, `D016`, `WOS-112`).
+ * `app.checkUpdate`, `app.updateSettings`, and `update.apply` RPC handlers
+ * (`D014` §1a, `D016`, `WOS-112`, `WOS-200`, `WOS-209`).
  *
  * Thin validation & delegation layer over `../update-check.ts`:
  * - `app.checkUpdate`: privacy-respecting passive release check (plain zero-identifier `GET` to
- *   `registry.npmjs.org/wikiwiz/latest`, 24-hour cache in `$WIKIWIZ_HOME/update-check.json`,
- *   fail-open offline behavior, `force: true` manual check path).
+ *   `registry.npmjs.org/wikiwiz/latest`, 4-hour cache in `$WIKIWIZ_HOME/update-check.json`,
+ *   fail-open offline behavior, `force: true` manual check path, install provenance metadata).
  * - `app.updateSettings`: reads or persists `updateCheckEnabled` in `$WIKIWIZ_HOME/preferences.json`.
+ * - `update.apply`: provenance-aware, user-initiated one-click self-update & host delegation.
  */
 
 import { UPDATE_CHECK_HOST_CHANNELS } from "../contracts.js";
@@ -14,24 +16,34 @@ import type {
   AppCheckUpdateResult,
   AppUpdateSettingsParams,
   AppUpdateSettingsResult,
+  UpdateApplyParams,
+  UpdateApplyResult,
   UpdateCheckHostChannel,
 } from "../contracts.js";
 import { validationError } from "../errors.js";
 import {
+  applySelfUpdate,
   checkForUpdates,
   getUpdateCheckSettings,
   writeUpdateCheckPreferences,
 } from "../update-check.js";
-import type { CheckForUpdatesOptions } from "../update-check.js";
+import type {
+  ApplySelfUpdateOptions,
+  CheckForUpdatesOptions,
+} from "../update-check.js";
 
-/** Host-level injectable options forwarded to `app.checkUpdate` and `app.updateSettings`. */
+/** Host-level injectable options forwarded to `app.checkUpdate`, `app.updateSettings`, and `update.apply`. */
 export type UpdateCheckServiceOptions = Omit<
   CheckForUpdatesOptions,
   "force" | "hostChannel" | "signal"
-> & {
-  /** Default host channel when a caller omits `params.hostChannel`. */
-  readonly defaultHostChannel?: UpdateCheckHostChannel;
-};
+> &
+  Pick<
+    ApplySelfUpdateOptions,
+    "execFileImpl" | "applyUpdate" | "refreshInstalledHarnesses"
+  > & {
+    /** Default host channel when a caller omits `params.hostChannel`. */
+    readonly defaultHostChannel?: UpdateCheckHostChannel;
+  };
 
 function assertOptionalBoolean(
   value: unknown,
@@ -97,4 +109,28 @@ export async function appUpdateSettings(
     return getUpdateCheckSettings(options);
   }
   return writeUpdateCheckPreferences(updateCheckEnabled, options);
+}
+
+/**
+ * Handles `update.apply` — provenance-aware, user-initiated one-click self-update (`WOS-209`).
+ */
+export async function appApplyUpdate(
+  params: UpdateApplyParams | undefined,
+  signal: AbortSignal | undefined,
+  options: UpdateCheckServiceOptions = {},
+): Promise<UpdateApplyResult> {
+  const input = params ?? ({} as UpdateApplyParams);
+  const hostChannel =
+    assertOptionalHostChannel(input.hostChannel) ?? options.defaultHostChannel ?? "cli";
+  const targetVersion =
+    typeof input.targetVersion === "string" && input.targetVersion.trim().length > 0
+      ? input.targetVersion.trim()
+      : undefined;
+
+  return applySelfUpdate({
+    ...options,
+    hostChannel,
+    ...(targetVersion !== undefined ? { targetVersion } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+  });
 }

@@ -16,6 +16,7 @@ import {
   L1_MIN_SUMMARY_TOKENS,
   L1_TOKEN_LIMIT,
   createNodeDigestRecord,
+  extractSectionHeadings,
   generateL0Signature,
   generateL1Digest,
   generateNodeDigest,
@@ -152,6 +153,41 @@ test("L1 packs lead summary paragraphs and truncates deterministically at the ce
 
   const headlessBody: WikiNode = { ...base, body: "" };
   assert.equal(generateL1Digest(headlessBody).includes("summary:"), false);
+});
+
+test("WOS-204: extractSectionHeadings extracts ## outlines and L1 embeds compact sections line", () => {
+  const body = [
+    "# Top title",
+    "",
+    "Lead paragraph.",
+    "",
+    "## First Section",
+    "Some body text.",
+    "",
+    "### Ignored Subheading",
+    "```md",
+    "## Ignored In Fence",
+    "```",
+    "",
+    "## Second Section ##",
+    "More text.",
+    "",
+    "## First Section",
+    "Duplicate heading ignored.",
+  ].join("\n");
+
+  assert.deepEqual(extractSectionHeadings(body), ["First Section", "Second Section"]);
+
+  const base = fixtureNode("spec-ad-rendering");
+  const nodeWithSections: WikiNode = {
+    ...base,
+    body,
+    rawMarkdown: `---\nid: ${base.id}\n---\n\n${body}`,
+  };
+  const record = createNodeDigestRecord(nodeWithSections, "2026-12-23T00:00:00.000Z");
+  assert.deepEqual(record.sectionHeadings, ["First Section", "Second Section"]);
+  assert.ok(record.l1Digest.includes("sections: ## First Section | ## Second Section"));
+  assert.ok(record.l1Tokens <= L1_TOKEN_LIMIT);
 });
 
 test("createNodeDigestRecord produces content-addressed deterministic-v1 rows", () => {

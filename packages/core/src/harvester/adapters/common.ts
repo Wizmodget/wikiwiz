@@ -18,9 +18,16 @@ import type {
   CanonicalSessionTurn,
   DshHumanMessageExcerpt,
   IncrementalSessionSlice,
+  ToolTransitionOutcome,
+  ToolTransitionReceipt,
   TranscriptHarnessId,
 } from "../../contracts/index.js";
-import { stripSystemReminderBlocks } from "../../contracts/index.js";
+import {
+  isToolTransitionOutcome,
+  MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE,
+  stripSystemReminderBlocks,
+  TOOL_TRANSITION_EXCERPT_MAX_CHARS,
+} from "../../contracts/index.js";
 
 /** Maximum human turns retained per slice (mirrors `DshSessionTrajectorySource` caps). */
 export const MAX_HUMAN_TURNS = 40;
@@ -365,6 +372,389 @@ export function extractEscalationExcerpts(texts: readonly string[]): string[] {
 }
 
 /* -------------------------------------------------------------------------------------------- */
+/* Deterministic `(fail -> fix -> pass)` Tool Transition Receipt Extractor (`WOS-205`)          */
+/* -------------------------------------------------------------------------------------------- */
+
+/** Normalized tool execution event consumed by {@link extractToolTransitionReceipts}. */
+export interface ToolExecutionEvent {
+  readonly seq: number;
+  readonly toolName: string;
+  /** Optional shell command string (e.g. `bash`, `run_command`, `local_shell_call`). */
+  readonly command?: string;
+  /** Optional workspace-relative target file path. */
+  readonly targetPath?: string;
+  readonly status: "fail" | "pass";
+  readonly outputText: string;
+  /** `true` when this event is a code edit/write tool call acting as the fix step. */
+  readonly isEdit?: boolean;
+  /** `true` for non-human / injected system frames (always ignored). */
+  readonly isInjectedSystem?: boolean;
+}
+
+/** Options controlling {@link extractToolTransitionReceipts}. */
+export interface ExtractToolTransitionReceiptsOptions {
+  readonly harnessId: TranscriptHarnessId;
+  readonly sessionId: string;
+  /** Exclusive lower bound on recovery `seq` (`-1` keeps every completed transition). */
+  readonly afterSeq?: number;
+  /** Maximum receipts retained (defaults to `MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE = 24`). */
+  readonly maxReceipts?: number;
+}
+
+const EDIT_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  "edit",
+  "edit_file",
+  "write",
+  "write_file",
+  "str_replace_editor",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+  "notebook_edit",
+  "multiedit",
+  "create_file",
+  "delete_file",
+]);
+
+const BARE_SHELL_TYPO_PATTERN =
+  /(?:\bcommand not found\b|\bis not recognized as an internal or external command\b|:\s*not found\s*$|\bsyntax error near unexpected token\b)/iu;
+
+const REAL_ERROR_SIGNAL_PATTERN =
+  /(?:Cannot find module|ERR_[A-Z_]+|SQLITE_[A-Z_]+|\bTS\d{4}\b|\b(?:Type|Reference|Syntax|Range|Assertion|SQLite)Error\b|\bENOENT\b|\bEACCES\b|\bEADDRINUSE\b|\bECONNREFUSED\b|\bFAIL\b|\bnot ok\b|\bexception\b|\bfailed\b|\berror\b|Command exited with code [1-9]|exit_code"?\s*:\s*[1-9])/iu;
+
+const HIGH_SIGNAL_ERROR_LINE_PATTERN =
+  /(?:Cannot find module|ERR_[A-Z_]+|SQLITE_[A-Z_]+|\bTS\d{4}\b|\b(?:Type|Reference|Syntax|Range|Assertion|SQLite)Error\b|\bENOENT\b|\bEACCES\b|\bFAIL\b|not ok\b|AssertionError|Command exited with code [1-9]|exit_code"?\s*:\s*[1-9]|\berror\b[:\s])/iu;
+
+const BARE_GENERIC_FAILURE_SET: ReadonlySet<string> = new Set([
+  "",
+  "error",
+  "failed",
+  "tool failed",
+  "tool call failed",
+  "command failed",
+  "lint failed",
+  "eslint failed",
+]);
+
+const MAX_PENDING_FAILURES = 16;
+const MAX_TRANSITION_SEQ_WINDOW = 40;
+
+/** Returns `true` when `toolName` denotes a file-edit/write tool. */
+export function isEditToolName(toolName: string): boolean {
+  return EDIT_TOOL_NAME_SET.has(toolName.trim().toLowerCase());
+}
+
+/** Extracts a concise command string from a decoded tool-argument object or JSON string. */
+export function extractCommandFromToolArgs(args: unknown): string | undefined {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        return extractCommandFromToolArgs(JSON.parse(trimmed));
+      } catch {
+        return undefined;
+      }
+    }
+    return trimmed.length > 0 ? oneLine(trimmed, 160) : undefined;
+  }
+  if (typeof args !== "object" || args === null || Array.isArray(args)) {
+    return undefined;
+  }
+  const rec = args as JsonRecord;
+  const candidate =
+    stringValue(rec["command"]) ??
+    stringValue(rec["CommandLine"]) ??
+    stringValue(rec["cmd"]);
+  if (candidate !== null) {
+    return oneLine(candidate, 160);
+  }
+  const cmdArray = rec["cmd"];
+  if (Array.isArray(cmdArray)) {
+    const parts = cmdArray.filter((item): item is string => typeof item === "string");
+    if (parts.length > 0) {
+      return oneLine(parts.join(" "), 160);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes a command/tool invocation to a deterministic family key so `(fail -> fix -> pass)`
+ * pairs retries of the same command or test suite cleanly.
+ */
+function deriveCommandFamily(toolName: string, command: string | undefined): string {
+  const normalizedTool = toolName.trim().toLowerCase();
+  if (command !== undefined && command.trim().length > 0) {
+    const tokens = command
+      .trim()
+      .split(/\s+/u)
+      .filter((tok) => tok.length > 0 && !/^[A-Z_][A-Z0-9_]*=/u.test(tok));
+    if (tokens.length > 0) {
+      const first = (tokens[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
+      const second = (tokens[1] ?? "").toLowerCase();
+      if (first === "pnpm" || first === "npm" || first === "yarn" || first === "bun") {
+        if (tokens.some((tok) => tok === "test" || tok === "vitest" || tok === "jest")) {
+          return `${first}:test`;
+        }
+        if (tokens.some((tok) => tok === "build" || tok === "compile" || tok === "typecheck")) {
+          return `${first}:build`;
+        }
+        if (tokens.some((tok) => tok === "lint" || tok === "eslint")) {
+          return `${first}:lint`;
+        }
+        return second.length > 0 ? `${first}:${second}` : first;
+      }
+      if (first === "node" && tokens.some((tok) => tok === "--test")) {
+        return "node:test";
+      }
+      if (first === "npx" && second.length > 0) {
+        return `npx:${second}`;
+      }
+      if (first === "tsc" || first === "pytest" || first === "cargo" || first === "go" || first === "git") {
+        return second.length > 0 && !second.startsWith("-") ? `${first}:${second}` : first;
+      }
+      return first;
+    }
+  }
+  return normalizedTool;
+}
+
+/** Selects the highest-signal error lines from potentially huge raw stdout/stderr dumps. */
+function compactToolErrorExcerpt(rawText: string): string {
+  const stripped = stripHarnessFrames(rawText);
+  const lines = stripped
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return "";
+  }
+  const signalLines = lines.filter((line) => HIGH_SIGNAL_ERROR_LINE_PATTERN.test(line));
+  const selected = signalLines.length > 0 ? signalLines.slice(0, 4).join(" | ") : lines.slice(0, 3).join(" | ");
+  return oneLine(selected, TOOL_TRANSITION_EXCERPT_MAX_CHARS);
+}
+
+/** Returns `true` when a failed tool output is low-signal typo/retry noise that should be dropped. */
+function isNoisyToolFailure(event: ToolExecutionEvent, errorExcerpt: string): boolean {
+  if (event.isInjectedSystem === true) {
+    return true;
+  }
+  const normalized = errorExcerpt.trim().toLowerCase();
+  if (BARE_GENERIC_FAILURE_SET.has(normalized)) {
+    return true;
+  }
+  // Drop bare shell command-not-found / quoting typos unless backed by a real runtime/module error.
+  if (
+    BARE_SHELL_TYPO_PATTERN.test(errorExcerpt) &&
+    !/Cannot find module|ERR_MODULE_NOT_FOUND|\bTS\d{4}\b|\b(?:Type|Reference|Syntax|Assertion)Error\b/iu.test(
+      errorExcerpt,
+    )
+  ) {
+    return true;
+  }
+  // Drop bare lint retries without any rule, file, or error detail.
+  if (/^(?:lint|eslint|prettier|stylelint)\s+failed\.?$/iu.test(normalized)) {
+    return true;
+  }
+  // Require either a concrete error signal or a targetPath with meaningful text.
+  if (!REAL_ERROR_SIGNAL_PATTERN.test(errorExcerpt) && !(event.targetPath && errorExcerpt.length >= 24)) {
+    return true;
+  }
+  return false;
+}
+
+interface PendingToolFailure {
+  readonly seq: number;
+  readonly commandOrTool: string;
+  readonly family: string;
+  readonly targetPath?: string;
+  readonly errorExcerpt: string;
+  readonly isEditFailure: boolean;
+  sawEdit: boolean;
+  editPath?: string;
+}
+
+/**
+ * Extracts bounded, high-signal `(fail -> fix -> pass)` {@link ToolTransitionReceipt} records
+ * from a harness-normalized sequence of {@link ToolExecutionEvent}s (`WOS-205`).
+ *
+ * Strictly ignores noisy one-off shell typos, bare lint retries without error context, injected
+ * system frames, and huge raw stdout dumps.
+ */
+export function extractToolTransitionReceipts(
+  events: readonly ToolExecutionEvent[],
+  options: ExtractToolTransitionReceiptsOptions,
+): ToolTransitionReceipt[] {
+  const afterSeq = options.afterSeq ?? -1;
+  const maxReceipts = Math.max(
+    0,
+    Math.min(
+      MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE,
+      Math.trunc(options.maxReceipts ?? MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE),
+    ),
+  );
+  if (maxReceipts === 0 || events.length === 0) {
+    return [];
+  }
+
+  const ordered = [...events]
+    .filter((event) => !event.isInjectedSystem && Number.isFinite(event.seq))
+    .sort((left, right) => left.seq - right.seq);
+
+  const pending: PendingToolFailure[] = [];
+  const receipts: ToolTransitionReceipt[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const event of ordered) {
+    const isEdit = event.isEdit === true || isEditToolName(event.toolName);
+    const family = deriveCommandFamily(event.toolName, event.command);
+    const commandOrTool = oneLine(
+      event.command !== undefined && event.command.trim().length > 0
+        ? event.command
+        : event.toolName,
+      120,
+    );
+
+    if (event.status === "fail") {
+      const errorExcerpt = compactToolErrorExcerpt(event.outputText);
+      if (isNoisyToolFailure(event, errorExcerpt)) {
+        continue;
+      }
+      pending.push({
+        seq: Math.trunc(event.seq),
+        commandOrTool,
+        family,
+        ...(event.targetPath !== undefined && event.targetPath.length > 0
+          ? { targetPath: event.targetPath }
+          : {}),
+        errorExcerpt,
+        isEditFailure: isEdit,
+        sawEdit: false,
+      });
+      if (pending.length > MAX_PENDING_FAILURES) {
+        pending.shift();
+      }
+      continue;
+    }
+
+    // `pass` event: check whether an edit directly resolves a prior failed edit on the same target.
+    if (isEdit) {
+      let matchedEditIndex = -1;
+      for (let i = pending.length - 1; i >= 0; i -= 1) {
+        const candidate = pending[i]!;
+        if (Math.trunc(event.seq) - candidate.seq > MAX_TRANSITION_SEQ_WINDOW) {
+          continue;
+        }
+        if (
+          candidate.isEditFailure &&
+          candidate.targetPath !== undefined &&
+          event.targetPath !== undefined &&
+          candidate.targetPath === event.targetPath
+        ) {
+          matchedEditIndex = i;
+          break;
+        }
+      }
+      if (matchedEditIndex >= 0) {
+        const matched = pending.splice(matchedEditIndex, 1)[0]!;
+        const recoverySeq = Math.trunc(event.seq);
+        if (recoverySeq > afterSeq) {
+          const targetPath = matched.targetPath ?? event.targetPath;
+          const recoveryExcerpt = oneLine(
+            `Resolved via ${commandOrTool}${targetPath ? ` on ${targetPath}` : ""}`,
+            TOOL_TRANSITION_EXCERPT_MAX_CHARS,
+          );
+          const dedupeKey = `${matched.commandOrTool}|${matched.errorExcerpt.slice(0, 80)}|${targetPath ?? ""}`;
+          if (!seenKeys.has(dedupeKey)) {
+            seenKeys.add(dedupeKey);
+            const outcome: ToolTransitionOutcome = "resolved";
+            receipts.push({
+              commandOrTool: matched.commandOrTool,
+              errorExcerpt: matched.errorExcerpt,
+              recoveryExcerpt,
+              outcome,
+              seq: recoverySeq,
+              ...(targetPath !== undefined ? { targetPath } : {}),
+              provenanceUri: `${options.harnessId}://session/${options.sessionId}#seq=${recoverySeq}`,
+            });
+          }
+        }
+      } else {
+        // Otherwise mark open failures as having seen an edit fix attempt.
+        for (const candidate of pending) {
+          if (Math.trunc(event.seq) - candidate.seq <= MAX_TRANSITION_SEQ_WINDOW) {
+            candidate.sawEdit = true;
+            if (event.targetPath !== undefined && event.targetPath.length > 0) {
+              candidate.editPath = event.targetPath;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    // Non-edit `pass` event: match the most recent compatible open failure.
+    let matchedIndex = -1;
+    let outcome: ToolTransitionOutcome = "resolved";
+    for (let i = pending.length - 1; i >= 0; i -= 1) {
+      const candidate = pending[i]!;
+      const distance = Math.trunc(event.seq) - candidate.seq;
+      if (distance < 0 || distance > MAX_TRANSITION_SEQ_WINDOW) {
+        continue;
+      }
+      const sameTarget =
+        candidate.targetPath !== undefined &&
+        event.targetPath !== undefined &&
+        candidate.targetPath === event.targetPath;
+      const sameFamily = candidate.family.length > 0 && candidate.family === family;
+      if (sameTarget || sameFamily) {
+        matchedIndex = i;
+        outcome = "resolved";
+        break;
+      }
+      if (candidate.sawEdit && !candidate.isEditFailure) {
+        matchedIndex = i;
+        outcome = "mitigated";
+        break;
+      }
+    }
+
+    if (matchedIndex < 0) {
+      continue;
+    }
+
+    const matched = pending.splice(matchedIndex, 1)[0]!;
+    const recoverySeq = Math.trunc(event.seq);
+    if (recoverySeq <= afterSeq || !isToolTransitionOutcome(outcome)) {
+      continue;
+    }
+    const targetPath = matched.editPath ?? matched.targetPath ?? event.targetPath;
+    const rawRecovery = matched.editPath
+      ? `Edited ${matched.editPath}, then ${commandOrTool} passed`
+      : matched.sawEdit
+        ? `Applied fix edit, then ${commandOrTool} passed`
+        : `${commandOrTool} passed`;
+    const recoveryExcerpt = oneLine(rawRecovery, TOOL_TRANSITION_EXCERPT_MAX_CHARS);
+    const dedupeKey = `${matched.commandOrTool}|${matched.errorExcerpt.slice(0, 80)}|${targetPath ?? ""}`;
+    if (seenKeys.has(dedupeKey)) {
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+    receipts.push({
+      commandOrTool: matched.commandOrTool,
+      errorExcerpt: matched.errorExcerpt,
+      recoveryExcerpt,
+      outcome,
+      seq: recoverySeq,
+      ...(targetPath !== undefined ? { targetPath } : {}),
+      provenanceUri: `${options.harnessId}://session/${options.sessionId}#seq=${recoverySeq}`,
+    });
+  }
+
+  return receipts.slice(-maxReceipts);
+}
+
+/* -------------------------------------------------------------------------------------------- */
 /* Canonical turn + slice assembly                                                              */
 /* -------------------------------------------------------------------------------------------- */
 
@@ -396,6 +786,8 @@ export interface BuildSliceInput {
    * an incremental scan would keep re-reading rows that never became turns.
    */
   readonly decodedWatermarkSeq?: number | null;
+  /** Compact `(fail -> fix -> pass)` transition receipts extracted from tool execution events (`WOS-205`). */
+  readonly toolTransitionReceipts?: readonly ToolTransitionReceipt[];
 }
 
 function dedupeStrings(values: readonly string[], limit: number): string[] {
@@ -495,6 +887,10 @@ export function buildIncrementalSlice(input: BuildSliceInput): IncrementalSessio
     16,
   );
 
+  const toolTransitionReceipts = (input.toolTransitionReceipts ?? []).slice(
+    -MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE,
+  );
+
   return {
     harnessId: input.harnessId,
     sessionId: input.sessionId,
@@ -521,6 +917,7 @@ export function buildIncrementalSlice(input: BuildSliceInput): IncrementalSessio
     toolErrorExcerpts,
     escalationExcerpts,
     referencedWorkRefs,
+    ...(toolTransitionReceipts.length > 0 ? { toolTransitionReceipts } : {}),
   };
 }
 

@@ -1,12 +1,16 @@
 /**
  * Canonical tool registry (`D007`, `D013`).
  *
- * Builds the seven model-facing pull-first tools once, in one place, so every harness publishes an
+ * Builds the six model-facing pull-first tools once, in one place, so every harness publishes an
  * identical set:
  *
- * - Pack readers: `context_compile`, `node_read`, `graph_impact`, `proposals_submit`.
- * - Pull-first protocol: `wikiwiz_search` (BM25 + scope discovery), `wikiwiz_check` (active
- *   guardrail verification), `wikiwiz_capture` (live steering capture).
+ * - Discovery & reads: `wikiwiz_search` (BM25 + scope discovery), `node_read` (paginated L0/L1/L2),
+ *   `graph_impact` (lineage & staleness).
+ * - Verification & writes: `wikiwiz_check` (active guardrail verification + optional
+ *   `include_context`), `wikiwiz_capture` (live steering capture), `proposals_submit` (Context Diffs).
+ *
+ * Standalone `context_compile` is retired from the model-facing surface in Sprint 19 (`WOS-203`);
+ * internal `context.compile` RPC and `wikiwiz compile` CLI remain intact.
  *
  * Tools read canonical `refs/heads/main` truth through a per-call `git-ref` runtime
  * (`HOST_TOOL_READ_MODE`, `D001`) so an agent can never read a drifted checkout. Tests and
@@ -36,7 +40,6 @@ import { resolveVaultLocation } from "../vault.js";
 import type { ResolveStorageHomeOptions } from "../vault.js";
 import { createWikiWizCaptureTool } from "./capture.js";
 import { createWikiWizCheckTool } from "./check.js";
-import { createContextCompileTool } from "./context-compile.js";
 import { createGraphImpactTool } from "./graph-impact.js";
 import { createNodeReadTool } from "./node-read.js";
 import { createProposalsSubmitTool } from "./proposals-submit.js";
@@ -126,7 +129,7 @@ export function createDefaultHostToolDependencies(
 }
 
 /**
- * Builds all seven canonical tool definitions in the locked registration order.
+ * Builds all six canonical model-facing tool definitions in the locked registration order.
  *
  * Throws on registration drift: the locked contract array and the constructed tool list must agree
  * name-for-name, because harness adapters register by name and the guardrail ledger hydrates by name.
@@ -135,13 +138,12 @@ export function createWikiWizToolDefinitions(
   dependencies: HostToolDependencies = createDefaultHostToolDependencies(),
 ): readonly WikiWizToolDefinition<any, any>[] {
   const definitions: readonly WikiWizToolDefinition<any, any>[] = [
-    createContextCompileTool(dependencies),
+    createWikiWizSearchTool(dependencies),
     createNodeReadTool(dependencies),
     createGraphImpactTool(dependencies),
-    createProposalsSubmitTool(dependencies),
-    createWikiWizSearchTool(dependencies),
     createWikiWizCheckTool(dependencies),
     createWikiWizCaptureTool(dependencies),
+    createProposalsSubmitTool(dependencies),
   ];
 
   const registeredNames = definitions.map((definition) => definition.name).join(",");

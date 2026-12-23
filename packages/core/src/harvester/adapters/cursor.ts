@@ -18,10 +18,13 @@ import type {
   SessionTranscriptAdapter,
   TranscriptHarnessId,
 } from "../../contracts/index.js";
-import type { AdapterTurn, JsonRecord } from "./common.js";
+import type { AdapterTurn, JsonRecord, ToolExecutionEvent } from "./common.js";
 import {
   buildIncrementalSlice,
+  extractCommandFromToolArgs,
+  extractToolTransitionReceipts,
   extractTouchedPathsFromValues,
+  isEditToolName,
   isoOr,
   listDirectoryEntries,
   readJsonlFile,
@@ -193,6 +196,7 @@ export interface DecodedCursorTranscript {
   readonly turns: AdapterTurn[];
   readonly title: string | null;
   readonly toolErrorTexts: string[];
+  readonly toolExecutionEvents: ToolExecutionEvent[];
 }
 
 /** Decodes Cursor transcript rows into canonical turns (`seq` = row index). */
@@ -203,6 +207,11 @@ export function decodeCursorRows(
 ): DecodedCursorTranscript {
   const turns: AdapterTurn[] = [];
   const toolErrorTexts: string[] = [];
+  const toolExecutionEvents: ToolExecutionEvent[] = [];
+  const toolUseById = new Map<
+    string,
+    { readonly toolName: string; readonly command?: string; readonly targetPath?: string }
+  >();
   let title: string | null = null;
 
   for (let index = 0; index < rows.length; index += 1) {
@@ -229,18 +238,43 @@ export function decodeCursorRows(
 
     const toolUseBlocks = blocks.filter((block) => block["type"] === "tool_use");
     const toolResultBlocks = blocks.filter((block) => block["type"] === "tool_result");
-    for (const block of toolResultBlocks) {
-      if (block["is_error"] === true || block["status"] === "error") {
-        const errorText =
-          typeof block["content"] === "string"
-            ? block["content"]
-            : typeof block["error"] === "string"
-              ? block["error"]
-              : "";
-        if (errorText.trim().length > 0) {
-          toolErrorTexts.push(trimExcerpt(errorText));
-        }
+    for (const block of toolUseBlocks) {
+      const id = stringValue(block["id"]);
+      const toolName = stringValue(block["name"]);
+      if (id !== null && toolName !== null) {
+        const input = block["input"];
+        const command = extractCommandFromToolArgs(input);
+        const touched = extractTouchedPathsFromValues([input], workspaceRoot, 1);
+        toolUseById.set(id, {
+          toolName,
+          ...(command !== undefined ? { command } : {}),
+          ...(touched[0] !== undefined ? { targetPath: touched[0] } : {}),
+        });
       }
+    }
+    for (const block of toolResultBlocks) {
+      const isError = block["is_error"] === true || block["status"] === "error";
+      const errorText =
+        typeof block["content"] === "string"
+          ? block["content"]
+          : typeof block["error"] === "string"
+            ? block["error"]
+            : "";
+      if (isError && errorText.trim().length > 0) {
+        toolErrorTexts.push(trimExcerpt(errorText));
+      }
+      const useId = stringValue(block["tool_use_id"]);
+      const useMeta = useId !== null ? toolUseById.get(useId) : undefined;
+      const toolName = useMeta?.toolName ?? "tool";
+      toolExecutionEvents.push({
+        seq: index,
+        toolName,
+        ...(useMeta?.command !== undefined ? { command: useMeta.command } : {}),
+        ...(useMeta?.targetPath !== undefined ? { targetPath: useMeta.targetPath } : {}),
+        status: isError ? "fail" : "pass",
+        outputText: errorText,
+        ...(isEditToolName(toolName) ? { isEdit: true } : {}),
+      });
     }
 
     const rowToolCallsRaw = Array.isArray(row["tool_calls"])
@@ -301,7 +335,7 @@ export function decodeCursorRows(
     }
   }
 
-  return { turns, title, toolErrorTexts };
+  return { turns, title, toolErrorTexts, toolExecutionEvents };
 }
 
 interface CandidateTranscriptFile {
@@ -446,6 +480,11 @@ export class CursorTranscriptAdapter implements SessionTranscriptAdapter {
     throwIfAborted(signal);
     const rows = await readCursorTranscriptRows(artifact.artifactPath);
     const decoded = decodeCursorRows(rows, artifact.workspaceRoot, artifact.lastEventAtIso);
+    const toolTransitionReceipts = extractToolTransitionReceipts(decoded.toolExecutionEvents, {
+      harnessId: this.harnessId,
+      sessionId: artifact.sessionId,
+      afterSeq,
+    });
     return buildIncrementalSlice({
       harnessId: this.harnessId,
       sessionId: artifact.sessionId,
@@ -455,6 +494,7 @@ export class CursorTranscriptAdapter implements SessionTranscriptAdapter {
       turns: decoded.turns,
       toolErrorTexts: decoded.toolErrorTexts,
       decodedWatermarkSeq: rows.length - 1,
+      toolTransitionReceipts,
     });
   }
 }

@@ -100,6 +100,9 @@ export function summaryFromIncrementalSlice(
     humanTurns: slice.humanTurns,
     assistantConclusions: slice.assistantConclusions,
     sessionWatermarkSeq: slice.watermarkSeq,
+    ...(slice.toolTransitionReceipts !== undefined && slice.toolTransitionReceipts.length > 0
+      ? { toolTransitionReceipts: slice.toolTransitionReceipts }
+      : {}),
   };
 }
 

@@ -23,11 +23,14 @@ import type {
 import { isIgnoredDshUserMessageSourceKind, encodeDshProjectKey } from "../../contracts/index.js";
 import { DSH_SESSION_LOG_FILENAME, DshSessionTrajectorySource } from "../trajectory-source.js";
 import { decompressZstdFrames, scanZstdFrames } from "../zstd-frames.js";
-import type { AdapterTurn, JsonRecord } from "./common.js";
+import type { AdapterTurn, JsonRecord, ToolExecutionEvent } from "./common.js";
 import {
   buildIncrementalSlice,
+  extractCommandFromToolArgs,
+  extractToolTransitionReceipts,
   trimExcerpt,
   extractTouchedPathsFromValues,
+  isEditToolName,
   numericValue,
   parseJsonlText,
   resolveHomeDir,
@@ -147,6 +150,7 @@ interface DecodedDshTranscript {
   readonly turns: AdapterTurn[];
   readonly title: string | null;
   readonly toolErrorTexts: string[];
+  readonly toolExecutionEvents: ToolExecutionEvent[];
   readonly createdAtIso: string | null;
   readonly lastEventAtIso: string | null;
   readonly watermarkSeq: number;
@@ -155,6 +159,11 @@ interface DecodedDshTranscript {
 function decodeDshEvents(rows: readonly JsonRecord[], workspaceRoot: string): DecodedDshTranscript {
   const turns: AdapterTurn[] = [];
   const toolErrorTexts: string[] = [];
+  const toolExecutionEvents: ToolExecutionEvent[] = [];
+  const callsById = new Map<
+    string,
+    { readonly toolName: string; readonly command?: string; readonly targetPath?: string }
+  >();
   let title: string | null = null;
   let createdAtIso: string | null = null;
   let lastEventAtIso: string | null = null;
@@ -227,19 +236,59 @@ function decodeDshEvents(rows: readonly JsonRecord[], workspaceRoot: string): De
       });
       continue;
     }
+    if (type === "tool/call") {
+      const callId = stringValue(data["callId"]);
+      const toolName = stringValue(data["name"]);
+      if (callId !== null && toolName !== null) {
+        const rawArgs = data["arguments"];
+        const command = extractCommandFromToolArgs(rawArgs);
+        const touched = extractTouchedPathsFromValues([rawArgs], workspaceRoot, 1);
+        callsById.set(callId, {
+          toolName,
+          ...(command !== undefined ? { command } : {}),
+          ...(touched[0] !== undefined ? { targetPath: touched[0] } : {}),
+        });
+      }
+      continue;
+    }
     if (type === "tool/result") {
+      const message =
+        typeof data["message"] === "object" && data["message"] !== null
+          ? (data["message"] as JsonRecord)
+          : null;
+      const source =
+        message !== null && typeof message["source"] === "object" && message["source"] !== null
+          ? (message["source"] as JsonRecord)
+          : null;
+      const callId = stringValue(source?.["callId"]) ?? stringValue(data["toolCallId"]);
+      const callMeta = callId !== null ? callsById.get(callId) : undefined;
+      const toolName = callMeta?.toolName ?? "tool";
       const ok = data["ok"];
       const error = data["error"];
-      const failed = ok === false || (error !== undefined && error !== null);
+      const failed =
+        ok === false ||
+        (error !== undefined && error !== null) ||
+        message?.["isError"] === true;
+      const bodyText =
+        textFromContentParts(message?.["content"]) || textFromContentParts(data["content"]);
       if (failed) {
-        const errorText = textFromContentParts(data["content"]);
         toolErrorTexts.push(
-          trimExcerpt(errorText.length > 0 ? errorText : JSON.stringify(error ?? "tool failed")),
+          trimExcerpt(bodyText.length > 0 ? bodyText : JSON.stringify(error ?? "tool failed")),
         );
       }
+      toolExecutionEvents.push({
+        seq,
+        toolName,
+        ...(callMeta?.command !== undefined ? { command: callMeta.command } : {}),
+        ...(callMeta?.targetPath !== undefined ? { targetPath: callMeta.targetPath } : {}),
+        status: failed ? "fail" : "pass",
+        outputText:
+          bodyText.length > 0 ? bodyText : failed ? JSON.stringify(error ?? "tool failed") : "",
+        ...(isEditToolName(toolName) ? { isEdit: true } : {}),
+      });
     }
   }
-  return { turns, title, toolErrorTexts, createdAtIso, lastEventAtIso, watermarkSeq };
+  return { turns, title, toolErrorTexts, toolExecutionEvents, createdAtIso, lastEventAtIso, watermarkSeq };
 }
 
 /**
@@ -300,11 +349,17 @@ export class DshSessionTranscriptAdapter implements SummarizingTranscriptAdapter
             turns: [],
             title: artifact.title,
             toolErrorTexts: [],
+            toolExecutionEvents: [],
             createdAtIso: null,
             lastEventAtIso: null,
             watermarkSeq: -1,
           }
         : decodeDshText(bytes, artifact.workspaceRoot);
+    const toolTransitionReceipts = extractToolTransitionReceipts(decoded.toolExecutionEvents, {
+      harnessId: this.harnessId,
+      sessionId: artifact.sessionId,
+      afterSeq,
+    });
     return buildIncrementalSlice({
       harnessId: this.harnessId,
       sessionId: artifact.sessionId,
@@ -315,6 +370,7 @@ export class DshSessionTranscriptAdapter implements SummarizingTranscriptAdapter
       toolErrorTexts: decoded.toolErrorTexts,
       extraTexts: decoded.title === null ? [] : [decoded.title],
       decodedWatermarkSeq: decoded.watermarkSeq,
+      toolTransitionReceipts,
     });
   }
 }
@@ -338,6 +394,7 @@ function decodeDshText(bytes: Uint8Array, workspaceRoot: string): DecodedDshTran
       turns: [],
       title: null,
       toolErrorTexts: [],
+      toolExecutionEvents: [],
       createdAtIso: null,
       lastEventAtIso: null,
       watermarkSeq: -1,

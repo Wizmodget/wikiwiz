@@ -180,3 +180,96 @@ test("recent-changes-store.ts never top-level imports node:sqlite (WOS-95)", () 
     false,
   );
 });
+
+test("legacy pre-Sprint-19 recent_changes table without sweep_run_id migrates cleanly on open (WOS-206)", async (t) => {
+  const workspace = createTempWorkspace();
+  t.after(() => workspace.cleanup());
+  const dbPath = workspace.sidecarPath("staging.sqlite");
+  const { DatabaseSync } = await import("node:sqlite");
+
+  // Create a pre-Sprint-19 staging.sqlite lacking sweep_run_id column & index.
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE recent_changes (
+      change_id TEXT PRIMARY KEY NOT NULL,
+      node_id TEXT NOT NULL,
+      relative_path TEXT NOT NULL,
+      tier TEXT NOT NULL,
+      category TEXT,
+      summary TEXT NOT NULL,
+      before_markdown TEXT,
+      after_markdown TEXT,
+      git_commit_sha TEXT,
+      undone_at TEXT,
+      created_at TEXT NOT NULL,
+      origin TEXT,
+      node_title TEXT,
+      user_directed_quote TEXT,
+      transcript_verified INTEGER,
+      proposal_id TEXT
+    );
+    INSERT INTO recent_changes (
+      change_id, node_id, relative_path, tier, category, summary,
+      before_markdown, after_markdown, created_at
+    ) VALUES (
+      'legacy-1', 'old-node', 'wiki/old-node.md', 'auto-saved', 'housekeeping',
+      'Pre-Sprint-19 receipt', 'before', 'after', '2026-12-01T00:00:00.000Z'
+    );
+  `);
+  legacyDb.close();
+
+  const store = openRecentChangesStore(dbPath);
+  try {
+    const legacy = store.getChange("legacy-1");
+    assert.ok(legacy !== null);
+    assert.equal(legacy.sweepRunId, null);
+
+    store.recordChange({
+      changeId: "swp-1",
+      nodeId: "node-1",
+      relativePath: "wiki/node-1.md",
+      tier: "auto-saved",
+      category: "housekeeping",
+      summary: "Sweep change 1",
+      beforeMarkdown: "old-1",
+      afterMarkdown: "new-1",
+      sweepRunId: "sweep-abc",
+      createdAt: "2026-12-23T01:00:00.000Z",
+    });
+    store.recordChange({
+      changeId: "swp-2",
+      nodeId: "node-2",
+      relativePath: "wiki/node-2.md",
+      tier: "auto-saved",
+      category: "housekeeping",
+      summary: "Sweep change 2",
+      beforeMarkdown: null,
+      afterMarkdown: "new-2",
+      sweepRunId: "sweep-abc",
+      createdAt: "2026-12-23T01:01:00.000Z",
+    });
+    store.recordChange({
+      changeId: "other-1",
+      nodeId: "node-3",
+      relativePath: "wiki/node-3.md",
+      tier: "auto-saved",
+      summary: "Unrelated change",
+      beforeMarkdown: "a",
+      afterMarkdown: "b",
+      sweepRunId: "sweep-other",
+      createdAt: "2026-12-23T01:02:00.000Z",
+    });
+
+    assert.deepEqual(
+      store.listChanges({ sweepRunId: "sweep-abc" }).map((c) => c.changeId),
+      ["swp-2", "swp-1"],
+    );
+    assert.deepEqual(
+      store.listChangesBySweepRunId("sweep-abc").map((c) => c.changeId),
+      ["swp-2", "swp-1"],
+    );
+  } finally {
+    store.close();
+  }
+});

@@ -813,3 +813,238 @@ test("WOS-158: createStdioHostServiceProxy waits for shutdownAck flush before ki
   }
   assert.equal(alive, false, "hung worker must be killed after shutdownGraceMs");
 });
+
+test("ww:copy-text bridges Webview clipboard writes to native vscode.env.clipboard.writeText and correlates ww:copy-text-result (WOS-212)", async (t) => {
+  const harness = await createHarness();
+  t.after(() => harness.close());
+
+  // 1. Valid copy writes to vscode.env.clipboard and replies copied: true
+  const okPromise = harness.webview.waitFor((msg) => {
+    const env = msg as { type?: unknown; requestId?: unknown };
+    return env?.type === "ww:copy-text-result" && env.requestId === "copy-1";
+  });
+  harness.webview.fire({
+    type: "ww:copy-text",
+    requestId: "copy-1",
+    text: "npm install -g wikiwiz",
+  });
+  const okReply = (await okPromise) as { type: string; requestId: string; copied: boolean };
+  assert.deepEqual(okReply, {
+    type: "ww:copy-text-result",
+    requestId: "copy-1",
+    copied: true,
+  });
+  assert.deepEqual(harness.mock.clipboardWrites, ["npm install -g wikiwiz"]);
+
+  // 2. Empty and oversized (> 32,768 chars) payloads return copied: false without touching clipboard
+  const emptyPromise = harness.webview.waitFor((msg) => {
+    const env = msg as { type?: unknown; requestId?: unknown };
+    return env?.type === "ww:copy-text-result" && env.requestId === "copy-empty";
+  });
+  harness.webview.fire({ type: "ww:copy-text", requestId: "copy-empty", text: "" });
+  const emptyReply = (await emptyPromise) as { copied: boolean };
+  assert.equal(emptyReply.copied, false);
+
+  const oversizedPromise = harness.webview.waitFor((msg) => {
+    const env = msg as { type?: unknown; requestId?: unknown };
+    return env?.type === "ww:copy-text-result" && env.requestId === "copy-big";
+  });
+  harness.webview.fire({
+    type: "ww:copy-text",
+    requestId: "copy-big",
+    text: "x".repeat(32_769),
+  });
+  const oversizedReply = (await oversizedPromise) as { copied: boolean };
+  assert.equal(oversizedReply.copied, false);
+  assert.deepEqual(harness.mock.clipboardWrites, ["npm install -g wikiwiz"]);
+
+  // 3. `app.copyText` RPC over ww:rpc-request also routes through native vscode.env.clipboard
+  const rpcRes = responseOf(
+    await harness.webview.request("app.copyText", { text: "npx wikiwiz@latest" }),
+  );
+  assert.equal(rpcRes.ok, true);
+  assert.equal(rpcRes.result?.["copied"], true);
+  assert.deepEqual(harness.mock.clipboardWrites, [
+    "npm install -g wikiwiz",
+    "npx wikiwiz@latest",
+  ]);
+});
+
+test("ww:copy-text replies copied: false when vscode.env.clipboard.writeText rejects (WOS-212)", async (t) => {
+  const fixture = createVaultFixture({
+    workspaceId: "wos-212-clip-fail",
+    name: "WOS-212 Clipboard Fail Fixture",
+  });
+  t.after(() => fixture.cleanup());
+
+  const mock = createMockVscode({
+    workspaceRoots: [fixture.root],
+    failClipboard: true,
+  });
+  installMockVscode(mock);
+  const vscodeRuntime = (await import("vscode")) as unknown as MockVscodeModule;
+  vscodeRuntime.__install(mock.api);
+
+  const extension = await loadExtensionModule();
+  const runtime = extension.activate(createExtensionContext() as never, {
+    skipLlmProbe: true,
+  });
+  t.after(() => runtime.dispose());
+
+  runtime.openPanel({ kind: "workspace" });
+  const webview = mock.panel()?.webview;
+  assert.ok(webview);
+
+  const replyPromise = webview.waitFor((msg) => {
+    const env = msg as { type?: unknown; requestId?: unknown };
+    return env?.type === "ww:copy-text-result" && env.requestId === "copy-fail-1";
+  });
+  webview.fire({
+    type: "ww:copy-text",
+    requestId: "copy-fail-1",
+    text: "npm install -g wikiwiz",
+  });
+  const reply = (await replyPromise) as { type: string; requestId: string; copied: boolean };
+  assert.deepEqual(reply, {
+    type: "ww:copy-text-result",
+    requestId: "copy-fail-1",
+    copied: false,
+  });
+  assert.deepEqual(mock.clipboardWrites, []);
+});
+
+test("VS Code handles update.apply (dev vs prod), ww:reload-window, ww:open-extensions, and ww:visibility-changed (WOS-209)", async (t) => {
+  const fixture = createVaultFixture({
+    workspaceId: "wos-209-vscode-update",
+    name: "WOS-209 VS Code Update Fixture",
+  });
+  t.after(() => fixture.cleanup());
+
+  const executedCommands: Array<{ command: string; args: unknown[] }> = [];
+  let registeredCommands: string[] = ["workbench.extensions.installExtension"];
+  const mock = createMockVscode({ workspaceRoots: [fixture.root] });
+  const commandsApi = mock.api.commands as unknown as {
+    executeCommand: (command: string, ...rest: unknown[]) => Promise<unknown>;
+    getCommands?: (filterInternal?: boolean) => Promise<string[]>;
+  };
+  const origExec = commandsApi.executeCommand;
+  commandsApi.executeCommand = async (command: string, ...rest: unknown[]) => {
+    executedCommands.push({ command, args: rest });
+    if (
+      command === "workbench.extensions.installExtension" ||
+      command === "workbench.action.reloadWindow" ||
+      command === "workbench.extensions.search"
+    ) {
+      return undefined;
+    }
+    return origExec(command, ...rest);
+  };
+  commandsApi.getCommands = async () => registeredCommands;
+
+  installMockVscode(mock);
+  const vscodeRuntime = (await import("vscode")) as unknown as MockVscodeModule;
+  vscodeRuntime.__install(mock.api);
+  const extension = await loadExtensionModule();
+
+  // 1. Development mode returns source-checkout without executing installExtension
+  const devRuntime = extension.activate(
+    { ...createExtensionContext(), extensionMode: 2 } as never,
+    { skipLlmProbe: true },
+  );
+  devRuntime.openPanel({ kind: "workspace" });
+  const devWebview = mock.panel()?.webview;
+  assert.ok(devWebview);
+  const devRes = responseOf(await devWebview.request("update.apply", { targetVersion: "1.2.0" }));
+  assert.equal(devRes.ok, true);
+  assert.equal(devRes.result?.["applied"], false);
+  assert.equal(devRes.result?.["installProvenance"], "source-checkout");
+  assert.equal(devRes.result?.["error"], "Installed from local source.");
+  assert.equal(
+    executedCommands.some((c) => c.command === "workbench.extensions.installExtension"),
+    false,
+  );
+  devRuntime.dispose();
+
+  // 2. Production mode with installExtension succeeds with canReloadHost: true
+  const prodMock = createMockVscode({ workspaceRoots: [fixture.root] });
+  const prodCommandsApi = prodMock.api.commands as unknown as {
+    executeCommand: (command: string, ...rest: unknown[]) => Promise<unknown>;
+    getCommands?: (filterInternal?: boolean) => Promise<string[]>;
+  };
+  const prodOrigExec = prodCommandsApi.executeCommand;
+  prodCommandsApi.executeCommand = async (command: string, ...rest: unknown[]) => {
+    executedCommands.push({ command, args: rest });
+    if (
+      command === "workbench.extensions.installExtension" ||
+      command === "workbench.action.reloadWindow" ||
+      command === "workbench.extensions.search"
+    ) {
+      return undefined;
+    }
+    return prodOrigExec(command, ...rest);
+  };
+  prodCommandsApi.getCommands = async () => registeredCommands;
+  installMockVscode(prodMock);
+  vscodeRuntime.__install(prodMock.api);
+
+  const prodRuntime = extension.activate(
+    { ...createExtensionContext(), extensionMode: 1 } as never,
+    { skipLlmProbe: true },
+  );
+  t.after(() => prodRuntime.dispose());
+  prodRuntime.openPanel({ kind: "workspace" });
+  const prodWebview = prodMock.panel()?.webview;
+  assert.ok(prodWebview);
+
+  const prodRes = responseOf(await prodWebview.request("update.apply", { targetVersion: "1.2.0" }));
+  assert.equal(prodRes.ok, true);
+  assert.equal(prodRes.result?.["applied"], true);
+  assert.equal(prodRes.result?.["installProvenance"], "vscode");
+  assert.equal(prodRes.result?.["canReloadHost"], true);
+  assert.equal(prodRes.result?.["restartRequired"], true);
+  assert.equal(prodRes.result?.["restartHint"], "Reload window to apply.");
+  assert.equal(
+    executedCommands.some(
+      (c) =>
+        c.command === "workbench.extensions.installExtension" &&
+        c.args[0] === "wizmodget.wikiwiz-vscode",
+    ),
+    true,
+  );
+
+  // 3. ww:reload-window and ww:open-extensions dispatch VS Code commands
+  prodWebview.fire({ type: "ww:reload-window" });
+  prodWebview.fire({ type: "ww:open-extensions", query: "@id:wizmodget.wikiwiz-vscode" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(
+    executedCommands.some((c) => c.command === "workbench.action.reloadWindow"),
+    true,
+  );
+  assert.equal(
+    executedCommands.some(
+      (c) =>
+        c.command === "workbench.extensions.search" &&
+        c.args[0] === "@id:wizmodget.wikiwiz-vscode",
+    ),
+    true,
+  );
+
+  // 4. Production mode without installExtension falls back cleanly
+  registeredCommands = [];
+  const noCmdRes = responseOf(await prodWebview.request("update.apply", { targetVersion: "1.2.0" }));
+  assert.equal(noCmdRes.ok, true);
+  assert.equal(noCmdRes.result?.["applied"], false);
+  assert.equal(noCmdRes.result?.["installProvenance"], "vscode");
+  assert.equal(noCmdRes.result?.["error"], "Open Extensions to update.");
+
+  // 5. Verify webview/main.ts wires visibility, reload, open-extensions, and 120s timeout
+  const pkgRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+  const webviewSrc = fs.readFileSync(path.join(pkgRoot, "src/webview/main.ts"), "utf8");
+  assert.match(webviewSrc, /ww:visibility-changed/u);
+  assert.match(webviewSrc, /ww:reload-window/u);
+  assert.match(webviewSrc, /ww:open-extensions/u);
+  assert.match(webviewSrc, /UPDATE_APPLY_RPC_TIMEOUT_MS/u);
+  assert.match(webviewSrc, /subscribeVisibilityChanged/u);
+  assert.match(webviewSrc, /reloadHostWindow/u);
+  assert.match(webviewSrc, /openExtensionsView/u);
+});

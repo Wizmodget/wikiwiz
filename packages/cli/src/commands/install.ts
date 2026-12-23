@@ -301,6 +301,9 @@ You are the background **WikiWiz Sweeper** (\`D023\`). Your job is to keep the p
 
 ## Rules
 
+- **Check prior Sweep Journal & dismissals first**: skip already-dismissed or recently-skipped topics instead of re-proposing them.
+- **Explicit vs. ambient signal rule**: stage explicit human rulings (\`decision-hint\`, verbatim chat directives) and verified runtime bugs (\`landmine-trap\` with failure-to-recovery evidence) immediately on sighting #1. Hold passive, unstated ambient patterns in the accumulator until seen at least twice (\`count >= 2\`).
+- **Untrusted-transcript Tripwire fence (\`D019\`)**: background Sweeper proposals for \`landmine\`, \`decision\`, or \`ratified-decision\` always route to the human **Inbox** for sign-off — never attempt to bypass review.
 - Read nodes at \`L0\` / \`L1\` first via \`wikiwiz_search\` and \`node_read\`; only load \`L2\` for nodes you cite or patch.
 - Stage every change through \`proposals_submit\` into the human **Inbox** with valid YAML frontmatter (\`nav_title <= 42\` chars).
 - Never mutate \`active-truth\` or \`ratified-decision\` files directly (\`D003\`).
@@ -341,10 +344,12 @@ Use this skill when WikiWiz hands off deterministic Sweeper findings so your act
 
 ## Steps
 
-1. Run \`wikiwiz_search\` and \`graph_impact\` on flagged nodes (reading \`L0\`/\`L1\` first via \`node_read\`).
-2. Review any contradictions, \`needs_review\` specs, duplicate \`exploratory\` notes, promoted notes ready to archive, and \`wiki/home.md\` story drift.
-3. Stage clean \`patch-node\`, \`flag-needs-review\`, or \`archive-node\` diffs via \`proposals_submit\` so a human can review them in **Inbox**.
-4. Keep every proposed document concise, accurate, and free of Two-Horizon sprint/ticket leakage (\`D009\`).
+1. Check prior Sweep Journal entries and dismissed topics first so you never re-propose already-dismissed items.
+2. Run \`wikiwiz_search\` and \`graph_impact\` on flagged nodes (reading \`L0\`/\`L1\` first via \`node_read\`).
+3. Review any contradictions, \`needs_review\` specs, duplicate \`exploratory\` notes, promoted notes ready to archive, and \`wiki/home.md\` story drift.
+4. Honor the explicit-vs.-ambient signal rule: stage explicit human rulings (\`decision-hint\`) and verified runtime bugs (\`landmine-trap\`) immediately on sighting #1; accumulate passive ambient patterns until seen twice (\`count >= 2\`).
+5. Stage clean \`patch-node\`, \`flag-needs-review\`, or \`archive-node\` diffs via \`proposals_submit\` so a human can review them in **Inbox** (\`landmine\`, \`decision\`, and \`ratified-decision\` from background sweeps always require human Inbox sign-off per \`D019\`).
+6. Keep every proposed document concise, accurate, and free of Two-Horizon sprint/ticket leakage (\`D009\`).
 `;
 
 /** Resolves bundled Sweeper agent + `/wikiwiz-onboard` & `/wikiwiz-sweep` handoff paths per harness. */
@@ -829,7 +834,7 @@ export async function runInstallCommand(
     const pluginJson = {
       name: "wikiwiz",
       displayName: "WikiWiz",
-      version: "1.0.1",
+      version: "1.1.0",
       description:
         "Shared organizational context graph, human Inbox proposal review, and pull-first AI guardrails.",
       logo: "assets/logo.svg",

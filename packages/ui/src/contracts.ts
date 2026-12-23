@@ -33,6 +33,8 @@ import type {
   AiUpdateGlobalSettingsResult,
   AppCheckUpdateParams,
   AppCheckUpdateResult,
+  AppCopyTextParams,
+  AppCopyTextResult,
   ApprovalsGetSettingsParams,
   ApprovalsGetSettingsResult,
   ApprovalsUpdateSettingsParams,
@@ -47,6 +49,8 @@ import type {
   ChangesListRecentResult,
   ChangesUndoParams,
   ChangesUndoResult,
+  ChangesUndoSweepParams,
+  ChangesUndoSweepResult,
   ContextCompileRpcParams,
   ContextCompileRpcResult,
   DeliveryState,
@@ -103,6 +107,8 @@ import type {
   SweeperScheduleState,
   TelemetryCatchUpParams,
   TelemetryCatchUpResult,
+  UpdateApplyParams,
+  UpdateApplyResult,
   UpdateCheckHostChannel,
   WikiNode,
   WikiWebScopeMode,
@@ -363,11 +369,23 @@ export interface WikiWizRpcClient {
     options?: WikiWizRpcCallOptions,
   ): Promise<AppCheckUpdateResult>;
 
+  /** User-initiated 1-click self-update (`D016`, `WOS-200` / `WOS-209` / `WOS-210`). */
+  applyUpdate?(
+    params?: UpdateApplyParams,
+    options?: WikiWizRpcCallOptions,
+  ): Promise<UpdateApplyResult>;
+
   /** Opt-out persistence for automatic update checks (`D014` §1a, `D016`, `WOS-112` / `WOS-116`). */
   updateAppSettings?(
     params: AppUpdateSettingsParams,
     options?: WikiWizRpcCallOptions,
   ): Promise<AppUpdateSettingsResult>;
+
+  /** Local-only host OS clipboard copy fallback (`WOS-212`). */
+  copyText?(
+    params: AppCopyTextParams,
+    options?: WikiWizRpcCallOptions,
+  ): Promise<AppCopyTextResult>;
 
   // --- Sprint 15 optional typed wrappers (`D018`–`D024`, `WOS-132`) ---
 
@@ -400,6 +418,12 @@ export interface WikiWizRpcClient {
     params: ChangesUndoParams,
     options?: WikiWizRpcCallOptions,
   ): Promise<ChangesUndoResult>;
+
+  /** 1-click Whole-Sweep Undo reversing all active receipts for one `sweepRunId` (`WOS-206` / `WOS-210`). */
+  undoSweep?(
+    params: ChangesUndoSweepParams,
+    options?: WikiWizRpcCallOptions,
+  ): Promise<ChangesUndoSweepResult>;
 
   askNextTime?(
     params: ChangesAskNextTimeParams,
@@ -661,6 +685,16 @@ export interface WikiWebShellHostAdapter {
   readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
   /** Optional host push subscription fired when `.wikiwiz/staging.sqlite` changes (VS Code / DSH file watcher, Sprint 17). */
   readonly subscribeInboxChanges?: (listener: () => void) => () => void;
+  /** Optional host-native or host-RPC clipboard writer (`WOS-212`). Returns `true` only when copied. */
+  readonly copyText?: (text: string) => Promise<boolean> | boolean;
+  /** When `true`, try `copyText` ahead of browser Clipboard APIs (e.g. VS Code `vscode.env.clipboard`). */
+  readonly preferHostCopyFirst?: boolean;
+  /** Optional host 1-click window reload hook after extension upgrade (e.g. VS Code `workbench.action.reloadWindow`, `WOS-200`). */
+  readonly reloadHostWindow?: () => void | Promise<void>;
+  /** Optional host Extensions view launcher for manual/sideloaded VS Code upgrades (`WOS-200`). */
+  readonly openExtensionsView?: () => void | Promise<void>;
+  /** Optional host visibility-change subscription for retained webviews (`retainContextWhenHidden: true`, `WOS-200`). */
+  readonly subscribeVisibilityChanged?: (listener: (visible: boolean) => void) => () => void;
 }
 
 /**

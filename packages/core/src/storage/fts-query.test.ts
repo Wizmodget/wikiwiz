@@ -10,8 +10,11 @@ import test from "node:test";
 
 import {
   FTS5_QUERY_TOKEN_LIMIT,
+  buildExpandedFts5MatchQuery,
   buildFts5MatchQuery,
+  buildGlossarySynonymMap,
   escapeFts5Query,
+  extractGlossaryEntries,
   quoteFts5Token,
   tokenizeFts5Query,
 } from "./fts-query.js";
@@ -84,6 +87,51 @@ test("escaping neutralizes FTS5 operators, SQL fragments, and scope-selector syn
     }
     assertSafeMatchExpression(expression);
   }
+});
+
+test("WOS-204: glossary extraction & bounded synonym expansion stay safe and deterministic", () => {
+  const glossaryNodes = [
+    {
+      id: "glossary-main",
+      type: "glossary" as const,
+      status: "active-truth" as const,
+      title: "Glossary: Core",
+      body: [
+        "- **Sweeper** (dreaming, harvester, gardener, janitor): Background agent.",
+        "- **Context Collapse (Stale Mix):** Mixing old drafts into live prompts.",
+        "",
+        "### DeepSeek Harness",
+        "Aliases: DSH, harness runtime",
+      ].join("\n"),
+      rawMarkdown: "---\nid: glossary-main\ntype: glossary\nstatus: active-truth\naliases: [lexicon, vocab]\n---\n",
+    },
+    {
+      id: "glossary-retired",
+      type: "glossary" as const,
+      status: "archived" as const,
+      title: "Retired Glossary",
+      body: "- **Ghost** (phantom): Should be ignored.",
+      rawMarkdown: "---\nid: glossary-retired\ntype: glossary\nstatus: archived\n---\n",
+    },
+  ];
+
+  const entries = extractGlossaryEntries(glossaryNodes);
+  assert.ok(entries.some((entry) => entry.canonicalTerm === "Sweeper" && entry.aliases.includes("dreaming")));
+  assert.ok(entries.some((entry) => entry.canonicalTerm === "DeepSeek Harness" && entry.aliases.includes("DSH")));
+  assert.ok(entries.some((entry) => entry.canonicalTerm === "Core" && entry.aliases.includes("lexicon")));
+  assert.equal(entries.some((entry) => entry.canonicalTerm === "Ghost"), false);
+
+  const map = buildGlossarySynonymMap(glossaryNodes);
+  assert.equal(map.dreaming?.length, 3, "expansion must be capped at 3 aliases per token");
+  assert.ok(map.dreaming?.includes("Sweeper"));
+  assert.ok(map.dsh?.includes("DeepSeek Harness"));
+  assert.equal(map.ghost, undefined);
+
+  const expanded = buildExpandedFts5MatchQuery(["dreaming"], "AND", map);
+  assert.ok(expanded !== null);
+  assert.ok(expanded.includes('"dreaming"'));
+  assert.ok(expanded.includes('"Sweeper"'));
+  assert.ok(expanded.startsWith("(") && expanded.endsWith(")"));
 });
 
 test("escaped expressions execute against a live porter unicode61 FTS5 index", async () => {

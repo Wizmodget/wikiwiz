@@ -32,6 +32,7 @@ import type {
   GardenerDriftFinding,
   MetabolismRunRecord,
   MetabolismWatermarkRecord,
+  VaultEntropyReport,
   WeeklyGardenOptions,
   WeeklyGardenReport,
   WeeklyGardenerContract,
@@ -41,7 +42,12 @@ import type { WikiNode } from "../contracts/ontology.js";
 import type { ProposalSubmission, StagedProposalRecord } from "../contracts/proposals.js";
 import type { StagingStoreContract, TelemetryStoreContract } from "../contracts/storage.js";
 import type { VaultSnapshot } from "../contracts/validation.js";
-import { auditDrift } from "./drift-audit.js";
+import {
+  auditDrift,
+  auditVaultEntropy,
+  recordLandmineFrictionHit,
+} from "./drift-audit.js";
+import type { TelemetryMetaDatabaseLike } from "./drift-audit.js";
 import { clusterFormalization } from "./formalization.js";
 import {
   AUTOMATED_PRODUCER_IDS,
@@ -182,6 +188,7 @@ function buildSummaryJson(input: {
   readonly proposalsCoalesced: number;
   readonly findingsQuarantined: number;
   readonly adapterAvailable: boolean;
+  readonly vaultEntropy?: VaultEntropyReport;
 }): Readonly<Record<string, unknown>> {
   return {
     dryRun: input.dryRun,
@@ -199,6 +206,16 @@ function buildSummaryJson(input: {
     proposalsCoalesced: input.proposalsCoalesced,
     findingsQuarantined: input.findingsQuarantined,
     executionAdapterAvailable: input.adapterAvailable,
+    ...(input.vaultEntropy !== undefined
+      ? {
+          vaultEntropy: {
+            metrics: input.vaultEntropy.metrics,
+            findingCount: input.vaultEntropy.findings.length,
+            totalLiveNodes: input.vaultEntropy.totalLiveNodes,
+            landmineCount: input.vaultEntropy.landmineCount,
+          },
+        }
+      : {}),
   };
 }
 
@@ -471,6 +488,21 @@ async function executeWeeklyGarden(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
 
+  // ---- Vault Entropy & Code-over-Doc self-audit (`WOS-208`) --------------------------------
+  const metaDb =
+    telemetryStore !== undefined &&
+    "database" in telemetryStore &&
+    typeof (telemetryStore as TelemetryMetaDatabaseLike).database?.prepare === "function"
+      ? (telemetryStore as TelemetryMetaDatabaseLike)
+      : undefined;
+  const vaultEntropy = auditVaultEntropy(
+    { nodes: vault.nodes },
+    {
+      generatedAt: startedAtIso,
+      ...(metaDb !== undefined ? { telemetryStore: metaDb, workspaceId: vault.workspaceId } : {}),
+    },
+  );
+
   // Deterministic candidate order: Pass 1 -> Pass 2 -> Pass 3 playbook patch.
   const candidateProposals: readonly ProposalSubmission[] = [
     ...drift.proposals,
@@ -493,6 +525,7 @@ async function executeWeeklyGarden(
       proposalsCoalesced: 0,
       findingsQuarantined: 0,
       adapterAvailable: options.executionAdapter !== null && options.executionAdapter !== undefined,
+      vaultEntropy,
     });
     return {
       run: synthesizeDryRunRecord({
@@ -534,6 +567,25 @@ async function executeWeeklyGarden(
   const staging = stageCandidateProposals(candidateProposals, stagingStore as StagingStoreContract);
   throwIfAborted(options.signal);
 
+  // Record landmine friction hits for recurring churn on `needs_review` landmines (`WOS-208`).
+  if (metaDb !== undefined) {
+    for (const finding of drift.findings) {
+      if (finding.nodeType === "landmine" && finding.kind === "governed-paths-churned-on-needs-review") {
+        try {
+          recordLandmineFrictionHit(
+            metaDb,
+            vault.workspaceId,
+            finding.nodeId,
+            finding.summary,
+            startedAtIso,
+          );
+        } catch {
+          // Best-effort friction telemetry.
+        }
+      }
+    }
+  }
+
   const completedAtIso = new Date().toISOString();
   const summaryJson = buildSummaryJson({
     dryRun: false,
@@ -546,6 +598,7 @@ async function executeWeeklyGarden(
     proposalsCoalesced: staging.proposalsCoalesced,
     findingsQuarantined: quarantined.receipts.length,
     adapterAvailable: options.executionAdapter !== null && options.executionAdapter !== undefined,
+    vaultEntropy,
   });
   if (quarantined.skipped > 0) {
     (summaryJson as Record<string, unknown>)["quarantineFindingsSkippedNoAdapter"] =

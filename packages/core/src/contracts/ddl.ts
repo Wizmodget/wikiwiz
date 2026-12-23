@@ -338,12 +338,27 @@ export const RECENT_CHANGES_SQLITE_DDL = `CREATE TABLE IF NOT EXISTS recent_chan
   node_title TEXT,
   user_directed_quote TEXT,
   transcript_verified INTEGER CHECK (transcript_verified IS NULL OR transcript_verified IN (0, 1)),
-  proposal_id TEXT
+  proposal_id TEXT,
+  sweep_run_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_recent_changes_created ON recent_changes (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recent_changes_node ON recent_changes (node_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_recent_changes_active ON recent_changes (created_at DESC) WHERE undone_at IS NULL;`;
+CREATE INDEX IF NOT EXISTS idx_recent_changes_active ON recent_changes (created_at DESC) WHERE undone_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_recent_changes_sweep_run_id ON recent_changes (sweep_run_id, created_at DESC);`;
+
+/**
+ * Additive idempotent SQLite migration adding `sweep_run_id` onto pre-Sprint-19 `recent_changes`
+ * tables (`D018` / `D019` / `D023`, `WOS-201` / `WOS-206`).
+ */
+export const RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL =
+  "ALTER TABLE recent_changes ADD COLUMN sweep_run_id TEXT;" as const;
+
+/**
+ * Supporting index DDL paired with `RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL` for whole-sweep Undo.
+ */
+export const RECENT_CHANGES_SWEEP_RUN_ID_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_recent_changes_sweep_run_id ON recent_changes (sweep_run_id, created_at DESC);" as const;
 
 export const COMBINED_SCHEMA_SQL = `${SCHEMA_HEADER_COMMENT}
 

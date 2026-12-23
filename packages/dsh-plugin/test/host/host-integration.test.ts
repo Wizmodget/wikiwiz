@@ -27,7 +27,7 @@ import {
   BUNDLED_SKILL_RANK,
   DSH_STANDARD_TOOL_PRUNER_THRESHOLD_CHARS,
   WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
-  WIKIWIZ_ALL_HOST_TOOL_NAMES,
+  WIKIWIZ_MODEL_FACING_TOOL_NAMES,
   WIKIWIZ_PRE_EXECUTE_DENIAL_ERROR_CODE,
   WIKIWIZ_RPC_ROUTE_PATH,
   WIKIWIZ_SKILL_MAX_CHARS,
@@ -326,11 +326,11 @@ async function createHostHarness(): Promise<HostHarness> {
 }
 
 describe("WOS-5 Host integration (tools + skill + /api/wikiwiz/rpc)", () => {
-  it("mounts all seven tools, the ranked skill provider, and the RPC route", async () => {
+  it("mounts all six model-facing tools, the ranked skill provider, and the RPC route", async () => {
     const harness = await createHostHarness();
     try {
-      assert.deepEqual([...harness.toolDefinitions.keys()].sort(), [...WIKIWIZ_ALL_HOST_TOOL_NAMES].sort());
-      for (const name of WIKIWIZ_ALL_HOST_TOOL_NAMES) {
+      assert.deepEqual([...harness.toolDefinitions.keys()].sort(), [...WIKIWIZ_MODEL_FACING_TOOL_NAMES].sort());
+      for (const name of WIKIWIZ_MODEL_FACING_TOOL_NAMES) {
         const definition = harness.toolDefinitions.get(name);
         assert.ok(definition);
         assert.ok(definition.description.length > 0);
@@ -348,7 +348,7 @@ describe("WOS-5 Host integration (tools + skill + /api/wikiwiz/rpc)", () => {
 
       const definition = (await harness.skillProvider.get(candidate, {})) as DshSkillDefinition;
       assert.ok(definition.content.length < WIKIWIZ_SKILL_MAX_CHARS);
-      assert.match(definition.content, /context_compile/);
+      assert.match(definition.content, /wikiwiz_check/);
       assert.match(definition.content, /proposals_submit/);
       assert.equal(harness.route.path, WIKIWIZ_RPC_ROUTE_PATH);
       assert.deepEqual(harness.route.methods, ["POST"]);
@@ -534,20 +534,19 @@ describe("WOS-5 Host integration (tools + skill + /api/wikiwiz/rpc)", () => {
   it("executes the four tools on canonical refs/heads/main while RPC sees the working tree", async () => {
     const harness = await createHostHarness();
     try {
-      const compileResult = await harness.callTool("context_compile", {
+      const checkResult = await harness.callTool("wikiwiz_check", {
         scopes: ["domain:context"],
-        token_budget: 1200,
+        plan_summary: "integration check",
+        include_context: true,
       });
-      assert.ok(compileResult.renderedMarkdown.length > 0);
-      assert.ok(compileResult.renderedMarkdown.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS);
-      assert.ok(compileResult.renderedMarkdown.length < DSH_STANDARD_TOOL_PRUNER_THRESHOLD_CHARS);
-      assert.equal(typeof compileResult.truncatedForPruner, "boolean");
-      assert.ok(compileResult.includedNodeIds.length > 0);
-      const compileRender = harness.toolDefinitions
-        .get("context_compile")!
-        .output.render({ scopes: ["domain:context"] }, compileResult);
-      assert.equal(compileRender.length, 1);
-      assert.ok((compileRender[0]?.text.length ?? 0) < DSH_STANDARD_TOOL_PRUNER_THRESHOLD_CHARS);
+      assert.ok(checkResult.checklistMarkdown.length > 0);
+      assert.ok(checkResult.checklistMarkdown.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS);
+      assert.ok(checkResult.checklistMarkdown.length < DSH_STANDARD_TOOL_PRUNER_THRESHOLD_CHARS);
+      const checkRender = harness.toolDefinitions
+        .get("wikiwiz_check")!
+        .output.render({ scopes: ["domain:context"], plan_summary: "integration check", include_context: true }, checkResult);
+      assert.equal(checkRender.length, 1);
+      assert.ok((checkRender[0]?.text.length ?? 0) < DSH_STANDARD_TOOL_PRUNER_THRESHOLD_CHARS);
 
       const nodeRead = await harness.callTool("node_read", {
         node_id: "decision-ratified-compiler",

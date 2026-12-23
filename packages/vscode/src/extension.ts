@@ -26,17 +26,22 @@ import * as vscode from "vscode";
 
 import { NODE_DOWNLOAD_URL, isNodeSqliteAvailable } from "@wikiwiz/core";
 import {
+  APP_COPY_TEXT_MAX_CHARS,
+  UPDATE_APPLY_METHOD,
   createRpcErrorEnvelope,
   createRpcSuccessEnvelope,
   createWikiWizHostService,
   isAbortError,
   isWikiWizRpcMethod,
+  resolveCurrentWikiWizVersion,
   scrubSecretsFromText,
   toRpcError,
 } from "@wikiwiz/runtime";
 import type {
   DiscoveredOpenFolderCandidate,
   HostSecretStorageAdapter,
+  UpdateApplyParams,
+  UpdateApplyResult,
   WikiWizHostService,
   WikiWizHostServiceHandle,
   WikiWizRpcMethod,
@@ -53,6 +58,7 @@ import type {
 import {
   WIKIWIZ_VSCODE_ALL_COMMAND_IDS,
   WIKIWIZ_VSCODE_COMMAND_IDS,
+  WIKIWIZ_VSCODE_EXTENSION_ID,
   WIKIWIZ_VSCODE_PANEL_VIEW_TYPE,
   WIKIWIZ_VSCODE_SIDEBAR_VIEW_ID,
   WIKIWIZ_VSCODE_WORKSPACE_FOLDERS_CHANGED_MESSAGE_TYPE,
@@ -591,6 +597,101 @@ function resolveZeroProjectDefaultWorkspacePath(context: vscode.ExtensionContext
   return welcomePath;
 }
 
+function isVscodeDevelopmentMode(context: vscode.ExtensionContext): boolean {
+  const mode = context.extensionMode as number | undefined;
+  const devMode = vscode.ExtensionMode?.Development as number | undefined;
+  return mode === (devMode ?? 2) || mode === 2;
+}
+
+async function probeVscodeCanInstallExtension(): Promise<boolean> {
+  if (typeof vscode.commands?.getCommands !== "function") {
+    return false;
+  }
+  try {
+    const commands = await vscode.commands.getCommands(true);
+    return Array.isArray(commands) && commands.includes("workbench.extensions.installExtension");
+  } catch {
+    return false;
+  }
+}
+
+async function executeVscodeSelfUpdate(
+  context: vscode.ExtensionContext,
+  params: UpdateApplyParams | undefined,
+): Promise<UpdateApplyResult> {
+  const previousVersion = resolveCurrentWikiWizVersion();
+  const targetVersion =
+    typeof params?.targetVersion === "string" && params.targetVersion.trim().length > 0
+      ? params.targetVersion.trim()
+      : null;
+
+  if (isVscodeDevelopmentMode(context)) {
+    return {
+      applied: false,
+      previousVersion,
+      installedVersion: null,
+      installProvenance: "source-checkout",
+      restartRequired: false,
+      canReloadHost: false,
+      restartHint: null,
+      manualFallbackCommand: null,
+      error: "Installed from local source.",
+    };
+  }
+
+  const canInstall = await probeVscodeCanInstallExtension();
+  if (!canInstall) {
+    return {
+      applied: false,
+      previousVersion,
+      installedVersion: null,
+      installProvenance: "vscode",
+      restartRequired: false,
+      canReloadHost: false,
+      restartHint: null,
+      manualFallbackCommand: null,
+      error: "Open Extensions to update.",
+    };
+  }
+
+  try {
+    await vscode.commands.executeCommand(
+      "workbench.extensions.installExtension",
+      WIKIWIZ_VSCODE_EXTENSION_ID,
+    );
+    return {
+      applied: true,
+      previousVersion,
+      installedVersion: targetVersion,
+      installProvenance: "vscode",
+      restartRequired: true,
+      canReloadHost: true,
+      restartHint: "Reload window to apply.",
+      manualFallbackCommand: null,
+      error: null,
+    };
+  } catch (error) {
+    const rawMessage = error instanceof Error ? error.message.trim() : "";
+    const concise =
+      rawMessage.length > 0
+        ? rawMessage.length > 160
+          ? `${rawMessage.slice(0, 157)}...`
+          : rawMessage
+        : "Extension update failed.";
+    return {
+      applied: false,
+      previousVersion,
+      installedVersion: null,
+      installProvenance: "vscode",
+      restartRequired: false,
+      canReloadHost: false,
+      restartHint: null,
+      manualFallbackCommand: null,
+      error: concise,
+    };
+  }
+}
+
 function openExtensionHostService(
   roots: WikiWizWorkspaceRoots | null,
   context: vscode.ExtensionContext,
@@ -604,6 +705,7 @@ function openExtensionHostService(
       params: WorkspacePickFolderParams,
     ) => Promise<string | null>;
     readonly supportsNativePicker: boolean;
+    readonly vscodeCanInstallExtension?: boolean;
   },
 ): {
   readonly handle: WikiWizHostServiceHandle | null;
@@ -669,7 +771,25 @@ function openExtensionHostService(
         ...(options.matchedBackupSlugResolver !== undefined
           ? { matchedBackupSlugResolver: options.matchedBackupSlugResolver }
           : {}),
-        updateCheck: { defaultHostChannel: "vscode" },
+        copyText: async (text: string): Promise<boolean> => {
+          if (typeof vscode.env?.clipboard?.writeText !== "function") {
+            return false;
+          }
+          try {
+            await vscode.env.clipboard.writeText(text);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        updateCheck: {
+          defaultHostChannel: "vscode",
+          ...(context.extensionMode !== undefined ? { extensionMode: context.extensionMode } : {}),
+          ...(hostHooks.vscodeCanInstallExtension !== undefined
+            ? { vscodeCanInstallExtension: hostHooks.vscodeCanInstallExtension }
+            : {}),
+          applyUpdate: (params) => executeVscodeSelfUpdate(context, params),
+        },
       }),
       mode: roots === null ? "dormant" : "in-process",
     };
@@ -856,6 +976,16 @@ export function activate(
     created.webview.onDidReceiveMessage((message) => {
       void handleMessage(created.webview, "editor-panel", message);
     });
+    if (typeof created.onDidChangeViewState === "function") {
+      let wasPanelVisible = created.visible === true;
+      created.onDidChangeViewState((event) => {
+        const nextVisible = event?.webviewPanel?.visible === true;
+        if (nextVisible && !wasPanelVisible) {
+          postToWebview(created.webview, { type: "ww:visibility-changed", visible: true });
+        }
+        wasPanelVisible = nextVisible;
+      });
+    }
     created.onDidDispose(() => {
       liveWebviews.delete(created.webview);
       pendingFocus.delete(created.webview);
@@ -875,6 +1005,16 @@ export function activate(
       view.webview.onDidReceiveMessage((message) => {
         void handleMessage(view.webview, "sidebar", message);
       });
+      if (typeof view.onDidChangeVisibility === "function") {
+        let wasViewVisible = view.visible === true;
+        view.onDidChangeVisibility(() => {
+          const nextVisible = view.visible === true;
+          if (nextVisible && !wasViewVisible) {
+            postToWebview(view.webview, { type: "ww:visibility-changed", visible: true });
+          }
+          wasViewVisible = nextVisible;
+        });
+      }
       view.onDidDispose(() => {
         liveWebviews.delete(view.webview);
         pendingFocus.delete(view.webview);
@@ -908,6 +1048,18 @@ export function activate(
       return;
     }
     if (message.type === "ww:rpc-request") {
+      // Handle `update.apply` directly inside the extension host for BOTH in-process and stdio-worker modes.
+      if (message.request.method === UPDATE_APPLY_METHOD) {
+        const result = await executeVscodeSelfUpdate(
+          context,
+          message.request.params as UpdateApplyParams | undefined,
+        );
+        postToWebview(webview, {
+          type: "ww:rpc-response",
+          response: createRpcSuccessEnvelope(message.request.id, result),
+        });
+        return;
+      }
       const response =
         hostService === null
           ? createRpcErrorEnvelope(
@@ -917,6 +1069,51 @@ export function activate(
             )
           : await dispatchWebviewRpcRequest(hostService.service, message.request, abort.signal);
       postToWebview(webview, { type: "ww:rpc-response", response });
+      return;
+    }
+    if (message.type === "ww:reload-window") {
+      try {
+        await vscode.commands.executeCommand("workbench.action.reloadWindow");
+      } catch {
+        // Host without reloadWindow command degrades quietly.
+      }
+      return;
+    }
+    if (message.type === "ww:open-extensions") {
+      try {
+        const query =
+          typeof message.query === "string" && message.query.trim().length > 0
+            ? message.query.trim()
+            : `@id:${WIKIWIZ_VSCODE_EXTENSION_ID}`;
+        await vscode.commands.executeCommand("workbench.extensions.search", query);
+      } catch {
+        // Host without extensions search command degrades quietly.
+      }
+      return;
+    }
+    if (message.type === "ww:copy-text") {
+      const requestId = typeof message.requestId === "string" ? message.requestId : "";
+      const text = typeof message.text === "string" ? message.text : "";
+      let copied = false;
+      if (
+        text.length > 0 &&
+        text.length <= APP_COPY_TEXT_MAX_CHARS &&
+        typeof vscode.env?.clipboard?.writeText === "function"
+      ) {
+        try {
+          await vscode.env.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (requestId.length > 0) {
+        postToWebview(webview, {
+          type: "ww:copy-text-result",
+          requestId,
+          copied,
+        });
+      }
       return;
     }
     if (message.type === "ww:open-external") {

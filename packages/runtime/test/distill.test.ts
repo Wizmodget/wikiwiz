@@ -831,3 +831,294 @@ test("captureKnowledge calls runtime.prepare after auto-saving so the index upda
   const indexed = runtime.prepare().indexStore.getNode(result.nodeId);
   assert.ok(indexed !== null);
 });
+
+/* -------------------------------------------------------------------------------------------- */
+/* WOS-205: Tool-transition receipt distillation, secret scrubbing & chunk-atomic watermarks    */
+/* -------------------------------------------------------------------------------------------- */
+
+test("distiller surfaces scrubbed tool-transition receipts and attaches provenanceUri to landmine-trap proposals", async (t) => {
+  const vault = seedVault(t, {
+    workspaceId: "distill-tool-receipts",
+    nodes: [{ id: "D001-seed", title: "Seed", body: "Body." }],
+  });
+  const seenPrompts: BuiltLlmPrompt[] = [];
+  const fakeSecret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+
+  const slice: IncrementalSessionSlice = {
+    harnessId: "dsh",
+    sessionId: "sess-trap",
+    workspaceRoot: vault.dir,
+    title: "Fix SQLite lock",
+    watermarkSeq: 12,
+    turns: [
+      {
+        seq: 1,
+        timestampIso: "2026-12-23T01:00:00.000Z",
+        role: "human",
+        text: "Fix it.",
+        toolCalls: [],
+        touchedPaths: [],
+      },
+    ],
+    humanTurns: [
+      {
+        seq: 1,
+        timestampIso: "2026-12-23T01:00:00.000Z",
+        text: "Fix it.",
+      },
+    ],
+    assistantConclusions: [],
+    referencedPaths: ["packages/core/src/db.ts"],
+    toolErrorExcerpts: [],
+    escalationExcerpts: [],
+    referencedWorkRefs: [],
+    toolTransitionReceipts: [
+      {
+        commandOrTool: "pnpm test",
+        errorExcerpt: `SQLITE_BUSY: database is locked (token=${fakeSecret})`,
+        recoveryExcerpt: "Edited packages/core/src/db.ts to enable busy_timeout=5000, then pnpm test passed",
+        outcome: "resolved",
+        seq: 12,
+        targetPath: "packages/core/src/db.ts",
+        provenanceUri: "dsh://session/sess-trap#seq=12",
+      },
+    ],
+  };
+
+  const distiller = createHostNeutralSessionDistiller({
+    openRuntime: (workspacePath) => openWorkspaceRuntime({ workspacePath, mode: "worktree" }),
+    llm: {
+      isAvailable: () => true,
+      resolveRoute: async () => null,
+      async complete(prompt) {
+        seenPrompts.push(prompt);
+        return `<session_distillation>${JSON.stringify({
+          items: [
+            {
+              kind: "landmine-trap",
+              title: "SQLite lock without busy_timeout",
+              summary: "Concurrent test runs hit SQLITE_BUSY unless busy_timeout is configured.",
+              scopes: ["path:packages/core/**"],
+              candidateNodeType: "landmine",
+              rationale: "Observed failing test run recovered after enabling busy_timeout.",
+            },
+          ],
+        })}</session_distillation>`;
+      },
+    },
+  });
+
+  const result = await distiller.distillSlice({
+    sessionId: "sess-trap",
+    workspaceRoot: vault.dir,
+    slice,
+  });
+
+  assert.equal(result.distilled, true);
+  assert.equal(result.captured.length, 1);
+  assert.equal(result.captured[0]?.outcome, "staged-proposal");
+  assert.equal(result.watermarkSeq, 12);
+
+  // Prompt contains tool transition receipts, stays <= 12,000 chars, and scrubs inline secrets.
+  assert.equal(seenPrompts.length, 1);
+  assert.ok(seenPrompts[0]!.user.length <= 12_000);
+  assert.match(seenPrompts[0]!.user, /dsh:\/\/session\/sess-trap#seq=12/u);
+  assert.equal(seenPrompts[0]!.user.includes(fakeSecret), false);
+
+  // Staged proposal rationale carries the empirical tool-transition provenance ref.
+  const runtime = openWorkspaceRuntime({ workspacePath: vault.dir, mode: "worktree" });
+  try {
+    const prepared = runtime.prepare();
+    const proposals = prepared.stagingStore.listProposals({ status: "pending" });
+    const match = proposals.find((p) => p.proposalId === result.captured[0]?.proposalId);
+    assert.ok(match, "expected staged landmine-trap proposal");
+    assert.match(match.rationale, /dsh:\/\/session\/sess-trap#seq=12/u);
+    assert.equal(match.rationale.includes(fakeSecret), false);
+  } finally {
+    runtime.close();
+  }
+});
+
+test("distiller advances watermarks chunk-atomically and resumes strictly from failed chunk without duplicates", async (t) => {
+  const vault = seedVault(t, {
+    workspaceId: "distill-chunk-atomic",
+    nodes: [{ id: "D001-seed", title: "Seed", body: "Body." }],
+  });
+  // Build enough large human turns to force >= 3 chunks under DISTILLATION_BATCH_MAX_CHARS (12,000).
+  const turns = Array.from({ length: 12 }, (_, idx) => ({
+    seq: (idx + 1) * 10,
+    timestampIso: `2026-12-23T02:${String(idx).padStart(2, "0")}:00.000Z`,
+    role: "human" as const,
+    text: `Chunk decision ${idx + 1}: ` + "Detailed product reasoning for atomic chunking. ".repeat(75),
+    toolCalls: [] as readonly string[],
+    touchedPaths: ["packages/runtime/src/distill/distiller.ts"] as readonly string[],
+  }));
+
+  const slice: IncrementalSessionSlice = {
+    harnessId: "dsh",
+    sessionId: "sess-chunked",
+    workspaceRoot: vault.dir,
+    title: "Long multi-chunk session",
+    watermarkSeq: 120,
+    turns,
+    humanTurns: turns.map((turn) => ({
+      seq: turn.seq,
+      timestampIso: turn.timestampIso,
+      text: turn.text,
+    })),
+    assistantConclusions: [],
+    referencedPaths: ["packages/runtime/src/distill/distiller.ts"],
+    toolErrorExcerpts: [],
+    escalationExcerpts: [],
+    referencedWorkRefs: [],
+  };
+
+  let firstRunCalls = 0;
+  const firstDistiller = createHostNeutralSessionDistiller({
+    openRuntime: (workspacePath) => openWorkspaceRuntime({ workspacePath, mode: "worktree" }),
+    llm: {
+      isAvailable: () => true,
+      resolveRoute: async () => null,
+      async complete() {
+        firstRunCalls += 1;
+        if (firstRunCalls === 3) {
+          throw new Error("simulated transient LLM failure on chunk 3");
+        }
+        return `<session_distillation>${JSON.stringify({
+          items: [
+            {
+              kind: "working-note",
+              title: `Chunk note ${firstRunCalls}`,
+              summary: `Captured durable insight from settled chunk ${firstRunCalls}.`,
+              scopes: ["path:packages/runtime/**"],
+              candidateNodeType: "note",
+              rationale: "Atomic chunk test.",
+            },
+          ],
+        })}</session_distillation>`;
+      },
+    },
+  });
+
+  const firstResult = await firstDistiller.distillSlice({
+    sessionId: "sess-chunked",
+    workspaceRoot: vault.dir,
+    slice,
+  });
+
+  assert.equal(firstRunCalls, 3);
+  assert.equal(firstResult.distilled, true);
+  assert.equal(firstResult.reason, "no-llm");
+  assert.equal(firstResult.captured.length, 2);
+  assert.ok(firstResult.watermarkSeq > 0 && firstResult.watermarkSeq < 120);
+
+  // Confirm telemetry.sqlite persisted chunk 2's exact watermark.
+  const telemetryAfterFirst = openWorkspaceTelemetry(vault.dir);
+  const persistedAfterFirst = telemetryAfterFirst?.telemetryStore.getSessionWatermark(
+    telemetryAfterFirst.workspaceId,
+    "sess-chunked",
+  );
+  telemetryAfterFirst?.telemetryStore.close();
+  assert.equal(persistedAfterFirst?.sessionWatermarkSeq, firstResult.watermarkSeq);
+
+  // Second run resumes strictly from chunk 3 without re-processing chunks 1-2.
+  const retryPrompts: BuiltLlmPrompt[] = [];
+  const retryDistiller = createHostNeutralSessionDistiller({
+    openRuntime: (workspacePath) => openWorkspaceRuntime({ workspacePath, mode: "worktree" }),
+    llm: {
+      isAvailable: () => true,
+      resolveRoute: async () => null,
+      async complete(prompt) {
+        retryPrompts.push(prompt);
+        return `<session_distillation>${JSON.stringify({
+          items: [
+            {
+              kind: "working-note",
+              title: `Resumed chunk note ${retryPrompts.length}`,
+              summary: `Captured insight on retry chunk ${retryPrompts.length}.`,
+              scopes: ["path:packages/runtime/**"],
+              candidateNodeType: "note",
+              rationale: "Atomic chunk retry test.",
+            },
+          ],
+        })}</session_distillation>`;
+      },
+    },
+  });
+
+  const retryResult = await retryDistiller.distillSlice({
+    sessionId: "sess-chunked",
+    workspaceRoot: vault.dir,
+    slice,
+  });
+
+  assert.ok(retryPrompts.length >= 1);
+  // None of the retry prompts may replay chunk 1's earliest turn.
+  for (const prompt of retryPrompts) {
+    assert.equal(prompt.user.includes("Chunk decision 1:"), false);
+  }
+  assert.equal(retryResult.distilled, true);
+  assert.equal(retryResult.watermarkSeq, 120);
+});
+
+test("distiller honors AbortSignal between chunks while keeping settled chunk watermark committed", async (t) => {
+  const vault = seedVault(t, {
+    workspaceId: "distill-chunk-abort",
+    nodes: [{ id: "D001-seed", title: "Seed", body: "Body." }],
+  });
+  const turns = Array.from({ length: 12 }, (_, idx) => ({
+    seq: (idx + 1) * 10,
+    timestampIso: `2026-12-23T03:${String(idx).padStart(2, "0")}:00.000Z`,
+    role: "human" as const,
+    text: `Abort test decision ${idx + 1}: ` + "Context text to split across batches. ".repeat(85),
+    toolCalls: [] as readonly string[],
+    touchedPaths: [] as readonly string[],
+  }));
+
+  const slice: IncrementalSessionSlice = {
+    harnessId: "dsh",
+    sessionId: "sess-abort",
+    workspaceRoot: vault.dir,
+    title: "Abortable multi-chunk session",
+    watermarkSeq: 120,
+    turns,
+    humanTurns: turns.map((turn) => ({
+      seq: turn.seq,
+      timestampIso: turn.timestampIso,
+      text: turn.text,
+    })),
+    assistantConclusions: [],
+    referencedPaths: [],
+    toolErrorExcerpts: [],
+    escalationExcerpts: [],
+    referencedWorkRefs: [],
+  };
+
+  const controller = new AbortController();
+  let calls = 0;
+  const distiller = createHostNeutralSessionDistiller({
+    openRuntime: (workspacePath) => openWorkspaceRuntime({ workspacePath, mode: "worktree" }),
+    llm: {
+      isAvailable: () => true,
+      resolveRoute: async () => null,
+      async complete() {
+        calls += 1;
+        if (calls === 2) {
+          controller.abort();
+        }
+        return '<session_distillation>{"items":[]}</session_distillation>';
+      },
+    },
+  });
+
+  const result = await distiller.distillSlice({
+    sessionId: "sess-abort",
+    workspaceRoot: vault.dir,
+    slice,
+    signal: controller.signal,
+  });
+
+  assert.equal(calls, 2);
+  assert.equal(result.reason, "no-llm");
+  assert.ok(result.watermarkSeq > 0 && result.watermarkSeq < 120);
+});

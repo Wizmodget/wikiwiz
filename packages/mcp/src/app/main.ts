@@ -15,6 +15,10 @@
  * navigation notifications, and live RPC round trips offline without a browser.
  */
 
+import {
+  UPDATE_APPLY_METHOD,
+  UPDATE_APPLY_RPC_TIMEOUT_MS,
+} from "@wikiwiz/runtime/contracts";
 import { createWikiWizRpcClient } from "@wikiwiz/ui";
 import type {
   AiHandoffActionParams,
@@ -769,6 +773,18 @@ export function mountWikiWizMcpApp(
         ? WIKIWIZ_MCP_UI_QUERY_TOOL_NAME
         : WIKIWIZ_MCP_UI_MUTATE_TOOL_NAME;
 
+      const requestedTimeoutMs = (
+        callOptions as (WikiWizRpcCallOptions & { readonly timeoutMs?: number }) | undefined
+      )?.timeoutMs;
+      const effectiveTimeoutMs =
+        typeof requestedTimeoutMs === "number" &&
+        Number.isFinite(requestedTimeoutMs) &&
+        requestedTimeoutMs > 0
+          ? requestedTimeoutMs
+          : request.method === UPDATE_APPLY_METHOD
+            ? UPDATE_APPLY_RPC_TIMEOUT_MS
+            : rpcTimeoutMs;
+
       await acquireSlot();
       try {
         const rawToolResult = await sendHostRequest(
@@ -781,7 +797,7 @@ export function mountWikiWizMcpApp(
               params: request.params ?? {},
             },
           },
-          rpcTimeoutMs,
+          effectiveTimeoutMs,
           callOptions?.signal,
         );
         const response = unwrapRpcResponseFromToolResult(request, rawToolResult);
@@ -821,14 +837,28 @@ export function mountWikiWizMcpApp(
     },
   };
 
+  const rpc = createWikiWizRpcClient({ transport });
+
   const hostAdapter: WikiWebShellHostAdapter = {
     surface: "standalone",
     colorScheme,
+    updateChannel: "antigravity",
     supportsCodingAgentHandoff: true,
     codingAgentHandoffMode: "clipboard-prompt",
     ...(typeof navigator !== "undefined" && typeof navigator.language === "string"
       ? { locale: navigator.language }
       : {}),
+    async copyText(text: string): Promise<boolean> {
+      if (typeof text !== "string" || text.length === 0) {
+        return false;
+      }
+      try {
+        const res = await rpc.call("app.copyText", { text });
+        return Boolean(res?.copied);
+      } catch {
+        return false;
+      }
+    },
     async openExternalUrl(url: string): Promise<void> {
       if (!/^https?:\/\//iu.test(url)) {
         return;
@@ -842,7 +872,6 @@ export function mountWikiWizMcpApp(
     },
   };
 
-  const rpc = createWikiWizRpcClient({ transport });
   const handle = mountStandaloneWikiWeb(root, {
     rpc,
     host: hostAdapter,

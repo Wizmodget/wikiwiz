@@ -100,6 +100,35 @@ export const WIKIWIZ_ALL_HOST_TOOL_NAMES = [
 
 export type WikiWizAnyHostToolName = (typeof WIKIWIZ_ALL_HOST_TOOL_NAMES)[number];
 
+/**
+ * Sprint 19 (`WOS-201`) 6-verb model-facing surface and new mutating RPC method names re-exported
+ * from `@wikiwiz/runtime/contracts` (`./rpc.js`) so DSH Host & browser contracts stay aligned.
+ * Wave 1 `WOS-203` transitions `packages/dsh-plugin/src/host/tools.ts` onto
+ * `WIKIWIZ_MODEL_FACING_TOOL_NAMES` atomically alongside MCP and runtime.
+ */
+export {
+  APP_COPY_TEXT_MAX_CHARS,
+  APP_COPY_TEXT_METHOD,
+  CHANGES_UNDO_SWEEP_METHOD,
+  UPDATE_APPLY_METHOD,
+  WIKIWIZ_MODEL_FACING_TOOL_NAMES,
+  WIKIWIZ_RETIRED_MODEL_TOOL_NAMES,
+  isWikiWizModelFacingToolName,
+  isWikiWizRetiredModelToolName,
+} from "./rpc.js";
+export type {
+  WikiWizModelFacingToolName,
+  WikiWizRetiredModelToolName,
+} from "./rpc.js";
+
+/** Sprint 19 mutating RPC endpoints bridged over DSH `/api/wikiwiz/rpc` (`WOS-201`, `WOS-212`). */
+export const DSH_SPRINT19_RPC_METHODS = [
+  "changes.undoSweep",
+  "update.apply",
+  "app.copyText",
+] as const;
+export type DshSprint19RpcMethod = (typeof DSH_SPRINT19_RPC_METHODS)[number];
+
 export type DshDisposer = () => void;
 
 export interface DshLogger {

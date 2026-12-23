@@ -611,24 +611,35 @@ test("searchFts orders by bm25 with positive scores and optional snippets", () =
     assert.ok(playbookSnippet.toLowerCase().includes("snapshot"));
 
     // Indexed digest, scope, title, invariant, and body columns all participate in MATCH.
+    // `D082-legacy-banners` (`superseded`) and `archived-alpha-notes` (`archived`) are excluded
+    // by default (`WOS-204`) unless `includeRetired: true` is passed.
     assert.deepEqual(searchIds(store, { queryText: "ad_block_height_pt" }), [
-      "D082-legacy-banners",
       "D116-ad-block-sizing",
+    ]);
+    assert.deepEqual(searchIds(store, { queryText: "ad_block_height_pt", includeRetired: true }), [
+      "D116-ad-block-sizing",
+      "D082-legacy-banners",
     ]);
     assert.deepEqual(searchIds(store, { queryText: "244pt" }), [
       "D116-ad-block-sizing",
-      "playbook-ad-snapshot-testing",
       "spec-ad-rendering",
+      "playbook-ad-snapshot-testing",
       "landmine-swiftui-geometryreader-loop",
     ]);
 
     // Punctuation-heavy natural queries are tokenized, never interpreted as FTS5 syntax.
     assert.deepEqual(searchIds(store, { queryText: "path:App/AdBanner.swift" }), [
-      "archived-alpha-notes",
-      "D082-legacy-banners",
-      "spec-ad-rendering",
       "D116-ad-block-sizing",
+      "spec-ad-rendering",
     ]);
+    const retiredScopeIds = searchIds(store, {
+      queryText: "path:App/AdBanner.swift",
+      includeRetired: true,
+    });
+    assert.equal(retiredScopeIds.length, 4);
+    assert.ok(retiredScopeIds.includes("D082-legacy-banners"));
+    assert.ok(retiredScopeIds.includes("archived-alpha-notes"));
+    assert.deepEqual(retiredScopeIds.slice(0, 2), ["D116-ad-block-sizing", "spec-ad-rendering"]);
   } finally {
     store.close();
   }
@@ -706,6 +717,146 @@ test("searchFts clamps limits, handles tokenless queries, and resists SQL inject
     assert.equal(countRows(store, "nodes_fts"), FIXTURE_NODE_COUNT);
     assert.ok(store.getNode("D116-ad-block-sizing") !== null);
     assert.equal(store.searchFts({ queryText: "'); DROP TABLE nodes; --", limit: 1 }).length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test("WOS-204: searchFts excludes retired by default, emits tombstones, ranks by authority/hubs, and expands glossary synonyms", () => {
+  const base = fixtureNode("D116-ad-block-sizing");
+  const makeNode = (overrides: Partial<WikiNode> & { id: string; title: string; body: string }): WikiNode => {
+    const rawMarkdown = `---\nid: ${overrides.id}\ntype: ${overrides.type ?? "note"}\nstatus: ${overrides.status ?? "exploratory"}\n---\n\n${overrides.body}`;
+    return {
+      ...base,
+      ...overrides,
+      type: overrides.type ?? "note",
+      status: overrides.status ?? "exploratory",
+      delivery: overrides.delivery,
+      scopes: overrides.scopes ?? ["domain:search-test"],
+      invariants: overrides.invariants ?? {},
+      links: overrides.links ?? {},
+      wikilinks: [],
+      rawMarkdown,
+      provenance: {
+        ...base.provenance,
+        relativePath: `wiki/notes/${overrides.id}.md`,
+        contentSha256: sha256Hex(rawMarkdown),
+      },
+    };
+  };
+
+  const exploratory = makeNode({
+    id: "note-draft-cache",
+    title: "Cache policy guidance",
+    type: "note",
+    status: "exploratory",
+    body: "Cache policy guidance for offline bundles and local queries.",
+  });
+  const ratified = makeNode({
+    id: "D900-ratified-cache",
+    title: "Cache policy guidance",
+    type: "decision",
+    status: "ratified-decision",
+    body: "Cache policy guidance for offline bundles and local queries.",
+  });
+  const superseded = makeNode({
+    id: "D800-old-cache",
+    title: "Old banner cache",
+    type: "decision",
+    status: "superseded",
+    body: "Legacy zorbflux cache guidance replaced by D900.",
+  });
+  const successor = makeNode({
+    id: "D901-new-cache",
+    title: "Modern cache design",
+    type: "decision",
+    status: "ratified-decision",
+    body: "Modern cache design with strict immutability.",
+    links: { supersedes: ["D800-old-cache"] },
+  });
+  const archived = makeNode({
+    id: "archived-zorbflux",
+    title: "Archived zorbflux draft",
+    type: "note",
+    status: "archived",
+    body: "Archived zorbflux experiment.",
+  });
+  const glossary = makeNode({
+    id: "glossary-jargon",
+    title: "Glossary: Jargon",
+    type: "glossary",
+    status: "active-truth",
+    body: [
+      "- **Sweeper** (dreaming, harvester, gardener): Background maintenance agent.",
+      "",
+      "### DeepSeek Harness",
+      "Aliases: DSH",
+    ].join("\n"),
+  });
+  const sweeperDoc = makeNode({
+    id: "spec-sweeper-engine",
+    title: "Sweeper engine specification",
+    type: "spec",
+    status: "active-truth",
+    body: "## Architecture\n\nRuns offline checks.\n\n## Limits\n\nBounded token budget.",
+  });
+  const dshDoc = makeNode({
+    id: "arch-deepseek-harness",
+    title: "DeepSeek Harness adapter",
+    type: "architecture",
+    status: "active-truth",
+    body: "Hosts plugin tools and RPC.",
+  });
+
+  const snapshot: VaultSnapshot = {
+    ...CUT1_FIXTURE_SNAPSHOT,
+    nodes: [
+      ...CUT1_FIXTURE_SNAPSHOT.nodes,
+      exploratory,
+      ratified,
+      superseded,
+      successor,
+      archived,
+      glossary,
+      sweeperDoc,
+      dshDoc,
+    ],
+  };
+
+  const store = openIndexStoreInMemory();
+  try {
+    store.rebuildFromSnapshot(snapshot);
+
+    // 1. Authority ranking: identical lexical terms -> ratified-decision outranks exploratory.
+    const cacheIds = searchIds(store, { queryText: "Cache policy guidance" });
+    assert.ok(cacheIds.indexOf("D900-ratified-cache") >= 0);
+    assert.ok(cacheIds.indexOf("note-draft-cache") >= 0);
+    assert.ok(cacheIds.indexOf("D900-ratified-cache") < cacheIds.indexOf("note-draft-cache"));
+
+    // 2. Default retired filtering + include_retired alias.
+    assert.deepEqual(searchIds(store, { queryText: "zorbflux" }), []);
+    const withRetired = searchIds(store, { queryText: "zorbflux", include_retired: true });
+    assert.deepEqual(withRetired, ["D800-old-cache", "archived-zorbflux"]);
+
+    // 3. Tombstones emitted when a query matches a superseded node with an active successor.
+    const tombstones = store.searchTombstones({ queryText: "zorbflux" });
+    assert.deepEqual(tombstones, [
+      {
+        supersededNodeId: "D800-old-cache",
+        supersededByNodeId: "D901-new-cache",
+        notice: "TOMBSTONE: D800-old-cache is superseded by D901-new-cache",
+      },
+    ]);
+
+    // 4. Glossary synonym expansion: "dreaming" -> Sweeper doc, "DSH" -> DeepSeek Harness doc.
+    assert.ok(searchIds(store, { queryText: "dreaming" }).includes("spec-sweeper-engine"));
+    assert.ok(searchIds(store, { queryText: "DSH" }).includes("arch-deepseek-harness"));
+
+    // 5. Digest sectionHeadings round-trip from stored L1 digest.
+    const sweeperDigest = store.getDigest("spec-sweeper-engine");
+    assert.ok(sweeperDigest !== null);
+    assert.deepEqual(sweeperDigest.sectionHeadings, ["Architecture", "Limits"]);
+    assert.ok(sweeperDigest.l1Digest.includes("sections: ## Architecture | ## Limits"));
   } finally {
     store.close();
   }

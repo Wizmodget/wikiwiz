@@ -743,6 +743,7 @@ test("CmdkPalette renders 0ms cited passages with `Ask in chat →` handoff and 
         copyablePrompt: handoffPayload.prompt,
       },
     });
+    const copiedPrompts: string[] = [];
     root.render(
       <CmdkPalette
         open={true}
@@ -752,6 +753,10 @@ test("CmdkPalette renders 0ms cited passages with `Ask in chat →` handoff and 
         initialMode="ask"
         initialQuery="token rotation"
         onSelectDocument={() => {}}
+        copyText={async (text) => {
+          copiedPrompts.push(text);
+          return true;
+        }}
       />,
     );
     await flushUi();
@@ -761,6 +766,7 @@ test("CmdkPalette renders 0ms cited passages with `Ask in chat →` handoff and 
       clipboardMock.calls.filter((c) => c.method === "ai.handoffAction").length,
       1,
     );
+    assert.deepEqual(copiedPrompts, [handoffPayload.prompt]);
     assert.equal(
       container.querySelector('[data-cmdk-ask-handoff-status="copied"]')?.textContent,
       "Copied for chat",
@@ -1380,6 +1386,7 @@ test("CmdkPalette shows honest 'Copied prompt' status when onHandoffAction retur
   });
 
   try {
+    const copiedPrompts: string[] = [];
     root.render(
       <CmdkPalette
         open={true}
@@ -1388,6 +1395,10 @@ test("CmdkPalette shows honest 'Copied prompt' status when onHandoffAction retur
         scope={makeScope({ mode: "workspace" })}
         locale="en"
         onSelectDocument={() => {}}
+        copyText={async (text) => {
+          copiedPrompts.push(text);
+          return true;
+        }}
         onHandoffAction={async () => ({
           dispatched: false,
           plane: "coding-agent-handoff",
@@ -1411,6 +1422,7 @@ test("CmdkPalette shows honest 'Copied prompt' status when onHandoffAction retur
     handoffBtn.click();
     await flushUi();
 
+    assert.deepEqual(copiedPrompts, ["How do tokens work?"]);
     const statusBadge = container.querySelector('[data-cmdk-ask-handoff-status="copied"]');
     assert.ok(statusBadge, "clipboard-fallback must set honest copied status");
   } finally {

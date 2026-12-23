@@ -158,6 +158,11 @@ export interface WikiWizLocaleMessages {
   readonly updatesEnvDisabled: string;
   readonly updatesCheckNow: string;
   readonly updatesChecking: string;
+  readonly updatesUpdating: string;
+  readonly updatesUpToDateShort: string;
+  readonly updatesOfflineShort: string;
+  readonly updatesCheckFailedShort: string;
+  readonly updatesAutoOffShort: string;
   readonly updatesUpToDate: string;
   readonly updatesAvailable: string;
   readonly updatesOffline: string;
@@ -170,6 +175,16 @@ export interface WikiWizLocaleMessages {
   readonly helpVersionLabel: string;
   readonly helpSubmitFeedback: string;
   readonly updateBannerTitle: string;
+  readonly updateBannerUpdateAction: string;
+  readonly updateBannerUpdating: string;
+  readonly updateBannerUpdated: string;
+  readonly updateBannerRestartEditor: string;
+  readonly updateBannerReloadWindow: string;
+  readonly updateBannerOpenExtensions: string;
+  readonly updateBannerFailed: string;
+  readonly updateBannerRetry: string;
+  readonly updateBannerLocalSource: string;
+  readonly updateBannerPluginManager: string;
   readonly updateBannerCopy: string;
   readonly updateBannerCopied: string;
   readonly updateBannerReleaseNotes: string;
@@ -372,10 +387,15 @@ export const enMessages: WikiWizLocaleMessages = {
   updatesSectionTitle: "Automatic update checks",
   updatesAutoCheckLabel: "Check for new WikiWiz versions automatically",
   updatesAutoCheckHint:
-    "Performs a private check once per day with no account or device identifiers.",
+    "Checks every 4 hours with no account or device IDs.",
   updatesEnvDisabled: "Disabled by environment variable ({envVar}).",
   updatesCheckNow: "Check for updates",
   updatesChecking: "Checking…",
+  updatesUpdating: "Updating…",
+  updatesUpToDateShort: "Up to date",
+  updatesOfflineShort: "Offline",
+  updatesCheckFailedShort: "Check failed",
+  updatesAutoOffShort: "Automatic checks off",
   updatesUpToDate: "You are up to date (v{version}).",
   updatesAvailable: "Update available: v{version}",
   updatesOffline: "Could not check for updates while offline.",
@@ -386,7 +406,17 @@ export const enMessages: WikiWizLocaleMessages = {
   helpClose: "Close",
   helpVersionLabel: "Version {version}",
   helpSubmitFeedback: "Submit feedback",
-  updateBannerTitle: "Update available (v{version})",
+  updateBannerTitle: "v{version} available",
+  updateBannerUpdateAction: "Update",
+  updateBannerUpdating: "Updating to v{version}…",
+  updateBannerUpdated: "Updated to v{version}",
+  updateBannerRestartEditor: "Restart editor to apply.",
+  updateBannerReloadWindow: "Reload window",
+  updateBannerOpenExtensions: "Open Extensions",
+  updateBannerFailed: "Update failed",
+  updateBannerRetry: "Retry",
+  updateBannerLocalSource: "Installed from local source.",
+  updateBannerPluginManager: "Update in Plugin Manager.",
   updateBannerCopy: "Copy",
   updateBannerCopied: "Copied",
   updateBannerReleaseNotes: "Release notes",
@@ -580,10 +610,15 @@ export const zhMessages: WikiWizLocaleMessages = {
   plannerErrorSave: "无法更新计划设置：{message}",
   updatesSectionTitle: "自动检查更新",
   updatesAutoCheckLabel: "自动检查 WikiWiz 新版本",
-  updatesAutoCheckHint: "每天私密检查一次，不发送任何账号或设备标识。",
+  updatesAutoCheckHint: "每 4 小时检查一次，不发送任何账号或设备标识。",
   updatesEnvDisabled: "已由环境变量（{envVar}）禁用。",
   updatesCheckNow: "检查更新",
   updatesChecking: "正在检查…",
+  updatesUpdating: "正在更新…",
+  updatesUpToDateShort: "已是最新",
+  updatesOfflineShort: "离线",
+  updatesCheckFailedShort: "检查失败",
+  updatesAutoOffShort: "自动检查已关闭",
   updatesUpToDate: "当前已是最新版本（v{version}）。",
   updatesAvailable: "发现新版本：v{version}",
   updatesOffline: "离线状态下无法检查更新。",
@@ -594,7 +629,17 @@ export const zhMessages: WikiWizLocaleMessages = {
   helpClose: "关闭",
   helpVersionLabel: "版本 {version}",
   helpSubmitFeedback: "提交反馈",
-  updateBannerTitle: "发现新版本（v{version}）",
+  updateBannerTitle: "v{version} 可用",
+  updateBannerUpdateAction: "更新",
+  updateBannerUpdating: "正在更新至 v{version}…",
+  updateBannerUpdated: "已更新至 v{version}",
+  updateBannerRestartEditor: "请重启编辑器以应用更新。",
+  updateBannerReloadWindow: "重新加载窗口",
+  updateBannerOpenExtensions: "打开扩展",
+  updateBannerFailed: "更新失败",
+  updateBannerRetry: "重试",
+  updateBannerLocalSource: "从本地源码安装。",
+  updateBannerPluginManager: "请在插件管理器中更新。",
   updateBannerCopy: "复制",
   updateBannerCopied: "已复制",
   updateBannerReleaseNotes: "更新日志",

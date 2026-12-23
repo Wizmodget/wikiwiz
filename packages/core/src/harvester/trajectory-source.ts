@@ -47,6 +47,13 @@ import {
   stripSystemReminderBlocks,
 } from "../contracts/index.js";
 import { decompressZstdFrames, scanZstdFrames } from "./zstd-frames.js";
+import type { ToolExecutionEvent } from "./adapters/common.js";
+import {
+  extractCommandFromToolArgs,
+  extractToolTransitionReceipts,
+  extractTouchedPathsFromValues,
+  isEditToolName,
+} from "./adapters/common.js";
 
 /** Per-session concatenated JSONL container written by DSH session persistence. */
 export const DSH_SESSION_LOG_FILENAME = "session.v4.jsonl.zstd";
@@ -538,6 +545,12 @@ function summarizeTrajectory(
   const { providerId, modelId } = extractProviderAndModel(events);
   const { completedTurnCount, interruptedTurnCount } = countTurns(events);
   const toolErrorExcerpts = extractToolErrorExcerpts(events);
+  const toolExecutionEvents = collectDshToolExecutionEvents(events, workspaceRoot);
+  const toolTransitionReceipts = extractToolTransitionReceipts(toolExecutionEvents, {
+    harnessId: "dsh",
+    sessionId,
+    afterSeq,
+  });
 
   const referencedPaths = new Set<string>();
   const referencedWorkRefs = new Set<string>();
@@ -583,6 +596,7 @@ function summarizeTrajectory(
     humanTurns: extractHumanTurns(events, afterSeq, lastEventAtMs),
     assistantConclusions: extractAssistantConclusions(events, afterSeq),
     sessionWatermarkSeq: maxEventSeq(events),
+    ...(toolTransitionReceipts.length > 0 ? { toolTransitionReceipts } : {}),
   };
 }
 
@@ -926,6 +940,78 @@ function extractToolErrorExcerpts(events: readonly SessionEventEnvelope[]): stri
   }
 
   return excerpts;
+}
+
+/**
+ * Normalizes DSH `tool/call` + `tool/result` pairs into {@link ToolExecutionEvent} records so the
+ * shared transition extractor can emit compact `(fail -> fix -> pass)` receipts (`WOS-205`).
+ */
+function collectDshToolExecutionEvents(
+  events: readonly SessionEventEnvelope[],
+  workspaceRoot: string,
+): ToolExecutionEvent[] {
+  const calls = new Map<
+    string,
+    { readonly toolName: string; readonly command?: string; readonly targetPath?: string }
+  >();
+  const out: ToolExecutionEvent[] = [];
+
+  for (const event of events) {
+    const data = asRecord(event.data);
+    if (data === null) {
+      continue;
+    }
+
+    if (event.type === "tool/call") {
+      const callId = stringValue(data["callId"]);
+      const toolName = stringValue(data["name"]);
+      if (callId !== null && toolName !== null) {
+        const rawArgs = data["arguments"];
+        const command = extractCommandFromToolArgs(rawArgs);
+        const touched = extractTouchedPathsFromValues([rawArgs], workspaceRoot, 1);
+        calls.set(callId, {
+          toolName,
+          ...(command !== undefined ? { command } : {}),
+          ...(touched[0] !== undefined ? { targetPath: touched[0] } : {}),
+        });
+      }
+      continue;
+    }
+
+    if (event.type !== "tool/result") {
+      continue;
+    }
+
+    const seq = finiteNumber(event["seq"]);
+    if (seq === null) {
+      continue;
+    }
+    const message = asRecord(data["message"]);
+    const source = asRecord(message?.["source"]);
+    const callId = stringValue(source?.["callId"]) ?? stringValue(data["toolCallId"]);
+    const callMeta = callId !== null ? calls.get(callId) : undefined;
+    const toolName = callMeta?.toolName ?? "tool";
+    const isError =
+      message?.["isError"] === true ||
+      data["ok"] === false ||
+      (data["error"] !== undefined && data["error"] !== null);
+    const body =
+      messageContentText(message?.["content"]) ||
+      messageContentText(data["content"]) ||
+      errorMessageText(data);
+
+    out.push({
+      seq: Math.trunc(seq),
+      toolName,
+      ...(callMeta?.command !== undefined ? { command: callMeta.command } : {}),
+      ...(callMeta?.targetPath !== undefined ? { targetPath: callMeta.targetPath } : {}),
+      status: isError ? "fail" : "pass",
+      outputText: body,
+      ...(isEditToolName(toolName) ? { isEdit: true } : {}),
+    });
+  }
+
+  return out;
 }
 
 /** Joins the `text` parts of a message content array (tool results and assistant messages). */

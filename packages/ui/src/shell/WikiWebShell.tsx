@@ -61,6 +61,8 @@ import {
   type StorageGetStatusResult,
   type TelemetryCatchUpResult,
   TWO_TIER_UNDO_QUIET_WINDOW_MS,
+  UPDATE_APPLY_RPC_TIMEOUT_MS,
+  type UpdateApplyResult,
   type WikiNode,
   type WikiWizCollectionSummary,
   type WikiWizSettingsTabId,
@@ -96,7 +98,8 @@ import {
 import { WorkspaceSwitcherControls } from "../design-system/boundary-controls.js";
 import { SettingsModal } from "../design-system/settings-modal.js";
 import { HelpMenuButton, HelpMenuPopover } from "../design-system/help-menu.js";
-import { UpdateBanner } from "../design-system/update-banner.js";
+import { copyTextToClipboard } from "../design-system/clipboard.js";
+import { UpdateBanner, type UpdateLifecyclePhase } from "../design-system/update-banner.js";
 import {
   describeWorkspaceConnectionIndicator,
   resolveActiveSiloId,
@@ -519,6 +522,12 @@ export function WikiWebShell({
   const hostUpdateChannel = host?.updateChannel;
   const onExpandToFullPanel = host?.onExpandToFullPanel;
   const openExternalUrl = host?.openExternalUrl;
+  const hostCopyText = host?.copyText;
+  const preferHostCopyFirst =
+    host?.preferHostCopyFirst ?? (hostUpdateChannel === "vscode");
+  const reloadHostWindow = host?.reloadHostWindow;
+  const openExtensionsView = host?.openExtensionsView;
+  const subscribeVisibilityChanged = host?.subscribeVisibilityChanged;
   const frameClearanceTop = host?.frameClearancePx?.top;
   const frameClearanceLeading = host?.frameClearancePx?.leading;
   // `storageKeyPrefix` namespaces persisted navigation state so two Webview instances in different
@@ -632,7 +641,15 @@ export function WikiWebShell({
   /** `D016` / `D024` §4: quiet plain-English `?` Help menu and passive update banner. */
   const [helpMenuOpen, setHelpMenuOpen] = useState<boolean>(false);
   const [updateResult, setUpdateResult] = useState<AppCheckUpdateResult | null>(null);
-  const [updateBannerDismissed, setUpdateBannerDismissed] = useState<boolean>(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
+  const [updatePhase, setUpdatePhase] = useState<UpdateLifecyclePhase>("idle");
+  const [updateApplyResult, setUpdateApplyResult] = useState<UpdateApplyResult | null>(null);
+  const [updateErrorMessage, setUpdateErrorMessage] = useState<string | null>(null);
+  const updateCheckInFlightRef = useRef<boolean>(false);
+  const lastUpdateCheckAtRef = useRef<number>(0);
+  const lastUpdateCheckOutcomeRef = useRef<"none" | "success" | "error">("none");
+  const updatePhaseRef = useRef<UpdateLifecyclePhase>("idle");
+  updatePhaseRef.current = updatePhase;
   /** `D018` / `D022` / `D023`: live storage sync health, global Background AI & host-open folders. */
   const [storageStatus, setStorageStatus] = useState<StorageGetStatusResult | null>(null);
   const [globalAiSettings, setGlobalAiSettings] = useState<AiGlobalSettings | null>(null);
@@ -872,30 +889,129 @@ export function WikiWebShell({
     };
   }, [undoToast?.id, undoToast?.status, undoToast?.busy]);
 
-  // Non-blocking cached passive update check on shell mount (`D016`, `WOS-117`): strictly
-  // zero-noise when up-to-date, disabled, offline, or unsupported.
-  useEffect(() => {
+  // Non-blocking throttled passive update check (`D014` §1a, `D016`, `WOS-117`, `WOS-200`, `WOS-210`):
+  // - Mount-time check (`force: false`)
+  // - Re-checks on window `focus`, `document` `visibilitychange` (`visible`), host
+  //   `subscribeVisibilityChanged` (`true`), and visibility-gated 30-minute interval
+  // - Single-flight lock, 5-minute success cooldown, 60-second error retry floor
+  // - Strictly zero-noise when up-to-date, disabled, offline, or unsupported
+  const runPassiveUpdateCheck = useCallback(() => {
     if (typeof rpcClient.checkUpdate !== "function") {
       return;
     }
-    let cancelled = false;
+    if (updateCheckInFlightRef.current) {
+      return;
+    }
+    if (updatePhaseRef.current === "updating" || updatePhaseRef.current === "restart-required") {
+      return;
+    }
+    const now = Date.now();
+    const lastAt = lastUpdateCheckAtRef.current;
+    const lastOutcome = lastUpdateCheckOutcomeRef.current;
+    if (lastAt > 0) {
+      const cooldownMs =
+        lastOutcome === "success"
+          ? 5 * 60 * 1000
+          : lastOutcome === "error"
+            ? 60 * 1000
+            : 0;
+      if (cooldownMs > 0 && now - lastAt < cooldownMs) {
+        return;
+      }
+    }
+    updateCheckInFlightRef.current = true;
     void rpcClient
       .checkUpdate({
         force: false,
         ...(hostUpdateChannel !== undefined ? { hostChannel: hostUpdateChannel } : {}),
       })
       .then((result) => {
-        if (!cancelled && mountedRef.current) {
+        lastUpdateCheckAtRef.current = Date.now();
+        lastUpdateCheckOutcomeRef.current =
+          result.status === "offline" || result.status === "error" ? "error" : "success";
+        if (mountedRef.current) {
           setUpdateResult(result);
         }
       })
       .catch(() => {
+        lastUpdateCheckAtRef.current = Date.now();
+        lastUpdateCheckOutcomeRef.current = "error";
         // Strictly silent on passive check failures.
+      })
+      .finally(() => {
+        updateCheckInFlightRef.current = false;
       });
-    return () => {
-      cancelled = true;
-    };
   }, [rpcClient, hostUpdateChannel]);
+
+  useEffect(() => {
+    runPassiveUpdateCheck();
+    const win =
+      typeof globalThis !== "undefined"
+        ? (globalThis as {
+            window?: {
+              addEventListener?: (type: string, listener: () => void) => void;
+              removeEventListener?: (type: string, listener: () => void) => void;
+            };
+          }).window
+        : undefined;
+    const doc =
+      typeof globalThis !== "undefined"
+        ? (globalThis as {
+            document?: {
+              visibilityState?: string;
+              addEventListener?: (type: string, listener: () => void) => void;
+              removeEventListener?: (type: string, listener: () => void) => void;
+            };
+          }).document
+        : undefined;
+
+    const onFocus = (): void => {
+      runPassiveUpdateCheck();
+    };
+    const onVisibilityChange = (): void => {
+      if (doc?.visibilityState === "visible") {
+        runPassiveUpdateCheck();
+      }
+    };
+
+    if (typeof win?.addEventListener === "function") {
+      win.addEventListener("focus", onFocus);
+    }
+    if (typeof doc?.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    const unsubHostVisibility =
+      typeof subscribeVisibilityChanged === "function"
+        ? subscribeVisibilityChanged((visible: boolean) => {
+            if (visible) {
+              runPassiveUpdateCheck();
+            }
+          })
+        : undefined;
+
+    const intervalId =
+      typeof setInterval === "function"
+        ? setInterval(() => {
+            if (doc?.visibilityState === "hidden") {
+              return;
+            }
+            runPassiveUpdateCheck();
+          }, 30 * 60 * 1000)
+        : undefined;
+
+    return () => {
+      if (typeof win?.removeEventListener === "function") {
+        win.removeEventListener("focus", onFocus);
+      }
+      if (typeof doc?.removeEventListener === "function") {
+        doc.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      unsubHostVisibility?.();
+      if (intervalId !== undefined && typeof clearInterval === "function") {
+        clearInterval(intervalId);
+      }
+    };
+  }, [runPassiveUpdateCheck, subscribeVisibilityChanged]);
 
   const catalogIndex = useMemo(() => buildNodeTitleIndex(catalogItems), [catalogItems]);
 
@@ -2205,15 +2321,86 @@ export function WikiWebShell({
   }, []);
 
   const handleSettingsUpdateChecked = useCallback((result: AppCheckUpdateResult) => {
+    lastUpdateCheckAtRef.current = Date.now();
+    lastUpdateCheckOutcomeRef.current =
+      result.status === "offline" || result.status === "error" ? "error" : "success";
     setUpdateResult(result);
     if (result.status === "update-available") {
-      setUpdateBannerDismissed(false);
+      setDismissedUpdateVersion(null);
+      if (updatePhaseRef.current === "error") {
+        setUpdatePhase("idle");
+        setUpdateErrorMessage(null);
+      }
     }
   }, []);
 
   const handleDismissUpdateBanner = useCallback(() => {
-    setUpdateBannerDismissed(true);
-  }, []);
+    const version = (
+      updateApplyResult?.installedVersion ??
+      updateResult?.latestVersion ??
+      ""
+    ).trim();
+    setDismissedUpdateVersion(version.length > 0 ? version : "__dismissed__");
+  }, [updateApplyResult?.installedVersion, updateResult?.latestVersion]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    if (typeof rpcClient.applyUpdate !== "function") {
+      setUpdateErrorMessage("Automatic update is not available in this build.");
+      setUpdatePhase("error");
+      return;
+    }
+    setDismissedUpdateVersion(null);
+    setUpdatePhase("updating");
+    setUpdateErrorMessage(null);
+    try {
+      const targetVersion =
+        typeof updateResult?.latestVersion === "string" &&
+        updateResult.latestVersion.trim().length > 0
+          ? updateResult.latestVersion.trim()
+          : undefined;
+      const result = await rpcClient.applyUpdate(
+        {
+          ...(hostUpdateChannel !== undefined ? { hostChannel: hostUpdateChannel } : {}),
+          ...(targetVersion !== undefined ? { targetVersion } : {}),
+        },
+        { timeoutMs: UPDATE_APPLY_RPC_TIMEOUT_MS } as unknown as Parameters<
+          NonNullable<typeof rpcClient.applyUpdate>
+        >[1],
+      );
+      if (!mountedRef.current) {
+        return;
+      }
+      setUpdateApplyResult(result);
+      if (result.applied) {
+        setUpdatePhase(result.restartRequired ? "restart-required" : "idle");
+        setUpdateErrorMessage(null);
+      } else {
+        setUpdateErrorMessage(
+          result.error && result.error.trim().length > 0
+            ? result.error.trim()
+            : "Could not complete update.",
+        );
+        setUpdatePhase("error");
+      }
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setUpdateErrorMessage(err instanceof Error ? err.message : String(err));
+      setUpdatePhase("error");
+    }
+  }, [rpcClient, hostUpdateChannel, updateResult?.latestVersion]);
+
+  const currentUpdateBannerVersion = (
+    updateApplyResult?.installedVersion ??
+    updateResult?.latestVersion ??
+    ""
+  ).trim();
+  const updateBannerDismissed =
+    dismissedUpdateVersion !== null &&
+    (dismissedUpdateVersion === "__dismissed__" ||
+      (currentUpdateBannerVersion.length > 0 &&
+        dismissedUpdateVersion === currentUpdateBannerVersion));
 
   const handleConnectionsUpdated = useCallback(
     (connections: readonly WorkspaceConnectionEdge[]) => {
@@ -2496,18 +2683,14 @@ export function WikiWebShell({
       });
       if (result && (result.mode === "clipboard-fallback" || !result.dispatched)) {
         const promptText = result.copyablePrompt ?? handoff.prompt;
-        try {
-          const nav = globalThis.navigator as
-            | { readonly clipboard?: { readonly writeText?: (text: string) => Promise<void> } }
-            | undefined;
-          await nav?.clipboard?.writeText?.(promptText);
-        } catch {
-          // Ignore clipboard permissions in headless/sandboxed environments.
-        }
+        await copyTextToClipboard(promptText, {
+          hostCopyText,
+          preferHostFirst: preferHostCopyFirst,
+        });
       }
       return result;
     },
-    [callHandoffAiAction],
+    [callHandoffAiAction, hostCopyText, preferHostCopyFirst],
   );
 
   const handleInboxDraftCombined = useCallback(
@@ -2905,6 +3088,20 @@ export function WikiWebShell({
       getNode: rpcClient.getNode.bind(rpcClient),
       getGraphImpact: rpcClient.getGraphImpact.bind(rpcClient),
       compileContext: rpcClient.compileContext.bind(rpcClient),
+      ...(hostCopyText !== undefined
+        ? {
+            async copyText(params) {
+              try {
+                const copied = (await hostCopyText(params.text)) === true;
+                return copied
+                  ? { copied: true, method: "custom" as const }
+                  : { copied: false, method: "unavailable" as const };
+              } catch {
+                return { copied: false, method: "unavailable" as const };
+              }
+            },
+          }
+        : {}),
       async listProposals(params, options) {
         const res = await rpcClient.listProposals(params, options);
         const items = Array.isArray(res?.items) ? res.items : [];
@@ -3019,7 +3216,7 @@ export function WikiWebShell({
         return res;
       },
     };
-  }, [rpcClient]);
+  }, [rpcClient, hostCopyText]);
 
   const inlineProposalsRpc = useMemo<WikiWizRpcClient>(() => {
     proposalListCacheRef.current.clear();
@@ -3601,9 +3798,18 @@ export function WikiWebShell({
           key="update-banner"
           result={updateResult}
           dismissed={updateBannerDismissed}
+          phase={updatePhase}
+          applyResult={updateApplyResult}
+          errorMessage={updateErrorMessage}
+          compact={compactViewport}
           t={t}
           onDismiss={handleDismissUpdateBanner}
+          onApplyUpdate={handleApplyUpdate}
+          {...(reloadHostWindow !== undefined ? { onReloadHostWindow: reloadHostWindow } : {})}
+          {...(openExtensionsView !== undefined ? { onOpenExtensionsView: openExtensionsView } : {})}
           {...(openExternalUrl !== undefined ? { openExternalUrl } : {})}
+          {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
+          {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
         />
 
         {statusNotice ? (
@@ -3849,6 +4055,8 @@ export function WikiWebShell({
               onHandoffAction={callHandoffAiAction}
               supportsCodingAgentHandoff={supportsCodingAgentHandoff}
               {...(codingAgentHandoffMode !== undefined ? { codingAgentHandoffMode } : {})}
+              {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
+              {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
               onReconnectBackup={handleReconnectBackup}
               onOnboardingCompleted={handleOnboardingCompleted}
               onOpenCatchUp={openCatchUpHome}
@@ -3909,6 +4117,14 @@ export function WikiWebShell({
         onPlanningConfigured={handlePlanningConfigured}
         onGlobalAiUpdated={handleGlobalAiUpdated}
         onUpdateChecked={handleSettingsUpdateChecked}
+        updatePhase={updatePhase}
+        updateApplyResult={updateApplyResult}
+        updateErrorMessage={updateErrorMessage}
+        onApplyUpdate={handleApplyUpdate}
+        {...(reloadHostWindow !== undefined ? { onReloadHostWindow: reloadHostWindow } : {})}
+        {...(openExtensionsView !== undefined ? { onOpenExtensionsView: openExtensionsView } : {})}
+        {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
+        {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
       />
 
       {previousWorkspaceToast !== null ? (
@@ -3981,6 +4197,8 @@ export function WikiWebShell({
           onRunHarvesterNow={handleRunHarvesterFromCmdk}
           onJumpToWorkspace={handleJumpToWorkspace}
           onHandoffAction={handleCmdkHandoffAction}
+          {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
+          {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
         />
       ) : null}
     </div>

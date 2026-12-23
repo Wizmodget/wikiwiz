@@ -29,7 +29,7 @@ import type {
 import {
   DSH_STANDARD_TOOL_PRUNER_THRESHOLD_CHARS,
   WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
-  WIKIWIZ_ALL_HOST_TOOL_NAMES,
+  WIKIWIZ_MODEL_FACING_TOOL_NAMES,
   measureToolPrunerBudget,
 } from "../../src/contracts/dsh-sdk.js";
 import type { GraphEdgeRecord, GraphImpactResult } from "../../src/contracts/rpc.js";
@@ -328,12 +328,12 @@ function markNeedsReview(fixture: VaultFixture, nodeId: string): string {
 // ============================================================================
 
 describe("registerWikiWizHostTools", () => {
-  it("registers all seven locked tools in contract order", () => {
+  it("registers all six locked model-facing tools in contract order", () => {
     const host = createFakeHost();
     const dispose = registerWikiWizHostTools(host.ctx);
     assert.deepEqual(
       host.registered.map((definition) => definition.name),
-      [...WIKIWIZ_ALL_HOST_TOOL_NAMES],
+      [...WIKIWIZ_MODEL_FACING_TOOL_NAMES],
     );
     dispose();
     assert.equal(host.registered.length, 0);
@@ -362,16 +362,16 @@ describe("registerWikiWizHostTools", () => {
       },
     };
     const dispose = registerWikiWizHostTools({ tools: registry });
-    assert.equal(host.registered.length, WIKIWIZ_ALL_HOST_TOOL_NAMES.length);
+    assert.equal(host.registered.length, WIKIWIZ_MODEL_FACING_TOOL_NAMES.length);
     dispose();
-    assert.deepEqual(disposeOrder, [...WIKIWIZ_ALL_HOST_TOOL_NAMES].reverse());
+    assert.deepEqual(disposeOrder, [...WIKIWIZ_MODEL_FACING_TOOL_NAMES].reverse());
   });
 
   it("compiles author parameter maps with `required: true` only for required keys", () => {
     const host = createFakeHost();
     registerWikiWizHostTools(host.ctx);
 
-    assert.deepEqual(host.tool("context_compile").parameters.required, ["scopes"]);
+    assert.deepEqual(host.tool("wikiwiz_check").parameters.required, ["plan_summary"]);
     assert.deepEqual(host.tool("node_read").parameters.required, ["node_id"]);
     assert.equal(host.tool("graph_impact").parameters.required, undefined);
     assert.deepEqual(host.tool("proposals_submit").parameters.required, [
@@ -400,37 +400,36 @@ describe("registerWikiWizHostTools", () => {
 });
 
 // ============================================================================
-// 2. context_compile execution
+// 2. wikiwiz_check execution (replaces retired standalone context_compile, WOS-203)
 // ============================================================================
 
-describe("context_compile tool", () => {
-  it("compiles canonical refs/heads/main truth with the locked output contract", async (t) => {
+describe("wikiwiz_check tool (with include_context & posture)", () => {
+  it("compiles bounded context on demand when include_context is true", async (t) => {
     const fixture = makeFixture(t);
     const host = createFakeHost();
     registerWikiWizHostTools(host.ctx);
-    const tool = host.tool("context_compile");
+    const tool = host.tool("wikiwiz_check");
     const exec = makeExec({ workingDirectory: fixture.root, sessionId: "test-session" });
 
-    const args = { scopes: ["domain:context"], token_budget: 4000 } as const;
+    const args = {
+      scopes: ["domain:context"],
+      plan_summary: "verify context compiler contracts",
+      include_context: true,
+    } as const;
     const output = await tool.execute(args, exec);
 
     assert.equal(output.workspaceId, "fixture-workspace");
     assert.equal(output.sourceRef, "refs/heads/main");
     assert.equal(output.commitSha, fixture.commitSha);
-    assert.equal(output.audiencePosture, "builder");
-    assert.equal(output.tokenBudget, 4000);
-    assert.ok(output.tokensUsed <= 4000);
-    assert.ok(output.includedNodeIds.includes("principle-context-first"));
-    assert.equal(output.contextMiss, false);
-    assert.equal(output.truncatedForPruner, false);
-    assert.ok(output.renderedMarkdown.includes("principle-context-first"));
-    assert.deepEqual(output.tombstoneLines, []);
+    assert.ok(output.checklistMarkdown.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS);
+    assert.ok(typeof output.includedContextMarkdown === "string" && output.includedContextMarkdown.length > 0);
+    assert.ok(output.checklistMarkdown.includes("## Compiled context"));
 
     const rendered = renderTool(tool, args, output);
-    assert.ok(rendered.text.includes("WikiWiz context pack"));
+    assert.ok(rendered.text.includes("wikiwiz_check"));
   });
 
-  it("clamps renderedMarkdown to the pruner budget and flags truncation honestly", async (t) => {
+  it("clamps oversized context cleanly below the pruner budget", async (t) => {
     const fixture = makeFixture(t, {
       nodes: [
         {
@@ -445,45 +444,41 @@ describe("context_compile tool", () => {
     });
     const host = createFakeHost();
     registerWikiWizHostTools(host.ctx);
-    const tool = host.tool("context_compile");
+    const tool = host.tool("wikiwiz_check");
     const exec = makeExec({ workingDirectory: fixture.root });
-    const args = { scopes: ["domain:context"] } as const;
+    const args = {
+      scopes: ["domain:context"],
+      plan_summary: "check oversized guardrail",
+      include_context: true,
+    } as const;
 
     const output = await tool.execute(args, exec);
-    assert.equal(output.truncatedForPruner, true);
     assert.ok(
-      output.renderedMarkdown.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
-      `renderedMarkdown ${output.renderedMarkdown.length} > ${WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS}`,
+      output.checklistMarkdown.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
+      `checklistMarkdown ${output.checklistMarkdown.length} > ${WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS}`,
     );
-    assert.ok(output.renderedMarkdown.includes("8192"));
-    assert.ok(output.renderedMarkdown.includes("truncated"));
 
     const rendered = renderTool(tool, args, output);
-    assert.ok(rendered.text.includes("truncated"));
+    assert.ok(rendered.text.length <= WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS);
   });
 
-  it("honors audience posture, delivery filters, hops, query text, and work ref", async (t) => {
+  it("honors posture external-claims without crashing", async (t) => {
     const fixture = makeFixture(t);
     const host = createFakeHost();
     registerWikiWizHostTools(host.ctx);
-    const tool = host.tool("context_compile");
+    const tool = host.tool("wikiwiz_check");
     const exec = makeExec({ workingDirectory: fixture.root, sessionId: "test-session" });
 
-    const args = {
-      scopes: ["path:packages/core/**", "domain:context"],
-      audience_posture: "critic",
-      token_budget: 1500,
-      query_text: "compiler determinism",
-      allowed_deliveries: ["shipped"],
-      include_exploratory: false,
-      max_causal_hops: 1,
-      work_ref: "linear://WOS-5",
-    } as const;
-    const output = await tool.execute(args, exec);
-    assert.equal(output.audiencePosture, "critic");
-    assert.equal(output.tokenBudget, 1500);
-    assert.ok(output.tokensUsed <= 1500);
-    assert.ok(!output.includedNodeIds.includes("note-exploratory-scratch"));
+    const output = await tool.execute(
+      {
+        scopes: ["path:packages/core/**", "domain:context"],
+        plan_summary: "audit shipped claims",
+        posture: "external-claims",
+        include_context: true,
+      },
+      exec,
+    );
+    assert.ok(output.checklistMarkdown.includes("external-claims"));
   });
 
   it("rejects malformed scope selectors with VALIDATION_ERROR", async (t) => {
@@ -492,11 +487,11 @@ describe("context_compile tool", () => {
     registerWikiWizHostTools(host.ctx);
     const exec = makeExec({ workingDirectory: fixture.root });
     await assert.rejects(
-      host.tool("context_compile").execute({ scopes: ["not-a-scope"] }, exec),
+      host.tool("wikiwiz_check").execute({ scopes: ["not-a-scope"], plan_summary: "x" }, exec),
       (error: unknown) => expectHostError(error, "VALIDATION_ERROR"),
     );
     await assert.rejects(
-      host.tool("context_compile").execute({ scopes: [] }, exec),
+      host.tool("wikiwiz_check").execute({ scopes: [], plan_summary: "x" }, exec),
       (error: unknown) => expectHostError(error, "VALIDATION_ERROR"),
     );
   });
@@ -506,7 +501,7 @@ describe("context_compile tool", () => {
     const host = createFakeHost();
     registerWikiWizHostTools(host.ctx);
     await assert.rejects(
-      host.tool("context_compile").execute({ scopes: ["domain:context"] }, abortedExec()),
+      host.tool("wikiwiz_check").execute({ scopes: ["domain:context"], plan_summary: "x" }, abortedExec()),
       (error: unknown) => expectAbort(error),
     );
     // The fixture must still be intact/unread: no sidecar was opened.
@@ -535,7 +530,9 @@ describe("node_read tool", () => {
     assert.ok(l0.content?.includes("architecture-cut-two-host"));
     assert.ok(l1.content && l0.content && l1.content.length > l0.content.length);
     assert.equal(l2.resolution, "L2");
-    assert.ok(l2.content?.includes("id: architecture-cut-two-host"));
+    assert.equal(l2.nodeId, "architecture-cut-two-host");
+    assert.equal(l2.content?.startsWith("---"), false, "L2 content must not duplicate YAML frontmatter");
+    assert.ok((l2.content?.length ?? 0) > 0);
     assert.ok((l0.tokens ?? 0) > 0);
     assert.ok((l1.tokens ?? 0) > 0);
     assert.ok((l2.tokens ?? 0) > 0);

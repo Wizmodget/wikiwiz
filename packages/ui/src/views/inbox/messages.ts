@@ -303,6 +303,15 @@ export const inboxEnMessages = {
   recentCategoryUserDirectedChat: "chat-requested updates",
   recentCategoryCoreGovernance: "core decisions & rules",
   recentTranscriptVerified: "Verified in chat",
+  recentSweepTitle: "Sweeper",
+  recentSweepSummaryDefault: "Grouped routine updates from a single Sweeper run.",
+  recentSweepDocCount: "{count} docs",
+  recentSweepPartialActive: "{active} of {total} active",
+  recentSweepViewDocs: "▸ View docs",
+  recentSweepHideDocs: "▾ Hide docs",
+  recentSweepUndoAction: "Undo Sweep",
+  recentSweepUndoing: "Undoing…",
+  recentSweepPartialError: "Could not undo {files}. Remaining docs stay undoable.",
 } as const;
 
 export type InboxMessageKey = keyof typeof inboxEnMessages;
@@ -599,6 +608,15 @@ export const inboxZhMessages: Readonly<Record<InboxMessageKey, string>> = {
   recentCategoryUserDirectedChat: "对话要求的更新",
   recentCategoryCoreGovernance: "核心决策与规则",
   recentTranscriptVerified: "已在对话中核实",
+  recentSweepTitle: "清扫器",
+  recentSweepSummaryDefault: "来自同一次清扫运行的常规更新。",
+  recentSweepDocCount: "{count} 篇文档",
+  recentSweepPartialActive: "{active}/{total} 生效中",
+  recentSweepViewDocs: "▸ 查看文档",
+  recentSweepHideDocs: "▾ 收起文档",
+  recentSweepUndoAction: "撤销本次清扫",
+  recentSweepUndoing: "撤销中…",
+  recentSweepPartialError: "未能撤销 {files}，其余文档仍可撤销。",
 };
 
 const PLACEHOLDER_PATTERN = /\{(\w+)\}/g;

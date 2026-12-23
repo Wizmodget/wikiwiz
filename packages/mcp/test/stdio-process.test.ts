@@ -164,8 +164,8 @@ test("a spawned node process serves a full MCP session with zero non-JSON-RPC st
   );
 
   const tools = byId.get(2)?.result as { tools: Array<{ name: string }> } | undefined;
-  assert.equal(tools?.tools.length, 7);
-  assert.equal(tools?.tools[0]?.name, "context_compile");
+  assert.equal(tools?.tools.length, 6);
+  assert.equal(tools?.tools[0]?.name, "wikiwiz_search");
 
   const search = byId.get(3)?.result as
     | { content: Array<{ type: string; text: string }>; isError?: boolean }

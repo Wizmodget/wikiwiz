@@ -11,23 +11,40 @@
  *   ceiling (`WIKIWIZ_TOOL_PRUNER_THRESHOLD_CHARS`).
  */
 
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import {
+  AMBIENT_SIGNAL_PROMOTION_THRESHOLD,
   DAILY_HARVESTER_PRODUCER_ID,
   DEFAULT_HYPOTHESIS_CHALLENGE_THRESHOLD,
   DeterministicRuleSynthesizer,
   LinearExecutionAdapter,
+  SWEEP_LEASE_DEFAULT_TTL_MS,
   auditDrift,
   buildPromotedNoteArchiveProposal,
+  buildSymbolStalenessProposals,
   createDailyHarvester,
   createGardenerGraph,
   detectPromotedExploratoryNotes,
+  detectSymbolStaleness,
   openRecentChangesStore,
+  readSymbolStalenessDiffsFromGit,
   readVaultSnapshot,
 } from "@wikiwiz/core";
+import {
+  auditVaultEntropy,
+  findOverlappingScopeCandidates,
+  recordLandmineFrictionHit,
+} from "@wikiwiz/core/gardener/drift-audit.js";
+import type {
+  OverlappingScopeCandidate,
+  TelemetryMetaDatabaseLike,
+} from "@wikiwiz/core/gardener/drift-audit.js";
+import type { SymbolStalenessCommitDiff } from "@wikiwiz/core";
 import { evaluateProposalRebase, submitProposal } from "./proposals.js";
 import type {
+  AmbientSignalRecord,
   CompletedWorkReceipt,
   DailyHarvestReport,
   DailyHarvesterContract,
@@ -38,9 +55,16 @@ import type {
   PromotedNoteCandidate,
   ProposalSubmission,
   ProvenanceRef,
+  SemanticContradictionFinding,
+  SemanticContradictionSeverity,
   StagedProposalRecord,
   StagingStoreContract,
+  SweepJournalRecord,
+  SweepJournalSkippedItem,
   SweeperCorpusFinding,
+  SymbolStalenessFinding,
+  TelemetryStore,
+  VaultEntropyReport,
   VaultSnapshot,
   WikiNode,
   WorkspacePlanningConfig,
@@ -103,6 +127,97 @@ export interface MetabolismServiceHooks {
   readonly llm?: WikiWizLlmAdapter;
   /** Optional Plane A execution plane serving this Sweep (`D023` §1). */
   readonly plane?: BackgroundAiPlane;
+  /** Optional explicit lease owner ID for single-flight Sweep coordination (`WOS-206`). */
+  readonly leaseOwnerId?: string;
+}
+
+/**
+ * Classifies whether a signal MUST bypass the ambient repeat accumulator and stage immediately
+ * on sighting #1 (`D007`, `D019`, `D023`, `WOS-206`).
+ *
+ * Explicit human rulings (`decision-hint`, `userDirectedQuote`, `isExplicitHumanRuling`) and
+ * empirically verified runtime bugs (`landmine-trap`, `isVerifiedBug`) always stage immediately;
+ * only passive, unstated ambient patterns wait for `AMBIENT_SIGNAL_PROMOTION_THRESHOLD` (`2`).
+ */
+export function shouldStageSignalImmediately(signal: {
+  readonly kind?: string;
+  readonly isExplicitHumanRuling?: boolean;
+  readonly hasUserDirectedQuote?: boolean;
+  readonly isVerifiedBug?: boolean;
+}): boolean {
+  if (
+    signal.isExplicitHumanRuling === true ||
+    signal.hasUserDirectedQuote === true ||
+    signal.isVerifiedBug === true
+  ) {
+    return true;
+  }
+  return signal.kind === "decision-hint" || signal.kind === "landmine-trap";
+}
+
+export interface EvaluateAmbientSignalInput {
+  readonly topicKey: string;
+  readonly evidenceRef?: string;
+  readonly evidenceRefs?: readonly string[];
+  readonly kind?: string;
+  readonly isExplicitHumanRuling?: boolean;
+  readonly hasUserDirectedQuote?: boolean;
+  readonly isVerifiedBug?: boolean;
+  readonly observedAt?: string;
+}
+
+export interface EvaluateAmbientSignalResult {
+  readonly stageImmediately: boolean;
+  readonly reason: "explicit-or-verified-bypass" | "ambient-threshold-met" | "ambient-accumulated";
+  readonly record?: AmbientSignalRecord;
+}
+
+/**
+ * Routes explicit human rulings and verified bugs straight to immediate staging while
+ * accumulating passive ambient observations until `count >= AMBIENT_SIGNAL_PROMOTION_THRESHOLD` (`2`).
+ */
+export function evaluateAmbientOrExplicitSignal(
+  telemetryStore: Pick<TelemetryStore, "recordAmbientSignal" | "promoteAmbientSignal">,
+  workspaceId: string,
+  input: EvaluateAmbientSignalInput,
+): EvaluateAmbientSignalResult {
+  if (shouldStageSignalImmediately(input)) {
+    return { stageImmediately: true, reason: "explicit-or-verified-bypass" };
+  }
+  const recorded = telemetryStore.recordAmbientSignal(workspaceId, {
+    topicKey: input.topicKey,
+    ...(input.evidenceRef !== undefined ? { evidenceRef: input.evidenceRef } : {}),
+    ...(input.evidenceRefs !== undefined ? { evidenceRefs: input.evidenceRefs } : {}),
+    ...(input.observedAt !== undefined ? { observedAt: input.observedAt } : {}),
+  });
+  if (recorded.count >= AMBIENT_SIGNAL_PROMOTION_THRESHOLD) {
+    const promoted =
+      telemetryStore.promoteAmbientSignal(workspaceId, input.topicKey, input.observedAt) ??
+      recorded;
+    return { stageImmediately: true, reason: "ambient-threshold-met", record: promoted };
+  }
+  return { stageImmediately: false, reason: "ambient-accumulated", record: recorded };
+}
+
+function collectDismissedSweepTopicKeys(journal: SweepJournalRecord | null): ReadonlySet<string> {
+  const keys = new Set<string>();
+  if (journal === null) {
+    return keys;
+  }
+  for (const entry of journal.entries) {
+    for (const item of entry.skippedItems) {
+      if (item.dismissedAt !== undefined && item.dismissedAt.trim().length > 0) {
+        keys.add(item.topicKey);
+      } else if (/dismiss/iu.test(item.reason)) {
+        keys.add(item.topicKey);
+      }
+    }
+  }
+  return keys;
+}
+
+function sweepProposalTopicKey(proposal: ProposalSubmission): string {
+  return `${proposal.operation}:${proposal.targetNodeId}`;
 }
 
 function resolveOptionalBoolean(
@@ -188,6 +303,27 @@ export interface SweeperCorpusAudit {
   readonly findings: readonly SweeperCorpusFinding[];
   /** Actionable `archive-node` / `flag-needs-review` drafts ready for idempotent Inbox staging. */
   readonly proposals: readonly ProposalSubmission[];
+  /** Exact symbol/file-path staleness findings from landed diffs (`WOS-208`). */
+  readonly symbolStalenessFindings?: readonly SymbolStalenessFinding[];
+  /** Implicit semantic contradiction findings from Plane A LLM review (`WOS-208`). */
+  readonly semanticContradictions?: readonly SemanticContradictionFinding[];
+  /** Vault Entropy & Code-over-Doc self-audit report (`WOS-208`). */
+  readonly vaultEntropy?: VaultEntropyReport;
+}
+
+export interface AuditSweeperCorpusOptions {
+  /** Pending proposals checked against overlapping live `ratified-decision` / `spec` nodes. */
+  readonly pendingProposals?: readonly StagedProposalRecord[];
+  /** Optional Plane A LLM adapter for implicit semantic contradiction checks (`D023`). */
+  readonly llm?: WikiWizLlmAdapter;
+  /** Optional telemetry database handle for reading `landmine_friction:` records. */
+  readonly telemetryStore?: TelemetryMetaDatabaseLike;
+  /** Optional workspace root used to read bounded Git commit diffs for symbol staleness. */
+  readonly workspaceRoot?: string;
+  /** Optional pre-loaded commit diffs (test seam; bypasses Git when supplied). */
+  readonly commitDiffsOverride?: readonly SymbolStalenessCommitDiff[];
+  /** Optional max number of overlapping pairs sent to the LLM (`default: 8`). */
+  readonly maxSemanticPairs?: number;
 }
 
 /** Default hypothesis-challenge threshold mirrored from `@wikiwiz/core`'s Gardener. */
@@ -382,8 +518,104 @@ function buildDuplicateNoteArchiveProposal(
   };
 }
 
+const MAX_SEMANTIC_CONTRADICTION_PAIRS = 8;
+
+function parseSemanticContradictionResponse(
+  rawText: string,
+  candidate: OverlappingScopeCandidate,
+): SemanticContradictionFinding | null {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start === -1 || end <= start) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed.slice(start, end + 1)) as {
+      readonly contradicts?: unknown;
+      readonly severity?: unknown;
+      readonly explanation?: unknown;
+      readonly suggestedResolution?: unknown;
+    };
+    if (parsed.contradicts !== true) {
+      return null;
+    }
+    const severity: SemanticContradictionSeverity =
+      parsed.severity === "high" ? "high" : "medium";
+    const explanation =
+      typeof parsed.explanation === "string" && parsed.explanation.trim().length > 0
+        ? parsed.explanation.trim().slice(0, 400)
+        : `Pending proposal for \`${candidate.proposal.targetNodeId}\` appears to conflict with \`${candidate.conflictingNode.id}\`.`;
+    const suggestedResolution =
+      typeof parsed.suggestedResolution === "string" && parsed.suggestedResolution.trim().length > 0
+        ? parsed.suggestedResolution.trim().slice(0, 300)
+        : "Review both documents together and amend or supersede the conflicting ruling before approving.";
+    return {
+      proposalId: candidate.proposal.proposalId,
+      targetNodeId: candidate.proposal.targetNodeId,
+      conflictingNodeId: candidate.conflictingNode.id,
+      conflictingNodeTitle: candidate.conflictingNode.title,
+      overlappingScopes: candidate.overlappingScopes,
+      severity,
+      explanation,
+      suggestedResolution,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function detectSemanticContradictionsWithLlm(
+  candidates: readonly OverlappingScopeCandidate[],
+  llm: WikiWizLlmAdapter,
+  signal?: AbortSignal,
+): Promise<readonly SemanticContradictionFinding[]> {
+  if (candidates.length === 0 || !llm.isAvailable()) {
+    return [];
+  }
+  const findings: SemanticContradictionFinding[] = [];
+  for (const candidate of candidates.slice(0, MAX_SEMANTIC_CONTRADICTION_PAIRS)) {
+    assertNotAborted(signal);
+    const proposalExcerpt = (candidate.proposal.proposedMarkdown || candidate.proposal.rationale).slice(0, 1200);
+    const nodeExcerpt = (candidate.conflictingNode.body || candidate.conflictingNode.rawMarkdown).slice(0, 1200);
+    try {
+      const response = await llm.complete(
+        {
+          system:
+            "You are a concise knowledge-graph contradiction auditor. Compare a proposed draft against an existing ratified decision or spec sharing the same scope. Reply ONLY with strict JSON: {\"contradicts\": boolean, \"severity\": \"high\"|\"medium\", \"explanation\": string, \"suggestedResolution\": string}. Report contradicts=true only when the two make genuinely incompatible claims or rules.",
+          user: [
+            `Overlapping scopes: ${candidate.overlappingScopes.join(", ")}`,
+            `Proposed draft (target=${candidate.proposal.targetNodeId}):\n${proposalExcerpt}`,
+            `Existing ${candidate.conflictingNode.status} ${candidate.conflictingNode.type} (${candidate.conflictingNode.id} — ${candidate.conflictingNode.title}):\n${nodeExcerpt}`,
+          ].join("\n\n"),
+          maxTokens: 256,
+          temperature: 0,
+          purpose: "semantic-contradiction-audit",
+        },
+        {
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      );
+      if (response === null) {
+        continue;
+      }
+      const finding = parseSemanticContradictionResponse(response, candidate);
+      if (finding !== null) {
+        findings.push(finding);
+      }
+    } catch {
+      assertNotAborted(signal);
+      // Best-effort Plane A check: degrade cleanly on offline/provider errors.
+    }
+  }
+  return findings;
+}
+
 /**
- * Runs the corpus-wide half of one `Sweep` pass (`D010`, `D016`, `WOS-114`).
+ * Runs the corpus-wide half of one `Sweep` pass (`D010`, `D016`, `WOS-114`, `WOS-208`).
  *
  * Pure and side-effect free: returns counts, structured `SweeperCorpusFinding` items, and
  * actionable `archive-node` / `flag-needs-review` `ProposalSubmission` drafts that
@@ -392,6 +624,7 @@ function buildDuplicateNoteArchiveProposal(
 export async function auditSweeperCorpus(
   snapshot: VaultSnapshot,
   signal?: AbortSignal,
+  options: AuditSweeperCorpusOptions = {},
 ): Promise<SweeperCorpusAudit> {
   assertNotAborted(signal);
   const nodesById = new Map<string, WikiNode>();
@@ -544,6 +777,92 @@ export async function auditSweeperCorpus(
     }
   }
 
+  // Exact backticked symbol & file-path staleness across recent commits (`WOS-208`).
+  const commitDiffs =
+    options.commitDiffsOverride !== undefined
+      ? options.commitDiffsOverride
+      : options.workspaceRoot !== undefined
+        ? readSymbolStalenessDiffsFromGit(options.workspaceRoot, {
+            canonicalRef: snapshot.manifest.storage.canonicalRef || "refs/heads/main",
+            limit: 15,
+          })
+        : [];
+  const symbolStalenessFindings = detectSymbolStaleness({
+    nodes: snapshot.nodes,
+    commitDiffs,
+  });
+  for (const finding of symbolStalenessFindings) {
+    staleSpecNodeIds.add(finding.nodeId);
+    findings.push({
+      kind: "stale-spec",
+      nodeId: finding.nodeId,
+      relatedNodeIds: [],
+      summary: `${finding.nodeId} references ${finding.changeKind} ${finding.matchKind} \`${finding.symbolOrPath}\` (${finding.commitSha.slice(0, 7)}).`,
+      proposedOperation: "flag-needs-review",
+    });
+  }
+  for (const proposal of buildSymbolStalenessProposals(snapshot.nodes, symbolStalenessFindings, {
+    producerId: DAILY_HARVESTER_PRODUCER_ID,
+    modelTier: "economy",
+  })) {
+    pushProposalOnce(proposal);
+  }
+
+  // Overlapping-scope implicit semantic contradiction check via Plane A LLM (`D023`, `WOS-208`).
+  let semanticContradictions: readonly SemanticContradictionFinding[] = [];
+  if (
+    options.llm !== undefined &&
+    options.llm.isAvailable() &&
+    options.pendingProposals !== undefined &&
+    options.pendingProposals.length > 0
+  ) {
+    const overlappingPairs = findOverlappingScopeCandidates(
+      options.pendingProposals,
+      snapshot.nodes,
+      { maxPairs: options.maxSemanticPairs ?? MAX_SEMANTIC_CONTRADICTION_PAIRS },
+    );
+    semanticContradictions = await detectSemanticContradictionsWithLlm(
+      overlappingPairs,
+      options.llm,
+      signal,
+    );
+    for (const conflict of semanticContradictions) {
+      contradictionCount += 1;
+      findings.push({
+        kind: "unaddressed-contradiction",
+        nodeId: conflict.conflictingNodeId,
+        relatedNodeIds: [conflict.targetNodeId],
+        summary: `Implicit contradiction (${conflict.severity}) between staged proposal for \`${conflict.targetNodeId}\` and \`${conflict.conflictingNodeId}\`: ${conflict.explanation}`,
+        proposedOperation: "flag-needs-review",
+      });
+      const conflictingNode = nodesById.get(conflict.conflictingNodeId);
+      if (
+        conflictingNode !== undefined &&
+        conflictingNode.provenance?.inherited !== true &&
+        conflictingNode.rawMarkdown.startsWith("---")
+      ) {
+        const proposal = buildSweepFlagNeedsReviewProposal(
+          conflictingNode,
+          `Semantic contradiction (${conflict.severity}) with staged proposal \`${conflict.proposalId}\` targeting \`${conflict.targetNodeId}\`: ${conflict.explanation} ${conflict.suggestedResolution}`,
+          [conflict.targetNodeId],
+        );
+        pushProposalOnce({
+          ...proposal,
+          structuredPatch: {
+            semanticContradiction: conflict,
+          },
+        });
+      }
+    }
+  }
+
+  // Vault Entropy & Code-over-Doc self-audit (`WOS-208`).
+  const vaultEntropy = auditVaultEntropy(snapshot, {
+    ...(options.telemetryStore !== undefined
+      ? { telemetryStore: options.telemetryStore, workspaceId: snapshot.manifest.workspace.id }
+      : {}),
+  });
+
   return {
     contradictionCount,
     staleSpecCount: staleSpecNodeIds.size,
@@ -552,6 +871,9 @@ export async function auditSweeperCorpus(
     promotedNotes,
     findings,
     proposals,
+    symbolStalenessFindings,
+    semanticContradictions,
+    vaultEntropy,
   };
 }
 
@@ -1055,15 +1377,33 @@ function stageCorpusProposalsIdempotently(
   dryRun: boolean,
   manifest: VaultSnapshot["manifest"],
   signal?: AbortSignal,
+  sweepRunId?: string,
+  dismissedTopicKeys?: ReadonlySet<string>,
+  ambientContext?: {
+    readonly telemetryStore: Pick<TelemetryStore, "recordAmbientSignal" | "promoteAmbientSignal">;
+    readonly workspaceId: string;
+  },
 ): {
   readonly candidateProposals: readonly ProposalSubmission[];
   readonly stagedProposals: readonly StagedProposalRecord[];
+  readonly autoSavedChangeIds: readonly string[];
+  readonly skippedItems: readonly SweepJournalSkippedItem[];
 } {
   if (corpusProposals.length === 0) {
-    return { candidateProposals: [], stagedProposals: [] };
+    return {
+      candidateProposals: [],
+      stagedProposals: [],
+      autoSavedChangeIds: [],
+      skippedItems: [],
+    };
   }
   if (dryRun) {
-    return { candidateProposals: corpusProposals, stagedProposals: [] };
+    return {
+      candidateProposals: corpusProposals,
+      stagedProposals: [],
+      autoSavedChangeIds: [],
+      skippedItems: [],
+    };
   }
   const pending = stagingStore.listProposals({
     status: "pending",
@@ -1085,11 +1425,51 @@ function stageCorpusProposalsIdempotently(
   );
   const recentChangesStore = openRecentChangesStore(stagingDbPath);
   const staged: StagedProposalRecord[] = [];
+  const autoSavedChangeIds: string[] = [];
+  const skippedItems: SweepJournalSkippedItem[] = [];
   try {
     for (const proposal of corpusProposals) {
       const key = `${proposal.operation}\u0000${proposal.targetNodeId}`;
-      if (existingKeys.has(key)) {
+      const topicKey = sweepProposalTopicKey(proposal);
+      if (
+        dismissedTopicKeys !== undefined &&
+        (dismissedTopicKeys.has(topicKey) || dismissedTopicKeys.has(proposal.targetNodeId))
+      ) {
+        skippedItems.push({ topicKey, reason: "dismissed-in-prior-sweep" });
         continue;
+      }
+      if (existingKeys.has(key)) {
+        skippedItems.push({ topicKey, reason: "already-staged-or-accepted" });
+        continue;
+      }
+      if (ambientContext !== undefined) {
+        const patch = proposal.structuredPatch;
+        const isPassiveAmbient =
+          patch !== undefined &&
+          patch !== null &&
+          (patch.signalKind === "ambient-observation" || patch.ambientSignal === true);
+        const signalResult = evaluateAmbientOrExplicitSignal(
+          ambientContext.telemetryStore,
+          ambientContext.workspaceId,
+          {
+            topicKey,
+            kind: isPassiveAmbient
+              ? "ambient-observation"
+              : proposal.candidateNodeType === "landmine"
+                ? "landmine-trap"
+                : "decision-hint",
+            isVerifiedBug: !isPassiveAmbient,
+            hasUserDirectedQuote:
+              typeof proposal.userDirectedQuote === "string" &&
+              proposal.userDirectedQuote.trim().length > 0,
+            evidenceRef:
+              proposal.provenanceRefs[0]?.uri ?? `sweep://${sweepRunId ?? "run"}/${topicKey}`,
+          },
+        );
+        if (!signalResult.stageImmediately) {
+          skippedItems.push({ topicKey, reason: "ambient-accumulated" });
+          continue;
+        }
       }
       try {
         // `D019` §2: route Sweeper cleanup through `submitProposal` so `housekeeping`
@@ -1100,6 +1480,18 @@ function stageCorpusProposalsIdempotently(
           signal,
           { recentChangesStore },
         );
+        if (result.changeId !== undefined && result.changeId.length > 0) {
+          autoSavedChangeIds.push(result.changeId);
+          if (sweepRunId !== undefined && sweepRunId.length > 0) {
+            try {
+              recentChangesStore.database
+                .prepare("UPDATE recent_changes SET sweep_run_id = ? WHERE change_id = ?")
+                .run(sweepRunId, result.changeId);
+            } catch {
+              // Best-effort sweep_run_id tagging: receipt is already safely persisted.
+            }
+          }
+        }
         staged.push(result.proposal);
         existingKeys.add(key);
       } catch {
@@ -1109,7 +1501,12 @@ function stageCorpusProposalsIdempotently(
   } finally {
     recentChangesStore.close();
   }
-  return { candidateProposals: corpusProposals, stagedProposals: staged };
+  return {
+    candidateProposals: corpusProposals,
+    stagedProposals: staged,
+    autoSavedChangeIds,
+    skippedItems,
+  };
 }
 
 /** Canonical Sweeper corpus-audit & session-review dimensions recorded in run receipts (`D023`). */
@@ -1142,6 +1539,20 @@ function appendCorpusProposalsToReport(
     promotedNoteCount: audit.promotedNoteCount,
     corpusFindingCount: audit.findings.length,
     corpusProposalsStaged: staged.length,
+    ...(audit.symbolStalenessFindings !== undefined
+      ? { symbolStalenessCount: audit.symbolStalenessFindings.length }
+      : {}),
+    ...(audit.semanticContradictions !== undefined
+      ? { semanticContradictionCount: audit.semanticContradictions.length }
+      : {}),
+    ...(audit.vaultEntropy !== undefined
+      ? {
+          vaultEntropy: {
+            metrics: audit.vaultEntropy.metrics,
+            findingCount: audit.vaultEntropy.findings.length,
+          },
+        }
+      : {}),
     ...(extras?.llmAvailable !== undefined ? { llmAvailable: extras.llmAvailable } : {}),
     ...(extras?.plane !== undefined ? { planeA: extras.plane } : {}),
   };
@@ -1175,6 +1586,11 @@ export async function metabolismRunNow(
   assertNotAborted(signal);
 
   const harvestSnapshot = readCanonicalHarvestSnapshot(runtime, prepared.snapshot);
+  const workspaceId = harvestSnapshot.manifest.workspace.id;
+  const sweepRunId = randomUUID();
+  const sweepStartedAt = new Date().toISOString();
+  const leaseOwnerId = hooks.leaseOwnerId ?? `pid:${process.pid}:${sweepRunId}`;
+
   const planning = harvestSnapshot.manifest.planning;
   const planningDisablesLinear = shouldDisableLinearForPlanning(planning);
   const teamKey = resolvePlanningTeamKey(explicitTeamKey, planning);
@@ -1185,113 +1601,249 @@ export async function metabolismRunNow(
       "");
   const effectiveNoLinear = forceNoLinear || planningDisablesLinear || envApiKey.length === 0;
 
-  const executionAdapter: FullExecutionAdapterContract | null = effectiveNoLinear
-    ? null
-    : hooks.createLinearAdapter
-      ? hooks.createLinearAdapter(envApiKey)
-      : new LinearExecutionAdapter({ apiKey: envApiKey });
-
-  const harvestNodesById = new Map<string, WikiNode>();
-  for (const node of harvestSnapshot.nodes) {
-    harvestNodesById.set(node.id, node);
+  let leaseAcquired = false;
+  if (!dryRun) {
+    const leaseResult = prepared.telemetryStore.acquireSweepLease(
+      workspaceId,
+      leaseOwnerId,
+      SWEEP_LEASE_DEFAULT_TTL_MS,
+      { runId: sweepRunId },
+    );
+    if (!leaseResult.acquired) {
+      const skippedReport: DailyHarvestReport = {
+        run: {
+          runId: sweepRunId,
+          workspaceId,
+          cadence: "daily-harvester",
+          modelTier: "economy",
+          status: "skipped",
+          windowSince: sinceIso ?? null,
+          windowUntil: untilIso ?? sweepStartedAt,
+          sourceCommitSha: harvestSnapshot.commitSha,
+          sessionsScanned: 0,
+          commitsScanned: 0,
+          receiptsScanned: 0,
+          proposalsSubmitted: 0,
+          proposalsCoalesced: 0,
+          findingsQuarantined: 0,
+          summaryJson: {
+            skippedReason: "sweep-lease-held",
+            activeLeaseOwnerId: leaseResult.activeLease.ownerId,
+            activeLeaseExpiresAt: leaseResult.activeLease.expiresAt,
+          },
+          errorMessage: null,
+          startedAt: sweepStartedAt,
+          completedAt: new Date().toISOString(),
+        },
+        dryRun: false,
+        candidateProposals: [],
+        stagedProposals: [],
+        coalescedCount: 0,
+        watermark: prepared.telemetryStore.getMetabolismWatermark(workspaceId, "daily-harvester"),
+      };
+      return {
+        ...skippedReport,
+        noLinear: effectiveNoLinear,
+        statusLine: "Sweep already in progress — skipped duplicate run.",
+        prunerBudget: measureToolPrunerBudget(""),
+        truncatedForPruner: false,
+      };
+    }
+    leaseAcquired = true;
   }
-  const harvester =
-    hooks.dailyHarvester ??
-    createDailyHarvester({
-      canAutoRebase: (record) => {
-        const currentTarget = harvestNodesById.get(record.targetNodeId) ?? null;
-        return (
-          evaluateProposalRebase(record, currentTarget, {
-            workspacePath: runtime.workspacePath,
-          }).rebaseStatus === "auto-rebased"
-        );
-      },
+
+  try {
+    const executionAdapter: FullExecutionAdapterContract | null = effectiveNoLinear
+      ? null
+      : hooks.createLinearAdapter
+        ? hooks.createLinearAdapter(envApiKey)
+        : new LinearExecutionAdapter({ apiKey: envApiKey });
+
+    const harvestNodesById = new Map<string, WikiNode>();
+    for (const node of harvestSnapshot.nodes) {
+      harvestNodesById.set(node.id, node);
+    }
+    const harvester =
+      hooks.dailyHarvester ??
+      createDailyHarvester({
+        canAutoRebase: (record) => {
+          const currentTarget = harvestNodesById.get(record.targetNodeId) ?? null;
+          return (
+            evaluateProposalRebase(record, currentTarget, {
+              workspacePath: runtime.workspacePath,
+            }).rebaseStatus === "auto-rebased"
+          );
+        },
+      });
+
+    const canonicalHomeNode = harvestSnapshot.nodes.find((node) => node.id === HOME_NODE_ID) ?? null;
+    const homeStoryAdapter = hooks.llm;
+    const llmAvailable = homeStoryAdapter !== undefined && homeStoryAdapter.isAvailable();
+    const homeStoryActive = canonicalHomeNode !== null && llmAvailable;
+    const homeStoryCapture: HomeStoryHarvestCapture = { bundle: null };
+    const effectiveSynthesizer = homeStoryActive
+      ? withHarvesterInputCapture(
+          hooks.synthesizer ?? new DeterministicRuleSynthesizer(),
+          homeStoryCapture,
+        )
+      : hooks.synthesizer;
+
+    const priorJournal = prepared.telemetryStore.getSweepJournal(workspaceId);
+    const dismissedTopicKeys = collectDismissedSweepTopicKeys(priorJournal);
+
+    const report = await harvester.runDailyHarvest({
+      workspaceRoot: runtime.workspacePath,
+      dryRun,
+      vaultSource: { readSnapshot: () => harvestSnapshot },
+      indexStore: prepared.indexStore,
+      stagingStore: prepared.stagingStore,
+      telemetryStore: prepared.telemetryStore,
+      executionAdapter,
+      ...(effectiveSynthesizer !== undefined ? { synthesizer: effectiveSynthesizer } : {}),
+      ...(maxProposals !== undefined ? { maxProposals } : {}),
+      ...(sinceIso !== undefined ? { sinceIso } : {}),
+      ...(untilIso !== undefined ? { untilIso } : {}),
+      ...(teamKey !== undefined ? { teamKey } : {}),
+      ...(signal !== undefined ? { signal } : {}),
     });
 
-  const canonicalHomeNode = harvestSnapshot.nodes.find((node) => node.id === HOME_NODE_ID) ?? null;
-  const homeStoryAdapter = hooks.llm;
-  const llmAvailable = homeStoryAdapter !== undefined && homeStoryAdapter.isAvailable();
-  const homeStoryActive = canonicalHomeNode !== null && llmAvailable;
-  const homeStoryCapture: HomeStoryHarvestCapture = { bundle: null };
-  const effectiveSynthesizer = homeStoryActive
-    ? withHarvesterInputCapture(
-        hooks.synthesizer ?? new DeterministicRuleSynthesizer(),
-        homeStoryCapture,
-      )
-    : hooks.synthesizer;
+    assertNotAborted(signal);
 
-  const report = await harvester.runDailyHarvest({
-    workspaceRoot: runtime.workspacePath,
-    dryRun,
-    vaultSource: { readSnapshot: () => harvestSnapshot },
-    indexStore: prepared.indexStore,
-    stagingStore: prepared.stagingStore,
-    telemetryStore: prepared.telemetryStore,
-    executionAdapter,
-    ...(effectiveSynthesizer !== undefined ? { synthesizer: effectiveSynthesizer } : {}),
-    ...(maxProposals !== undefined ? { maxProposals } : {}),
-    ...(sinceIso !== undefined ? { sinceIso } : {}),
-    ...(untilIso !== undefined ? { untilIso } : {}),
-    ...(teamKey !== undefined ? { teamKey } : {}),
-    ...(signal !== undefined ? { signal } : {}),
-  });
+    // `D010` / `D016` / `WOS-208` Sweeper audit: contradictions (explicit + overlapping-scope
+    // semantic when Plane A LLM is active), exact symbol/path staleness, promoted exploratory notes,
+    // duplicate clusters, and Vault Entropy / Code-over-Doc metrics.
+    const pendingForContradictionAudit = prepared.stagingStore.listProposals({
+      status: "pending",
+      limit: PENDING_CORPUS_PROPOSAL_SCAN_LIMIT,
+    });
+    const sweeperAudit = await auditSweeperCorpus(harvestSnapshot, signal, {
+      pendingProposals: pendingForContradictionAudit,
+      ...(homeStoryAdapter !== undefined ? { llm: homeStoryAdapter } : {}),
+      telemetryStore: prepared.telemetryStore,
+      workspaceRoot: runtime.workspacePath,
+    });
+    assertNotAborted(signal);
 
-  assertNotAborted(signal);
-
-  // `D010` / `D016` Sweeper v1.0: audit the corpus for contradictions, stale specs, promoted
-  // exploratory notes, and duplicate note clusters, staging low-noise Inbox cleanup drafts
-  // idempotently when `!dryRun`.
-  const sweeperAudit = await auditSweeperCorpus(harvestSnapshot, signal);
-  assertNotAborted(signal);
-
-  const corpusStaged = stageCorpusProposalsIdempotently(
-    runtime,
-    prepared.stagingStore,
-    sweeperAudit.proposals,
-    dryRun,
-    harvestSnapshot.manifest,
-    signal,
-  );
-  let augmentedReport = appendCorpusProposalsToReport(
-    report,
-    corpusStaged.candidateProposals,
-    corpusStaged.stagedProposals,
-    sweeperAudit,
-    {
-      llmAvailable,
-      ...(hooks.plane !== undefined ? { plane: hooks.plane } : {}),
-    },
-  );
-
-  if (
-    homeStoryActive &&
-    canonicalHomeNode !== null &&
-    homeStoryAdapter !== undefined &&
-    homeStoryCapture.bundle !== null
-  ) {
-    try {
-      const homeStoryOutcome = await synthesizeHomeStoryProposal({
-        stagingStore: prepared.stagingStore,
-        snapshot: harvestSnapshot,
-        homeNode: canonicalHomeNode,
-        capture: homeStoryCapture,
-        adapter: homeStoryAdapter,
-        dryRun,
-        ...(signal !== undefined ? { signal } : {}),
-      });
-      if (homeStoryOutcome !== null) {
-        augmentedReport = appendHomeStoryProposalToReport(augmentedReport, homeStoryOutcome, dryRun);
+    // Record silent landmine friction hits when a Sweep flags a landmine as stale (`WOS-208`).
+    if (!dryRun && sweeperAudit.symbolStalenessFindings !== undefined) {
+      for (const staleFinding of sweeperAudit.symbolStalenessFindings) {
+        const node = harvestNodesById.get(staleFinding.nodeId);
+        if (node?.type === "landmine") {
+          try {
+            recordLandmineFrictionHit(
+              prepared.telemetryStore,
+              workspaceId,
+              staleFinding.nodeId,
+              `symbol-staleness:${staleFinding.symbolOrPath}`,
+              sweepStartedAt,
+            );
+          } catch {
+            // Best-effort friction tracking.
+          }
+        }
       }
-    } catch {
-      // Home story synthesis is best-effort: never fail an otherwise healthy harvest because the
-      // auxiliary narrative call or its staging write was unavailable.
-      assertNotAborted(signal);
+    }
+
+    const corpusStaged = stageCorpusProposalsIdempotently(
+      runtime,
+      prepared.stagingStore,
+      sweeperAudit.proposals,
+      dryRun,
+      harvestSnapshot.manifest,
+      signal,
+      sweepRunId,
+      dismissedTopicKeys,
+      dryRun ? undefined : { telemetryStore: prepared.telemetryStore, workspaceId },
+    );
+    // Record passive single-hit unresolved `context_misses` in the ambient accumulator so
+    // recurring uncovered scopes build cross-sweep evidence without double-counting a miss (`WOS-206`).
+    if (!dryRun) {
+      try {
+        const unresolvedMisses = prepared.telemetryStore.listUnresolvedContextMisses(50);
+        for (const miss of unresolvedMisses) {
+          const evidenceRef = `context-miss://${miss.missId}`;
+          for (const scope of miss.requestedScopes) {
+            const topicKey = `context-miss:${scope}`;
+            const existing = prepared.telemetryStore.getAmbientSignal(workspaceId, topicKey);
+            if (existing?.evidenceRefs.includes(evidenceRef)) {
+              continue;
+            }
+            evaluateAmbientOrExplicitSignal(prepared.telemetryStore, workspaceId, {
+              topicKey,
+              kind: "ambient-observation",
+              evidenceRef,
+              observedAt: miss.createdAt,
+            });
+          }
+        }
+      } catch {
+        // Best-effort passive ambient accumulation: never fail an otherwise healthy Sweep.
+      }
+    }
+    let augmentedReport = appendCorpusProposalsToReport(
+      report,
+      corpusStaged.candidateProposals,
+      corpusStaged.stagedProposals,
+      sweeperAudit,
+      {
+        llmAvailable,
+        ...(hooks.plane !== undefined ? { plane: hooks.plane } : {}),
+      },
+    );
+
+    if (
+      homeStoryActive &&
+      canonicalHomeNode !== null &&
+      homeStoryAdapter !== undefined &&
+      homeStoryCapture.bundle !== null
+    ) {
+      try {
+        const homeStoryOutcome = await synthesizeHomeStoryProposal({
+          stagingStore: prepared.stagingStore,
+          snapshot: harvestSnapshot,
+          homeNode: canonicalHomeNode,
+          capture: homeStoryCapture,
+          adapter: homeStoryAdapter,
+          dryRun,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (homeStoryOutcome !== null) {
+          augmentedReport = appendHomeStoryProposalToReport(augmentedReport, homeStoryOutcome, dryRun);
+        }
+      } catch {
+        // Home story synthesis is best-effort: never fail an otherwise healthy harvest because the
+        // auxiliary narrative call or its staging write was unavailable.
+        assertNotAborted(signal);
+      }
+    }
+
+    if (!dryRun) {
+      prepared.telemetryStore.appendSweepJournalEntry(workspaceId, {
+        runId: sweepRunId,
+        startedAt: sweepStartedAt,
+        finishedAt: new Date().toISOString(),
+        commitRange: {
+          sinceSha: report.watermark?.lastCommitSha ?? null,
+          headSha: harvestSnapshot.commitSha ?? null,
+        },
+        sessionRange: {
+          sinceIso: report.run.windowSince ?? null,
+          untilIso: report.run.windowUntil,
+        },
+        stagedProposalIds: augmentedReport.stagedProposals.map((p) => p.proposalId),
+        autoSavedChangeIds: corpusStaged.autoSavedChangeIds,
+        skippedItems: corpusStaged.skippedItems,
+      });
+    }
+
+    assertNotAborted(signal);
+    return boundHarvestReportForPruner(augmentedReport, effectiveNoLinear, sweeperAudit, {
+      corpusProposalsStaged: corpusStaged.stagedProposals.length,
+      llmAvailable,
+    });
+  } finally {
+    if (leaseAcquired) {
+      prepared.telemetryStore.releaseSweepLease(workspaceId, leaseOwnerId);
     }
   }
-
-  assertNotAborted(signal);
-  return boundHarvestReportForPruner(augmentedReport, effectiveNoLinear, sweeperAudit, {
-    corpusProposalsStaged: corpusStaged.stagedProposals.length,
-    llmAvailable,
-  });
 }

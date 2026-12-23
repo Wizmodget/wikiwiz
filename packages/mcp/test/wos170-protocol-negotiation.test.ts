@@ -329,7 +329,7 @@ test("WOS-170: tools/list, tools/call, resources, prompts, capabilities, and bat
       _meta?: Record<string, unknown>;
     }>;
   };
-  assert.equal(listed.tools.length, 10, "expected 7 canonical tools + 3 SEP-1865 UI tools");
+  assert.equal(listed.tools.length, 9, "expected 6 canonical tools + 3 SEP-1865 UI tools");
 
   const seenToolNames = new Set<string>();
   for (const tool of listed.tools) {
@@ -569,7 +569,7 @@ test("WOS-170: spawned stdio bin.js completes full 2025-06-18, 2025-11-25, and f
     assert.equal(initResult?.serverInfo.title, WIKIWIZ_MCP_SERVER_TITLE);
 
     const toolsResult = byId.get(2)?.["result"] as { tools: Array<{ name: string }> } | undefined;
-    assert.equal(toolsResult?.tools.length, 10);
+    assert.equal(toolsResult?.tools.length, 9);
 
     const searchResult = byId.get(3)?.["result"] as
       | { content: Array<{ type: string; text: string }>; isError?: boolean }

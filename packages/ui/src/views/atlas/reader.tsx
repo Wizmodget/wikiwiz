@@ -67,6 +67,7 @@ import {
   resolveNodeTitle,
   SupersessionBanner,
 } from "../../design-system/index.js";
+import { copyTextToClipboard, type HostCopyTextFn } from "../../design-system/clipboard.js";
 import {
   ATLAS_PRIMARY_READER_MODES,
   type AtlasEdgeGroup,
@@ -130,6 +131,10 @@ export interface AtlasReaderPaneProps {
   readonly onNewNote?: () => void;
   readonly onSavedRewrite?: (savedNodeId: string) => void;
   readonly onJumpToWorkspace?: (workspacePath: string, nodeId?: string) => void;
+  /** Optional host-native or host-RPC clipboard bridge (`WOS-212`). */
+  readonly copyText?: HostCopyTextFn;
+  /** Prefer `copyText` ahead of browser Clipboard APIs (e.g. VS Code Webviews). */
+  readonly preferHostCopyFirst?: boolean;
 }
 
 interface MarginPeekState {
@@ -347,6 +352,8 @@ export function AtlasReaderPane({
   onNewNote,
   onSavedRewrite,
   onJumpToWorkspace,
+  copyText,
+  preferHostCopyFirst,
 }: AtlasReaderPaneProps): JSX.Element | null {
   const [readerMode, setReaderMode] = useState<AtlasReaderMode>("article");
   const [readerState, setReaderState] = useState<AtlasReaderState>(() =>
@@ -1347,29 +1354,26 @@ export function AtlasReaderPane({
       return;
     }
     const formatted = `“${selectionState.text}” · ${resolveNodeTitle(activeNode.id, catalogIndex)}`;
-    try {
-      const clipboard = (
-        globalThis as {
-          readonly navigator?: {
-            readonly clipboard?: { readonly writeText?: (value: string) => Promise<void> };
-          };
-        }
-      ).navigator?.clipboard;
-      if (clipboard && typeof clipboard.writeText === "function") {
-        void Promise.resolve(clipboard.writeText(formatted))
-          .then(() => {
-            setCopiedQuote(true);
-          })
-          .catch(() => {
-            setCopiedQuote(false);
-          });
-        setCopiedQuote(true);
-        return;
+    const hostCopyText: HostCopyTextFn | undefined =
+      copyText ??
+      (typeof rpc.copyText === "function"
+        ? async (text: string): Promise<boolean> => {
+            try {
+              const res = await rpc.copyText!({ text });
+              return Boolean(res?.copied);
+            } catch {
+              return false;
+            }
+          }
+        : undefined);
+    void copyTextToClipboard(formatted, {
+      hostCopyText,
+      preferHostFirst: preferHostCopyFirst,
+    }).then((copied) => {
+      if (!unmountedRef.current) {
+        setCopiedQuote(copied);
       }
-    } catch {
-      // Safe no-op when Clipboard API is unavailable
-    }
-    setCopiedQuote(true);
+    });
   }
 
   return (

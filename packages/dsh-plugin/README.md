@@ -15,24 +15,24 @@ Ships as a standalone, zero-runtime-dependency plugin bundle with zero `postinst
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
 | **DeepSeek Harness (DSH)** (`dsh`) | In-process | Native Hook | Native Hook | Native Hook | Native Adapter | Native UI |
-| **Google Antigravity 2.0** (`antigravity`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
-| **VS Code (Copilot Agent Mode)** (`vscode`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
+| **Google Antigravity 2.0** (`antigravity`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
+| **VS Code (Copilot Agent Mode)** (`vscode`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
 
 ### Headless (MCP + Hooks, no built-in UI)
 
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Claude Code (CLI)** (`claude-code`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Codex (CLI & Desktop)** (`codex`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Grok Build Desktop (formerly Cursor)** (`cursor`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Grok Build CLI** (`grok-build`) | 7 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
-| **AWS Kiro** (`kiro`) | 7 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
+| **Claude Code (CLI)** (`claude-code`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Codex (CLI & Desktop)** (`codex`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Grok Build Desktop (formerly Cursor)** (`cursor`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Grok Build CLI** (`grok-build`) | 6 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
+| **AWS Kiro** (`kiro`) | 6 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
 
 ## Privacy & Offline Guarantee (`D014`)
 
 - Runs 100% locally using Git-backed Markdown (either kept separate from project files or inside your repository's `wiki/` folder, `D018`) and disposable gitignored `.wikiwiz/*.sqlite` sidecars.
 - Agent tool and guardrail paths make zero outbound network calls (`mcp_and_hook_outbound_network_calls: 0`), with zero silent telemetry pings or `postinstall` beacons.
-- **Privacy-respecting passive update checks (opt-out, `D014` §1a):** The WikiWiz human UI checks public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) at most once every 24 hours (`~/.wikiwiz/update-check.json`) with zero user IDs, version parameters, or workspace data. Disable anytime in **Settings → Updates** or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
+- **Privacy-respecting passive update checks (opt-out, `D014` §1a):** The WikiWiz human UI checks public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) at most once every 4 hours (`~/.wikiwiz/update-check.json`) with zero user IDs, version parameters, or workspace data. Disable anytime in **Settings → Updates** or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
 - Collects zero PII, IP addresses, repository names, file paths, or source code.
 - Full policy: [`PRIVACY.md`](https://github.com/Wizmodget/wikiwiz/blob/main/PRIVACY.md).
 

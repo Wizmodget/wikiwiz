@@ -341,6 +341,7 @@ export interface MockVscode {
   readonly webviews: MockWebview[];
   readonly panels: MockWebviewPanel[];
   readonly openedExternalUrls: string[];
+  readonly clipboardWrites: string[];
   readonly infoMessages: string[];
   readonly errorMessages: string[];
   readonly chatModels: MockChatModelRecord[];
@@ -419,11 +420,13 @@ export function createMockVscode(options: {
   readonly language?: string;
   readonly themeKind?: number;
   readonly chatModels?: readonly MockChatModelSpec[];
+  readonly failClipboard?: boolean;
 } = {}): MockVscode {
   const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
   const webviews: MockWebview[] = [];
   const panels: MockWebviewPanel[] = [];
   const openedExternalUrls: string[] = [];
+  const clipboardWrites: string[] = [];
   const infoMessages: string[] = [];
   const errorMessages: string[] = [];
   const chatModels: MockChatModelRecord[] = (options.chatModels ?? []).map((spec) => ({
@@ -543,6 +546,15 @@ export function createMockVscode(options: {
   const envApi = {
     appName: "Mock Code-OSS",
     language: options.language ?? "en",
+    clipboard: {
+      readText: async (): Promise<string> => clipboardWrites[clipboardWrites.length - 1] ?? "",
+      writeText: async (value: string): Promise<void> => {
+        if (options.failClipboard === true) {
+          throw new Error("mock clipboard write failed");
+        }
+        clipboardWrites.push(value);
+      },
+    },
     openExternal: async (uri: { toString(): string }): Promise<boolean> => {
       openedExternalUrls.push(uri.toString());
       return true;
@@ -591,6 +603,7 @@ export function createMockVscode(options: {
     webviews,
     panels,
     openedExternalUrls,
+    clipboardWrites,
     infoMessages,
     errorMessages,
     chatModels,

@@ -21,12 +21,15 @@ import type {
   SessionTranscriptAdapter,
   TranscriptHarnessId,
 } from "../../contracts/index.js";
-import type { AdapterTurn, JsonRecord } from "./common.js";
+import type { AdapterTurn, JsonRecord, ToolExecutionEvent } from "./common.js";
 import {
   buildIncrementalSlice,
   collectStrings,
+  extractCommandFromToolArgs,
+  extractToolTransitionReceipts,
   trimExcerpt,
   extractTouchedPathsFromValues,
+  isEditToolName,
   isoOr,
   listDirectoryEntries,
   numericValue,
@@ -132,6 +135,7 @@ interface DecodedAntigravity {
   readonly turns: AdapterTurn[];
   readonly title: string | null;
   readonly toolErrorTexts: string[];
+  readonly toolExecutionEvents: ToolExecutionEvent[];
   readonly watermarkSeq: number;
 }
 
@@ -147,6 +151,8 @@ export function decodeAntigravityRows(
   });
   const turns: AdapterTurn[] = [];
   const toolErrorTexts: string[] = [];
+  const toolExecutionEvents: ToolExecutionEvent[] = [];
+  let lastToolCall: { readonly toolName: string; readonly command?: string; readonly targetPath?: string } | null = null;
   let title: string | null = null;
   const fallbackIso = new Date(0).toISOString();
 
@@ -180,13 +186,63 @@ export function decodeAntigravityRows(
     }
 
     const toolError = row["error"];
+    const hasNonZeroExit = content.length > 0 && NONZERO_EXIT_PATTERN.test(content);
     if (toolError !== undefined && toolError !== null) {
       toolErrorTexts.push(trimExcerpt(typeof toolError === "string" ? toolError : JSON.stringify(toolError)));
-    } else if (content.length > 0 && NONZERO_EXIT_PATTERN.test(content)) {
+    } else if (hasNonZeroExit) {
       toolErrorTexts.push(trimExcerpt(content));
     }
 
     const rowType = stringValue(row["type"]);
+    if (rowType === "PLANNER_RESPONSE" && names.length > 0) {
+      const lastIndex = names.length - 1;
+      const toolName = names[lastIndex] ?? "tool";
+      const lastArgs = values[lastIndex];
+      const command = extractCommandFromToolArgs(lastArgs);
+      const touched = extractTouchedPathsFromValues([lastArgs], workspaceRoot, 1);
+      lastToolCall = {
+        toolName,
+        ...(command !== undefined ? { command } : {}),
+        ...(touched[0] !== undefined ? { targetPath: touched[0] } : {}),
+      };
+      // If this step itself contains an edit tool call without a separate result error, record it as a pass fix step.
+      for (let i = 0; i < names.length; i += 1) {
+        const callName = names[i]!;
+        if (isEditToolName(callName)) {
+          const callTouched = extractTouchedPathsFromValues([values[i]], workspaceRoot, 1);
+          toolExecutionEvents.push({
+            seq: step,
+            toolName: callName,
+            ...(callTouched[0] !== undefined ? { targetPath: callTouched[0] } : {}),
+            status: toolError !== undefined && toolError !== null ? "fail" : "pass",
+            outputText: toolError ? String(toolError) : content,
+            isEdit: true,
+          });
+        }
+      }
+    } else if (rowType !== "PLANNER_RESPONSE") {
+      const isFailure = (toolError !== undefined && toolError !== null) || hasNonZeroExit;
+      const isSuccess = !isFailure && (/Command exited with code 0\b/u.test(content) || content.trim().length > 0);
+      if (isFailure || isSuccess) {
+        const toolName = lastToolCall?.toolName ?? (stringValue(row["tool_name"]) ?? "tool");
+        const outputText =
+          toolError !== undefined && toolError !== null
+            ? typeof toolError === "string"
+              ? toolError
+              : JSON.stringify(toolError)
+            : content;
+        toolExecutionEvents.push({
+          seq: step,
+          toolName,
+          ...(lastToolCall?.command !== undefined ? { command: lastToolCall.command } : {}),
+          ...(lastToolCall?.targetPath !== undefined ? { targetPath: lastToolCall.targetPath } : {}),
+          status: isFailure ? "fail" : "pass",
+          outputText,
+          ...(isEditToolName(toolName) ? { isEdit: true } : {}),
+        });
+      }
+    }
+
     if (rowType !== "PLANNER_RESPONSE") {
       continue;
     }
@@ -207,7 +263,7 @@ export function decodeAntigravityRows(
     const step = numericValue(row["step_index"]);
     return step !== null && step > highest ? step : highest;
   }, -1);
-  return { turns, title, toolErrorTexts, watermarkSeq };
+  return { turns, title, toolErrorTexts, toolExecutionEvents, watermarkSeq };
 }
 
 /** Locked-contract adapter over Antigravity brain transcripts. */
@@ -308,6 +364,11 @@ export class AntigravityTranscriptAdapter implements SessionTranscriptAdapter {
       : [];
     const merged = rehydrateAntigravityRows(rows, fullRows);
     const decoded = decodeAntigravityRows(merged, artifact.workspaceRoot);
+    const toolTransitionReceipts = extractToolTransitionReceipts(decoded.toolExecutionEvents, {
+      harnessId: this.harnessId,
+      sessionId: artifact.sessionId,
+      afterSeq,
+    });
     return buildIncrementalSlice({
       harnessId: this.harnessId,
       sessionId: artifact.sessionId,
@@ -317,6 +378,7 @@ export class AntigravityTranscriptAdapter implements SessionTranscriptAdapter {
       turns: decoded.turns,
       toolErrorTexts: decoded.toolErrorTexts,
       decodedWatermarkSeq: decoded.watermarkSeq,
+      toolTransitionReceipts,
     });
   }
 }

@@ -368,12 +368,12 @@ describe("model-facing tools resolve from the live WorkingDirectoryService", () 
       sessionId: "session-live",
     });
 
-    const compileResult = await host
-      .tool("context_compile")
-      .execute({ scopes: ["domain:context"], token_budget: 1200 }, exec);
-    assert.equal(compileResult.workspaceId, "fixture-workspace");
-    assert.equal(compileResult.sourceRef, "refs/heads/main");
-    assert.ok(compileResult.renderedMarkdown.length > 0);
+    const checkResult = await host
+      .tool("wikiwiz_check")
+      .execute({ scopes: ["domain:context"], plan_summary: "live workspace check", include_context: true }, exec);
+    assert.equal(checkResult.workspaceId, "fixture-workspace");
+    assert.equal(checkResult.sourceRef, "refs/heads/main");
+    assert.ok(checkResult.checklistMarkdown.length > 0);
 
     const readResult = await host
       .tool("node_read")

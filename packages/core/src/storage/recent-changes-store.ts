@@ -16,6 +16,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 import {
+  RECENT_CHANGES_SWEEP_RUN_ID_INDEX_SQL,
+  RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL,
+} from "../contracts/ddl.js";
+import {
   isApprovalCategory,
   isRoutingTier,
 } from "../contracts/ontology.js";
@@ -42,6 +46,10 @@ export interface SqlRecentChangesStore extends RecentChangesStore {
   readonly database: DatabaseSync;
   attachCommitSha: NonNullable<RecentChangesStore["attachCommitSha"]>;
   countAutoSavedSince: NonNullable<RecentChangesStore["countAutoSavedSince"]>;
+  listChangesBySweepRunId(
+    sweepRunId: string,
+    options?: { readonly includeUndone?: boolean },
+  ): readonly RecentChangeReceipt[];
 }
 
 interface RecentChangeRow {
@@ -61,6 +69,7 @@ interface RecentChangeRow {
   readonly user_directed_quote: string | null;
   readonly transcript_verified: number | null;
   readonly proposal_id: string | null;
+  readonly sweep_run_id: string | null;
 }
 
 function storeError(message: string): Error {
@@ -141,14 +150,30 @@ function rowToReceipt(row: RecentChangeRow): RecentChangeReceipt {
     transcriptVerified:
       row.transcript_verified === null ? null : row.transcript_verified === 1,
     proposalId: row.proposal_id,
+    sweepRunId: row.sweep_run_id,
   };
 }
 
 const SELECT_COLUMNS = `
   change_id, node_id, relative_path, tier, category, summary,
   before_markdown, after_markdown, git_commit_sha, undone_at, created_at,
-  origin, node_title, user_directed_quote, transcript_verified, proposal_id
+  origin, node_title, user_directed_quote, transcript_verified, proposal_id,
+  sweep_run_id
 `;
+
+function ensureSweepRunIdColumn(database: DatabaseSync): void {
+  const columns = database
+    .prepare("PRAGMA table_info(recent_changes)")
+    .all() as readonly { readonly name?: unknown }[];
+  if (columns.length === 0) {
+    return;
+  }
+  const hasSweepRunId = columns.some((column) => column.name === "sweep_run_id");
+  if (!hasSweepRunId) {
+    database.exec(RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL);
+  }
+  database.exec(RECENT_CHANGES_SWEEP_RUN_ID_INDEX_SQL);
+}
 
 function buildRecentChangesStore(
   database: DatabaseSync,
@@ -156,12 +181,15 @@ function buildRecentChangesStore(
 ): SqlRecentChangesStore {
   let closed = false;
 
+  ensureSweepRunIdColumn(database);
+
   const insertStmt = database.prepare(`
     INSERT INTO recent_changes (
       change_id, node_id, relative_path, tier, category, summary,
       before_markdown, after_markdown, git_commit_sha, undone_at, created_at,
-      origin, node_title, user_directed_quote, transcript_verified, proposal_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      origin, node_title, user_directed_quote, transcript_verified, proposal_id,
+      sweep_run_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const selectByIdStmt = database.prepare(`
@@ -223,6 +251,7 @@ function buildRecentChangesStore(
     const transcriptVerifiedInt =
       input.transcriptVerified === true ? 1 : input.transcriptVerified === false ? 0 : null;
     const proposalId = optionalTrimmedString(input.proposalId, "proposalId");
+    const sweepRunId = optionalTrimmedString(input.sweepRunId, "sweepRunId");
 
     withTransaction(database, () => {
       insertStmt.run(
@@ -242,6 +271,7 @@ function buildRecentChangesStore(
         userDirectedQuote,
         transcriptVerifiedInt,
         proposalId,
+        sweepRunId,
       );
     });
 
@@ -296,6 +326,11 @@ function buildRecentChangesStore(
     if (options.sinceIso !== undefined && options.sinceIso.trim().length > 0) {
       clauses.push("created_at >= ?");
       params.push(options.sinceIso.trim());
+    }
+    if (options.sweepRunId !== undefined) {
+      const sweepRunId = requireNonEmptyString(options.sweepRunId, "sweepRunId");
+      clauses.push("sweep_run_id = ?");
+      params.push(sweepRunId);
     }
 
     const limit = clampListLimit(options.limit);
@@ -358,6 +393,18 @@ function buildRecentChangesStore(
     return typeof row?.count === "number" && Number.isFinite(row.count) ? row.count : 0;
   }
 
+  function listChangesBySweepRunId(
+    sweepRunId: string,
+    options: { readonly includeUndone?: boolean } = {},
+  ): readonly RecentChangeReceipt[] {
+    const id = requireNonEmptyString(sweepRunId, "sweepRunId");
+    return listChanges({
+      sweepRunId: id,
+      includeUndone: options.includeUndone ?? true,
+      limit: MAX_RECENT_CHANGES_LIMIT,
+    });
+  }
+
   function close(): void {
     if (closed) {
       return;
@@ -377,6 +424,7 @@ function buildRecentChangesStore(
     recordChange,
     getChange,
     listChanges,
+    listChangesBySweepRunId,
     markUndone,
     attachCommitSha,
     countAutoSavedSince,

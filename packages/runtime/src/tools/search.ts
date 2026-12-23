@@ -23,7 +23,7 @@ import {
 } from "@wikiwiz/core/compiler/compiler.js";
 import { matchNodeScopes, parseScopeSelectors } from "@wikiwiz/core/compiler/scope-matching.js";
 import { openIndexStoreInMemory } from "@wikiwiz/core";
-import type { FtsSearchHit, NodeType, WikiNode } from "@wikiwiz/core";
+import type { FtsSearchHit, NodeType, SearchTombstoneNotice, WikiNode } from "@wikiwiz/core";
 
 import { defineWikiWizTool } from "./define-tool.js";
 import type { WikiWizToolCallContext } from "../contracts.js";
@@ -40,6 +40,7 @@ import type { WikiWizSearchHit, WikiWizSearchToolArgs, WikiWizSearchToolOutput }
 import { assertNotAborted, resolveToolWorkspacePath } from "../runtime.js";
 import {
   asArgsRecord,
+  readOptionalBoolean,
   readOptionalInteger,
   readOptionalString,
   readOptionalStringArray,
@@ -145,14 +146,21 @@ export function renderSearchOutput(input: {
   readonly totalHits: number;
   readonly hits: readonly WikiWizSearchHit[];
   readonly commitSha: string | null;
+  readonly tombstones?: readonly SearchTombstoneNotice[];
 }): string {
   const header = `# wikiwiz_search: ${input.query}\n${input.totalHits} hit(s) on refs/heads/main${input.commitSha === null ? "" : ` @ ${input.commitSha.slice(0, 7)}`}`;
+  const tombstoneSection =
+    input.tombstones !== undefined && input.tombstones.length > 0
+      ? `## Superseded (never revive)\n${input.tombstones.map((entry) => `- ${entry.notice}`).join("\n")}`
+      : null;
   if (input.totalHits === 0) {
+    const sections = [
+      header,
+      ...(tombstoneSection !== null ? [tombstoneSection] : []),
+      "No canonical document matched. Broaden the query, drop `scopes`/`types` filters, or call `node_read` with an ID you already know.",
+    ];
     return truncateForPruner(
-      joinSections([
-        header,
-        "No canonical document matched. Broaden the query, drop `scopes`/`types` filters, or call `node_read` with an ID you already know.",
-      ]),
+      joinSections(sections),
       WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
     ).text;
   }
@@ -160,8 +168,14 @@ export function renderSearchOutput(input: {
   const connectedHits = input.hits.filter((hit) => hit.isLocal === false);
   if (connectedHits.length === 0) {
     const lines = input.hits.map((hit) => formatWikiWizSearchHitLines(hit));
+    const sections = [
+      header,
+      lines.join("\n"),
+      ...(tombstoneSection !== null ? [tombstoneSection] : []),
+      'Next: `node_read({ node_id, resolution: "L1" })` for the digest of any hit.',
+    ];
     return truncateForPruner(
-      joinSections([header, lines.join("\n"), "Next: `node_read({ node_id, resolution: \"L1\" })` for the digest of any hit."]),
+      joinSections(sections),
       WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
     ).text;
   }
@@ -173,6 +187,9 @@ export function renderSearchOutput(input: {
   sections.push(
     `## From connected projects\n${connectedHits.map(formatConnectedSearchHitLines).join("\n")}`,
   );
+  if (tombstoneSection !== null) {
+    sections.push(tombstoneSection);
+  }
   sections.push(
     'Next: `node_read({ node_id, resolution: "L1" })` for the digest, or pass `workspace_path` to open in the owning project.',
   );
@@ -221,6 +238,12 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
           1,
           WIKIWIZ_SEARCH_MAX_LIMIT,
         ) ?? WIKIWIZ_SEARCH_DEFAULT_LIMIT;
+      const includeRetired =
+        readOptionalBoolean(
+          record,
+          "include_retired",
+          `${WIKIWIZ_SEARCH_TOOL_NAME}.include_retired`,
+        ) ?? false;
       const workspacePath = await resolveToolWorkspacePath(
         context,
         readOptionalString(record, "workspace_path", `${WIKIWIZ_SEARCH_TOOL_NAME}.workspace_path`),
@@ -252,18 +275,25 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
         const needsEphemeralIndex = directional.changed;
         const searchIndex = needsEphemeralIndex ? openIndexStoreInMemory() : prepared.indexStore;
         let ftsHits: readonly FtsSearchHit[];
+        let tombstones: readonly SearchTombstoneNotice[];
         try {
           if (needsEphemeralIndex) {
             searchIndex.rebuildFromSnapshot(snapshot);
           }
+          const ftsQuery = {
+            queryText: query,
+            limit: FTS_OVERFETCH_MAX,
+            includeRetired,
+            ...(allowedTypes !== undefined ? { allowedTypes } : {}),
+          };
           ftsHits =
             allowedTypes !== undefined && allowedTypes.length === 0
               ? []
-              : searchIndex.searchFts({
-                  queryText: query,
-                  limit: FTS_OVERFETCH_MAX,
-                  ...(allowedTypes !== undefined ? { allowedTypes } : {}),
-                });
+              : searchIndex.searchFts(ftsQuery);
+          tombstones =
+            allowedTypes !== undefined && allowedTypes.length === 0
+              ? []
+              : searchIndex.searchTombstones(ftsQuery);
         } finally {
           if (needsEphemeralIndex) {
             searchIndex.close();
@@ -271,6 +301,7 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
         }
 
         const collected: WikiWizSearchHit[] = [];
+        const collectedIds = new Set<string>();
         for (const ftsHit of ftsHits) {
           const node = nodesById.get(ftsHit.nodeId);
           if (node === undefined) {
@@ -279,6 +310,7 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
           if (callerScopes.length > 0 && matchNodeScopes(callerScopes, node.scopes).length === 0) {
             continue;
           }
+          collectedIds.add(node.id);
           collected.push(
             toSearchHit(
               node,
@@ -289,8 +321,37 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
           );
         }
 
-        // Preserve BM25 order within each partition while always keeping local hits ahead of
-        // connected 1-hop hits (`D021` §3).
+        // Surface active successors referenced by supersession tombstones so agents never
+        // revive retired guidance even when the successor used different phrasing.
+        for (const tombstone of tombstones) {
+          if (collectedIds.has(tombstone.supersededByNodeId)) {
+            continue;
+          }
+          const successor = nodesById.get(tombstone.supersededByNodeId);
+          if (
+            successor === undefined ||
+            successor.status === "archived" ||
+            successor.status === "superseded"
+          ) {
+            continue;
+          }
+          if (allowedTypes !== undefined && !allowedTypes.includes(successor.type)) {
+            continue;
+          }
+          if (
+            callerScopes.length > 0 &&
+            matchNodeScopes(callerScopes, successor.scopes).length === 0
+          ) {
+            continue;
+          }
+          collectedIds.add(successor.id);
+          collected.push(
+            toSearchHit(successor, 0.0001, undefined, directional.provenanceLookup),
+          );
+        }
+
+        // Preserve composite authority/BM25/hub order within each partition while always keeping
+        // local hits ahead of connected 1-hop hits (`D021` §3).
         const localHits = collected.filter((hit) => hit.isLocal !== false);
         const connectedHits = collected.filter((hit) => hit.isLocal === false);
         const hits = [...localHits, ...connectedHits].slice(0, limit);
@@ -300,6 +361,7 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
           totalHits: hits.length,
           hits,
           commitSha: snapshot.commitSha,
+          ...(tombstones.length > 0 ? { tombstones } : {}),
         });
         assertWithinPrunerBudget(renderedText, `${WIKIWIZ_SEARCH_TOOL_NAME} render`);
 
@@ -310,6 +372,7 @@ export function createWikiWizSearchTool(deps: HostToolDependencies) {
           query,
           totalHits: hits.length,
           hits,
+          ...(tombstones.length > 0 ? { tombstones } : {}),
           renderedText,
         };
       } finally {

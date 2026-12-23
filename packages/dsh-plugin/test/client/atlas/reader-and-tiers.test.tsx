@@ -597,8 +597,32 @@ describe("Sprint 2 Tactile Reader & Read-Along TOC Spine (`reader.tsx`)", () => 
       assert.match(mounted.textContent(pill), /Edit in place/);
       assert.match(mounted.textContent(pill), /Copy quote/);
 
-      // Copy quote updates confirmation label
-      mounted.findByAttr("data-atlas-selection-action", "copy-quote")!.props.onClick();
+      // Copy quote updates confirmation label ONLY when clipboard write actually succeeds
+      const copiedQuotes: string[] = [];
+      const origNavDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", {
+        value: {
+          clipboard: {
+            writeText: async (text: string) => {
+              copiedQuotes.push(text);
+            },
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+      try {
+        mounted.findByAttr("data-atlas-selection-action", "copy-quote")!.props.onClick();
+        await settle(mounted);
+      } finally {
+        if (origNavDescriptor) {
+          Object.defineProperty(globalThis, "navigator", origNavDescriptor);
+        } else {
+          delete (globalThis as Record<string, unknown>).navigator;
+        }
+      }
+      assert.equal(copiedQuotes.length, 1);
+      assert.match(copiedQuotes[0] ?? "", /human-readable Markdown/);
       assert.equal(
         mounted.findByAttr("data-atlas-selection-action", "copy-quote")?.props[
           "data-atlas-selection-copied"

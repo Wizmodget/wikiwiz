@@ -48,12 +48,18 @@ function successResult<T = Record<string, unknown>>(frame: unknown): T {
   return (frame as { readonly result: T }).result;
 }
 
-test("WIKIWIZ_UI_RPC_ACCESS_BY_METHOD includes all 47 RPCs and enforces query vs mutate allowlist", async (t) => {
+test("WIKIWIZ_UI_RPC_ACCESS_BY_METHOD includes all 50 RPCs and enforces query vs mutate allowlist", async (t) => {
   const sprint15Entries = Object.entries(PLANNED_SPRINT15_UI_RPC_ACCESS_BY_METHOD);
   assert.equal(sprint15Entries.length, 22);
-  assert.equal(Object.keys(WIKIWIZ_UI_RPC_ACCESS_BY_METHOD).length, 47);
+  assert.equal(Object.keys(WIKIWIZ_UI_RPC_ACCESS_BY_METHOD).length, 50);
   assert.equal(isWikiWizRpcMethodName("proposals.getRevision"), true);
   assert.equal(isReadOnlyWikiWizRpcMethod("proposals.getRevision"), true);
+  assert.equal(isWikiWizRpcMethodName("changes.undoSweep"), true);
+  assert.equal(isReadOnlyWikiWizRpcMethod("changes.undoSweep"), false);
+  assert.equal(isWikiWizRpcMethodName("update.apply"), true);
+  assert.equal(isReadOnlyWikiWizRpcMethod("update.apply"), false);
+  assert.equal(isWikiWizRpcMethodName("app.copyText"), true);
+  assert.equal(isReadOnlyWikiWizRpcMethod("app.copyText"), false);
 
   for (const [method, access] of sprint15Entries) {
     assert.equal(isWikiWizRpcMethodName(method), true, `missing ${method}`);

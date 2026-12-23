@@ -52,6 +52,7 @@ import { WIKIWIZ_CAPTURE_KINDS } from "./contracts.js";
 import type { WikiWizCaptureKind, WikiWizCaptureToolOutput } from "./contracts.js";
 import { badRequest } from "./errors.js";
 import type { PreparedWorkspace, WorkspaceRuntime } from "./runtime.js";
+import { formatSecretRedactionNotice, scrubInlineSecrets } from "./secret-scrubber.js";
 import { resolveVaultWriteTarget, writeVaultMarkdown } from "./write.js";
 import { recordVaultWriteAndQueueBackgroundSync } from "./service/recent-changes.js";
 
@@ -363,8 +364,17 @@ export function captureKnowledge(
   passMemory?: ExploratoryCaptureCandidateNode[],
   options: CaptureKnowledgeOptions = {},
 ): WikiWizCaptureToolOutput {
-  const title = input.title.trim();
-  const summary = input.summary.trim();
+  const titleScrub = scrubInlineSecrets(input.title.trim());
+  const summaryScrub = scrubInlineSecrets(input.summary.trim());
+  const rationaleScrub =
+    input.rationale !== undefined ? scrubInlineSecrets(input.rationale.trim()) : null;
+  const quoteScrub =
+    input.userDirectedQuote !== undefined
+      ? scrubInlineSecrets(input.userDirectedQuote.trim())
+      : null;
+
+  const title = titleScrub.text;
+  const summary = summaryScrub.text;
   if (title.length === 0) {
     throw badRequest("wikiwiz_capture requires a non-empty `title`.");
   }
@@ -374,7 +384,26 @@ export function captureKnowledge(
   const kind = normalizeCaptureKind(input.kind);
   const producerId = input.producerId?.trim() || "wikiwiz_capture";
   const modelTier: ProposalProducerTier = input.modelTier ?? "economy";
-  const userDirectedQuote = input.userDirectedQuote?.trim() || undefined;
+  const userDirectedQuote = quoteScrub?.text || undefined;
+
+  const totalRedactedCount =
+    titleScrub.redactedCount +
+    summaryScrub.redactedCount +
+    (rationaleScrub?.redactedCount ?? 0) +
+    (quoteScrub?.redactedCount ?? 0);
+  const matchedKinds = [
+    ...new Set([
+      ...titleScrub.matchedKinds,
+      ...summaryScrub.matchedKinds,
+      ...(rationaleScrub?.matchedKinds ?? []),
+      ...(quoteScrub?.matchedKinds ?? []),
+    ]),
+  ];
+  const baseRationale = rationaleScrub?.text || summary;
+  const stagedRationale =
+    totalRedactedCount > 0
+      ? `${baseRationale}\n\n${formatSecretRedactionNotice(totalRedactedCount, matchedKinds)}`
+      : baseRationale;
   const provenanceRefs: readonly ProvenanceRef[] =
     input.provenanceRefs !== undefined && input.provenanceRefs.length > 0
       ? input.provenanceRefs
@@ -435,6 +464,7 @@ export function captureKnowledge(
       transcriptVerification: options.transcriptVerification ?? null,
       hasDurableReceiptStore: options.recentChangesStore !== undefined,
       workspaceId,
+      producerId,
       ...(options.hostLabel !== undefined ? { hostLabel: options.hostLabel } : {}),
       ...(options.harness !== undefined ? { harness: options.harness } : {}),
     });
@@ -503,7 +533,7 @@ export function captureKnowledge(
       proposedMarkdown,
       structuredPatch,
       summary,
-      rationale: input.rationale?.trim() || summary,
+      rationale: stagedRationale,
       producerId,
       modelTier,
       scopes: targetScopes,
@@ -683,6 +713,7 @@ export function captureKnowledge(
       transcriptVerification: options.transcriptVerification ?? null,
       hasDurableReceiptStore: options.recentChangesStore !== undefined,
       workspaceId,
+      producerId,
       ...(options.hostLabel !== undefined ? { hostLabel: options.hostLabel } : {}),
       ...(options.harness !== undefined ? { harness: options.harness } : {}),
     });
@@ -748,7 +779,7 @@ export function captureKnowledge(
       targetRelativePath: located.relativePath,
       proposedMarkdown,
       summary,
-      rationale: input.rationale?.trim() || summary,
+      rationale: stagedRationale,
       producerId,
       modelTier,
       scopes: [...scopes],

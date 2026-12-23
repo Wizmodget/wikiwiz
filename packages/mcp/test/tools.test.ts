@@ -158,21 +158,12 @@ test("all 7 canonical tools answer over tools/call, stay pruner-safe, and record
   assert.equal(textOf(proposal).includes("decision-mcp-parity"), true);
   assert.equal(textOf(proposal).includes("pending"), true);
 
-  // 6. context_compile — one bounded multi-node pack.
-  const pack = await call("context_compile", {
-    scopes: ["domain:tools"],
-    token_budget: 2000,
-  });
-  assert.equal(textOf(pack).length > 0, true);
-  assert.equal(textOf(pack).includes("D001-tools"), true);
-
-  // 7. graph_impact — lineage and impact.
+  // 6. graph_impact — lineage and impact.
   const impact = await call("graph_impact", { focal_node_id: "D001-tools", max_hops: 2 });
   assert.equal(textOf(impact).includes("D001-tools"), true);
 
   // Every published text block stays inside the DSH pruner ceiling on every tool.
   assert.deepEqual(Object.keys(outputs).sort(), [
-    "context_compile",
     "graph_impact",
     "node_read",
     "proposals_submit",

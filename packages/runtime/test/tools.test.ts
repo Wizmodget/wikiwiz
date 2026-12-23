@@ -59,9 +59,9 @@ const FIXTURE_NODES = [
   },
 ] as const;
 
-test("the registry exposes exactly the 7 locked tools in locked order", () => {
+test("the registry exposes exactly the 6 locked model-facing tools in locked order", () => {
   const definitions = createWikiWizToolDefinitions(dependenciesFor());
-  assert.equal(definitions.length, 7);
+  assert.equal(definitions.length, 6);
   assert.deepEqual(
     definitions.map((definition) => definition.name),
     [...WIKIWIZ_CANONICAL_TOOL_NAMES],
@@ -128,12 +128,12 @@ test("every tool declares a valid schema pair, a description, and a pruner-safe 
   }
 });
 
-test("context_compile requires a workspace instead of guessing one", async (t) => {
+test("wikiwiz_check requires a workspace instead of guessing one", async (t) => {
   seedVault(t, { nodes: FIXTURE_NODES as never });
   const definitions = createWikiWizToolDefinitions(dependenciesFor());
-  const tool = toolNamed(definitions, "context_compile");
+  const tool = toolNamed(definitions, "wikiwiz_check");
   await assert.rejects(
-    async () => tool.execute({ scopes: ["domain:tools"] }, {}),
+    async () => tool.execute({ scopes: ["domain:tools"], plan_summary: "verify" }, {}),
     (error: unknown) => (error as { code?: string }).code === "BAD_REQUEST",
   );
 });
@@ -149,7 +149,9 @@ test("node_read honours the disclosure tiers and reports a lookup miss honestly"
   );
   assert.equal(l2.value.found, true);
   assert.equal(l2.value.resolution, "L2");
-  assert.ok(l2.value.content?.includes("Tools decision"));
+  assert.equal(l2.value.title, "Tools decision");
+  assert.ok(l2.value.content?.includes("runtime owns the tool surface"));
+  assert.equal(l2.value.content?.startsWith("---"), false, "L2 content must not duplicate YAML frontmatter");
 
   const l0 = await tool.execute(
     { node_id: "D001-tools", resolution: "L0", workspace_path: vault.dir },
@@ -157,7 +159,9 @@ test("node_read honours the disclosure tiers and reports a lookup miss honestly"
   );
   assert.equal(l0.value.found, true);
   assert.equal(l0.value.resolution, "L0");
-  assert.ok((l0.value.tokens ?? 0) < (l2.value.tokens ?? 0));
+  assert.ok((l0.value.tokens ?? 0) > 0);
+  assert.ok((l2.value.tokens ?? 0) > 0);
+  assert.equal(l0.value.content?.includes("runtime owns the tool surface"), false);
 
   const missing = await tool.execute(
     { node_id: "does-not-exist", workspace_path: vault.dir },

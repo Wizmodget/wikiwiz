@@ -36,6 +36,7 @@ import {
   parseWikiNode,
   parseWorkspaceManifest,
   parseYamlDocument,
+  requiresUntrustedTranscriptTripwireInbox,
   resolveEffectiveApprovalCategoryAction,
   resolveEffectiveApprovalMap,
 } from "@wikiwiz/core";
@@ -813,6 +814,7 @@ export interface EvaluateApprovalRoutingInput {
   readonly flagsContradiction?: boolean;
   readonly isSyncConflict?: boolean;
   readonly userDirectedQuote?: string | null;
+  readonly producerId?: string | null;
   readonly transcriptVerification?: {
     readonly supported: boolean;
     readonly verified: boolean;
@@ -948,6 +950,29 @@ export function evaluateApprovalRouting(
       hardFloorReason: "multi-author-sync-conflict",
       reasonPillHint: "team-conflict",
       escalationNote: "Document changed on disk since staging — held in Inbox to avoid overwriting edits.",
+    };
+  }
+
+  // 1b. `D019` Sprint 19 untrusted-transcript Tripwire fence (`WOS-201` / `WOS-206`):
+  // Background transcript/harvester producers may never auto-save into Turn-1 Tripwire guardrail
+  // types (`landmine`, `decision`) or `ratified-decision`, even under `balanced` or `hands-off`
+  // or when attempting to spoof a `userDirectedQuote`.
+  if (
+    typeof input.producerId === "string" &&
+    requiresUntrustedTranscriptTripwireInbox({
+      producerId: input.producerId,
+      candidateNodeType: input.candidateNodeType,
+      candidateEpistemicStatus: input.candidateEpistemicStatus,
+    })
+  ) {
+    return {
+      tier: "inbox",
+      category,
+      effectiveAction,
+      reasonPillHint: "needs-quick-ok",
+      escalationNote:
+        `Untrusted background transcript producer "${input.producerId}" cannot auto-save ` +
+        `Tripwire guardrail (${input.candidateNodeType} / ${input.candidateEpistemicStatus}) — held for your sign-off in Inbox.`,
     };
   }
 

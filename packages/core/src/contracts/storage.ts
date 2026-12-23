@@ -64,6 +64,8 @@ export interface NodeDigestRecord {
   readonly l2Tokens: number;
   readonly generator: DigestGeneratorId;
   readonly createdAt: string;
+  /** Optional `L1` section outline headings extracted from the canonical Markdown (`WOS-201` / `WOS-203`). */
+  readonly sectionHeadings?: readonly string[];
 }
 
 export interface GraphEdgeRecord {
@@ -96,6 +98,55 @@ export interface NodeEmbeddingRecord {
   readonly createdAt: string;
 }
 
+/**
+ * Authority ranking multipliers applied after FTS5 BM25 scoring (`WOS-201` / `WOS-204`).
+ * Ensures human-ratified decisions and active truth outrank exploratory drafts and retired notes
+ * when lexical relevance is comparable.
+ */
+export const SEARCH_AUTHORITY_MULTIPLIERS = {
+  "ratified-decision": 1.35,
+  "active-truth": 1.2,
+  hypothesis: 0.95,
+  exploratory: 0.8,
+  superseded: 0.35,
+  archived: 0.25,
+} as const satisfies Readonly<Record<EpistemicStatus, number>>;
+
+/**
+ * Column weights passed to SQLite FTS5 `bm25(nodes_fts, ...)` aligned to `nodes_fts` column order:
+ * `(title, scopes_text, invariants_text, l1_digest, body_markdown)` (`WOS-201` / `WOS-204`).
+ */
+export const SEARCH_FIELD_WEIGHTS = {
+  title: 10.0,
+  scopesText: 6.0,
+  invariantsText: 5.0,
+  l1Digest: 3.0,
+  bodyMarkdown: 1.0,
+} as const;
+
+/** Maximum additive multiplier cap from inbound graph references (`WOS-201` / `WOS-204`). */
+export const SEARCH_INBOUND_HUB_BONUS_CAP = 0.25 as const;
+
+/** Maximum expanded glossary aliases appended per query token (`WOS-201` / `WOS-204`). */
+export const MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN = 3 as const;
+
+/** One glossary canonical term plus its synonym aliases extracted from a `type: glossary` node. */
+export interface GlossaryAliasEntry {
+  readonly canonicalTerm: string;
+  readonly aliases: readonly string[];
+  readonly sourceNodeId: string;
+}
+
+/** Normalized lowercase query token -> bounded synonym expansions derived from vault glossary docs. */
+export type GlossarySynonymMap = Readonly<Record<string, readonly string[]>>;
+
+/** Supersession tombstone notice returned alongside search hits when a superseded doc matches (`WOS-201` / `WOS-204`). */
+export interface SearchTombstoneNotice {
+  readonly supersededNodeId: string;
+  readonly supersededByNodeId: string;
+  readonly notice: string;
+}
+
 export interface FtsSearchQuery {
   readonly queryText: string;
   readonly limit?: number;
@@ -103,6 +154,10 @@ export interface FtsSearchQuery {
   readonly allowedStatuses?: readonly EpistemicStatus[];
   readonly allowedDeliveries?: readonly DeliveryState[];
   readonly allowedTypes?: readonly NodeType[];
+  /** When `true`, include `archived` and `superseded` nodes (defaults to `false`, `WOS-201` / `WOS-204`). */
+  readonly includeRetired?: boolean;
+  /** Snake-case alias accepted by tool callers (`WOS-201` / `WOS-204`). */
+  readonly include_retired?: boolean;
 }
 
 export interface FtsSearchHit {
@@ -319,6 +374,8 @@ export interface RecentChangeReceipt {
   readonly userDirectedQuote?: string | null;
   readonly transcriptVerified?: boolean | null;
   readonly proposalId?: string | null;
+  /** Optional Sweeper run ID linking multi-file auto-saved changes for whole-sweep Undo (`WOS-201` / `WOS-206`). */
+  readonly sweepRunId?: string | null;
 }
 
 export interface RecordRecentChangeInput {
@@ -337,6 +394,8 @@ export interface RecordRecentChangeInput {
   readonly userDirectedQuote?: string | null;
   readonly transcriptVerified?: boolean | null;
   readonly proposalId?: string | null;
+  /** Optional Sweeper run ID linking multi-file auto-saved changes for whole-sweep Undo (`WOS-201` / `WOS-206`). */
+  readonly sweepRunId?: string | null;
 }
 
 export interface ListRecentChangesOptions {
@@ -347,6 +406,8 @@ export interface ListRecentChangesOptions {
   readonly origin?: RecentChangeOrigin;
   readonly includeUndone?: boolean;
   readonly sinceIso?: string;
+  /** Optional Sweeper run ID filter (`recent_changes.sweep_run_id`, `WOS-201` / `WOS-206`). */
+  readonly sweepRunId?: string;
 }
 
 /**

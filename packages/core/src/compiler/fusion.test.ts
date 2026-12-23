@@ -24,7 +24,7 @@ const FIXTURE_SOURCE: ContextVaultSource = {
 
 /**
  * Unmatched scope → no Stage 2/3 entries, so every `feed`-matching node is pulled by Stage 4
- * FTS with a distinct lexical score (spec-feed-core > spec-ad-rendering > D116 > note).
+ * FTS with a distinct authority/field/hub-weighted score (`WOS-204`).
  */
 const FEED_REQUEST: ContextCompileRequest = {
   scopes: ["path:Services/Billing/StripeWebhook.ts"],
@@ -34,9 +34,9 @@ const FEED_REQUEST: ContextCompileRequest = {
 };
 
 const LEXICAL_ORDER = [
-  "spec-feed-core",
-  "spec-ad-rendering",
   "D116-ad-block-sizing",
+  "spec-ad-rendering",
+  "spec-feed-core",
   "note-exploratory-banner-animation",
 ] as const;
 
@@ -109,7 +109,7 @@ test("stage 4 is pure lexical FTS5 when no embeddings exist", () => {
       "lexical bm25 ordering",
     );
     const scores = semanticScores(pack);
-    assert.equal(scores.get("spec-feed-core"), 1, "lexical scores are max-normalized");
+    assert.equal(scores.get("D116-ad-block-sizing"), 1, "lexical scores are max-normalized");
     // Query embedding hook alone is not enough: no embedding rows must mean no fusion.
     const hookOnly = compileWith(indexStore, () => Float32Array.of(1, 0));
     assert.deepEqual(
@@ -164,12 +164,12 @@ test("cosine similarity fusion re-ranks Stage 4 candidates when embeddings exist
     assert.deepEqual(
       hybrid.entries.map((entry) => entry.nodeId),
       [
-        "spec-ad-rendering",
         "D116-ad-block-sizing",
+        "spec-ad-rendering",
         "note-exploratory-banner-animation",
         "spec-feed-core",
       ],
-      "cosine fusion must move the lexically-first orthogonal node to last",
+      "cosine fusion must move the orthogonal node to last",
     );
   } finally {
     indexStore.close();

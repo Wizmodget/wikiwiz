@@ -27,19 +27,48 @@ import type {
   PriorityBand,
   SupersessionTombstone,
 } from "@wikiwiz/core/contracts/compiler.js";
+import {
+  AMBIENT_SIGNAL_META_KEY_PREFIX,
+  AMBIENT_SIGNAL_PROMOTION_THRESHOLD,
+  CODE_OVER_DOC_FRICTION_THRESHOLD,
+  DISTILLATION_BATCH_MAX_CHARS,
+  LANDMINE_FRICTION_META_KEY_PREFIX,
+  MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE,
+  SEMANTIC_CONTRADICTION_SEVERITIES,
+  SWEEP_JOURNAL_MAX_ENTRIES,
+  SWEEP_JOURNAL_META_KEY_PREFIX,
+  SWEEP_LEASE_DEFAULT_TTL_MS,
+  SWEEP_LEASE_META_KEY_PREFIX,
+  SYMBOL_STALENESS_CHANGE_KINDS,
+  SYMBOL_STALENESS_MATCH_KINDS,
+  TOOL_TRANSITION_EXCERPT_MAX_CHARS,
+  TOOL_TRANSITION_OUTCOMES,
+  VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD,
+  VAULT_ENTROPY_FINDING_KINDS,
+  VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD,
+  formatAmbientSignalMetaKey,
+  formatLandmineFrictionMetaKey,
+  formatSweepJournalMetaKey,
+  formatSweepLeaseMetaKey,
+  isToolTransitionOutcome,
+} from "@wikiwiz/core/contracts/metabolism.js";
 import type {
+  AmbientSignalRecord,
   CanonicalSessionTurn,
   DailyHarvestReport,
   DiscoveredSessionArtifact,
   DshHumanMessageExcerpt,
   DshSessionTrajectorySummary,
   IncrementalSessionSlice,
+  LandmineFrictionRecord,
   MetabolismCadence,
   MetabolismRunRecord,
   MetabolismRunStatus,
   MetabolismWatermarkRecord,
   PromotedNoteCandidate,
   PromotedNoteMatchReason,
+  SemanticContradictionFinding,
+  SemanticContradictionSeverity,
   SessionCaptureCheckpointInput,
   SessionCaptureCheckpointRecord,
   SessionDiscoveryOptions,
@@ -48,9 +77,22 @@ import type {
   SessionTranscriptAdapter,
   SessionWatermarkCursor,
   SessionWatermarkCursorInput,
+  SweepJournalEntry,
+  SweepJournalRecord,
+  SweepJournalSkippedItem,
+  SweepLeaseRecord,
   SweeperCorpusFinding,
   SweeperCorpusFindingKind,
+  SymbolStalenessChangeKind,
+  SymbolStalenessFinding,
+  SymbolStalenessMatchKind,
+  ToolTransitionOutcome,
+  ToolTransitionReceipt,
   TranscriptHarnessId,
+  VaultEntropyFinding,
+  VaultEntropyFindingKind,
+  VaultEntropyMetrics,
+  VaultEntropyReport,
 } from "@wikiwiz/core/contracts/metabolism.js";
 import {
   DELIVERY_STATES,
@@ -110,9 +152,17 @@ import type {
   ProvenanceRef,
   StagedProposalRecord,
 } from "@wikiwiz/core/contracts/proposals.js";
+import {
+  MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  SEARCH_AUTHORITY_MULTIPLIERS,
+  SEARCH_FIELD_WEIGHTS,
+  SEARCH_INBOUND_HUB_BONUS_CAP,
+} from "@wikiwiz/core/contracts/storage.js";
 import type {
   FtsSearchHit,
   FtsSearchQuery,
+  GlossaryAliasEntry,
+  GlossarySynonymMap,
   GraphEdgeRecord,
   IndexRebuildOptions,
   IndexRebuildSummary,
@@ -123,6 +173,7 @@ import type {
   RecentChangeReceipt,
   RecentChangesStore,
   RecordRecentChangeInput,
+  SearchTombstoneNotice,
   SidecarName,
   WikilinkRecord,
 } from "@wikiwiz/core/contracts/storage.js";
@@ -132,8 +183,40 @@ export * from "@wikiwiz/core/contracts/ontology.js";
 export * from "@wikiwiz/core/contracts/proposals.js";
 export * from "@wikiwiz/core/contracts/validation.js";
 
+// Re-export browser-safe Sprint 19 search, distillation, sweeper & audit constants from `storage.js` / `metabolism.js`
+export {
+  AMBIENT_SIGNAL_META_KEY_PREFIX,
+  AMBIENT_SIGNAL_PROMOTION_THRESHOLD,
+  CODE_OVER_DOC_FRICTION_THRESHOLD,
+  DISTILLATION_BATCH_MAX_CHARS,
+  LANDMINE_FRICTION_META_KEY_PREFIX,
+  MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE,
+  SEARCH_AUTHORITY_MULTIPLIERS,
+  SEARCH_FIELD_WEIGHTS,
+  SEARCH_INBOUND_HUB_BONUS_CAP,
+  SEMANTIC_CONTRADICTION_SEVERITIES,
+  SWEEP_JOURNAL_MAX_ENTRIES,
+  SWEEP_JOURNAL_META_KEY_PREFIX,
+  SWEEP_LEASE_DEFAULT_TTL_MS,
+  SWEEP_LEASE_META_KEY_PREFIX,
+  SYMBOL_STALENESS_CHANGE_KINDS,
+  SYMBOL_STALENESS_MATCH_KINDS,
+  TOOL_TRANSITION_EXCERPT_MAX_CHARS,
+  TOOL_TRANSITION_OUTCOMES,
+  VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD,
+  VAULT_ENTROPY_FINDING_KINDS,
+  VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD,
+  formatAmbientSignalMetaKey,
+  formatLandmineFrictionMetaKey,
+  formatSweepJournalMetaKey,
+  formatSweepLeaseMetaKey,
+  isToolTransitionOutcome,
+};
+
 // Re-export pure types from `compiler.js`, `storage.js` & `metabolism.js` (avoiding `node:buffer` in browser bundles)
 export type {
+  AmbientSignalRecord,
   AudiencePosture,
   CanonicalSessionTurn,
   CompilationStageId,
@@ -152,10 +235,13 @@ export type {
   DshSessionTrajectorySummary,
   FtsSearchHit,
   FtsSearchQuery,
+  GlossaryAliasEntry,
+  GlossarySynonymMap,
   GraphEdgeRecord,
   IncrementalSessionSlice,
   IndexRebuildOptions,
   IndexRebuildSummary,
+  LandmineFrictionRecord,
   ListRecentChangesOptions,
   MetabolismCadence,
   MetabolismRunRecord,
@@ -171,6 +257,9 @@ export type {
   RecentChangeReceipt,
   RecentChangesStore,
   RecordRecentChangeInput,
+  SearchTombstoneNotice,
+  SemanticContradictionFinding,
+  SemanticContradictionSeverity,
   SessionCaptureCheckpointInput,
   SessionCaptureCheckpointRecord,
   SessionDiscoveryOptions,
@@ -181,9 +270,22 @@ export type {
   SessionWatermarkCursorInput,
   SidecarName,
   SupersessionTombstone,
+  SweepJournalEntry,
+  SweepJournalRecord,
+  SweepJournalSkippedItem,
+  SweepLeaseRecord,
   SweeperCorpusFinding,
   SweeperCorpusFindingKind,
+  SymbolStalenessChangeKind,
+  SymbolStalenessFinding,
+  SymbolStalenessMatchKind,
+  ToolTransitionOutcome,
+  ToolTransitionReceipt,
   TranscriptHarnessId,
+  VaultEntropyFinding,
+  VaultEntropyFindingKind,
+  VaultEntropyMetrics,
+  VaultEntropyReport,
   WikilinkRecord,
 };
 
@@ -651,7 +753,10 @@ export interface WorkspaceRegisterResult {
  */
 export const UPDATE_CHECK_CACHE_FILENAME = "update-check.json" as const;
 export const UPDATE_CHECK_PREFERENCES_FILENAME = "preferences.json" as const;
-export const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
+/** Local release-check cache TTL (`D014` §1a Sprint 19 amendment: 4 hours, `WOS-200`). */
+export const UPDATE_CHECK_TTL_MS = 4 * 60 * 60 * 1000;
+/** Per-call RPC timeout ceiling for user-initiated `update.apply` upgrades (`WOS-200` / `WOS-209`). */
+export const UPDATE_APPLY_RPC_TIMEOUT_MS = 120_000 as const;
 export const UPDATE_CHECK_DEFAULT_REGISTRY_URL = "https://registry.npmjs.org/wikiwiz/latest" as const;
 export const UPDATE_CHECK_DEFAULT_RELEASE_URL = "https://github.com/wizmodget/wikiwiz/releases" as const;
 export const UPDATE_CHECK_OPT_OUT_ENV_VARS = [
@@ -673,8 +778,54 @@ export const UPDATE_CHECK_STATUSES = [
 ] as const;
 export type UpdateCheckStatus = (typeof UPDATE_CHECK_STATUSES)[number];
 
+export const UPDATE_INSTALL_PROVENANCES = [
+  "npm-global",
+  "source-checkout",
+  "ephemeral-npx",
+  "vscode",
+  "dsh",
+  "unknown",
+] as const;
+
+export type UpdateInstallProvenance = (typeof UPDATE_INSTALL_PROVENANCES)[number];
+
+export function isUpdateInstallProvenance(value: unknown): value is UpdateInstallProvenance {
+  return (
+    typeof value === "string" &&
+    (UPDATE_INSTALL_PROVENANCES as readonly string[]).includes(value)
+  );
+}
+
+export const UPDATE_APPLY_METHOD = "update.apply" as const;
+
+/** Local-only host OS clipboard copy RPC (`WOS-212`). */
+export const APP_COPY_TEXT_METHOD = "app.copyText" as const;
+export const APP_COPY_TEXT_MAX_CHARS = 32_768 as const;
+
+export const APP_COPY_TEXT_METHODS = [
+  "pbcopy",
+  "clip",
+  "wl-copy",
+  "xclip",
+  "xsel",
+  "custom",
+  "unavailable",
+] as const;
+
+export type AppCopyTextMethod = (typeof APP_COPY_TEXT_METHODS)[number];
+
+export interface AppCopyTextParams {
+  readonly text: string;
+}
+
+export interface AppCopyTextResult {
+  readonly copied: boolean;
+  readonly method?: AppCopyTextMethod;
+  readonly reason?: string;
+}
+
 export interface AppCheckUpdateParams {
-  /** Bypass the 24-hour local cache when invoked manually ("Check for updates"). */
+  /** Bypass the local cache when invoked manually ("Check for updates"). */
   readonly force?: boolean;
   readonly hostChannel?: UpdateCheckHostChannel;
 }
@@ -691,6 +842,36 @@ export interface AppCheckUpdateResult {
   readonly upgradeHint: string;
   readonly upgradeCommand?: string | null;
   readonly releaseUrl: string;
+  /** Detected installation provenance determining whether one-click self-update is safe (`WOS-201` / `WOS-209`). */
+  readonly installProvenance?: UpdateInstallProvenance;
+  /** `true` when one-click `update.apply` is supported for this install provenance and host. */
+  readonly canSelfUpdate?: boolean;
+  /** Plain-English explanation when `canSelfUpdate === false` (e.g. local Git dev checkout or non-writable prefix). */
+  readonly selfUpdateUnsupportedReason?: string | null;
+  /** Fallback CLI upgrade command when one-click update is unavailable. */
+  readonly manualUpgradeCommand?: string | null;
+  /** Release notes URL for the latest version (`WOS-201` / `WOS-209`). */
+  readonly releaseNotesUrl?: string | null;
+}
+
+export interface UpdateApplyParams {
+  readonly hostChannel?: UpdateCheckHostChannel;
+  readonly targetVersion?: string;
+}
+
+export interface UpdateApplyResult {
+  readonly applied: boolean;
+  readonly previousVersion: string;
+  readonly installedVersion: string | null;
+  readonly installProvenance: UpdateInstallProvenance;
+  readonly restartRequired: boolean;
+  /** `true` when the host supports a 1-click Reload Window command (e.g. VS Code `workbench.action.reloadWindow`). */
+  readonly canReloadHost?: boolean;
+  readonly restartHint: string | null;
+  readonly manualFallbackCommand: string | null;
+  /** Already-installed harness configs idempotently refreshed after an `npm-global` upgrade. */
+  readonly refreshedHarnesses?: readonly string[];
+  readonly error: string | null;
 }
 
 export interface AppUpdateSettingsParams {
@@ -1607,6 +1788,7 @@ export const STORAGE_MOVE_LOCATION_METHOD = "storage.moveLocation" as const;
 export const STORAGE_SYNC_NOW_METHOD = "storage.syncNow" as const;
 export const CHANGES_LIST_RECENT_METHOD = "changes.listRecent" as const;
 export const CHANGES_UNDO_METHOD = "changes.undo" as const;
+export const CHANGES_UNDO_SWEEP_METHOD = "changes.undoSweep" as const;
 export const CHANGES_ASK_NEXT_TIME_METHOD = "changes.askNextTime" as const;
 export const APPROVALS_GET_SETTINGS_METHOD = "approvals.getSettings" as const;
 export const APPROVALS_UPDATE_SETTINGS_METHOD = "approvals.updateSettings" as const;
@@ -1716,6 +1898,31 @@ export interface ChangesUndoResult {
   readonly undone: boolean;
   readonly receipt: ProposalUndoReceipt;
   readonly change: RecentChangeReceipt;
+}
+
+/** Request payload for whole-sweep Undo (`changes.undoSweep`, `D018` / `D019` / `D023`, `WOS-201` / `WOS-206`). */
+export interface ChangesUndoSweepParams {
+  readonly workspacePath?: string;
+  readonly sweepRunId: string;
+}
+
+/** Per-file reversal outcome returned by `changes.undoSweep` (`WOS-201` / `WOS-206`). */
+export interface ChangesUndoSweepFileOutcome {
+  readonly changeId: string;
+  readonly relativePath: string;
+  readonly nodeId: string;
+  readonly undone: boolean;
+  readonly restoredFrom: "before-markdown" | "deleted-new-file" | "skipped";
+  readonly error?: string;
+}
+
+/** Aggregated result returned by `changes.undoSweep` (`WOS-201` / `WOS-206`). */
+export interface ChangesUndoSweepResult {
+  readonly sweepRunId: string;
+  readonly undoneCount: number;
+  readonly skippedCount: number;
+  readonly failedCount: number;
+  readonly outcomes: readonly ChangesUndoSweepFileOutcome[];
 }
 
 export interface ChangesAskNextTimeParams {
@@ -2214,7 +2421,7 @@ export function isSprint15RpcMethod(value: unknown): value is Sprint15RpcMethod 
   );
 }
 
-/** Combined method map covering all 47 live WikiWiz RPCs (`WikiWizRpcMethodMap`). */
+/** Combined method map covering all 50 live WikiWiz RPCs (`WikiWizRpcMethodMap`). */
 export type WikiWizAllRpcMethodMap = WikiWizRpcMethodMap & Sprint15RpcMethodMap;
 export type WikiWizAllRpcMethod = keyof WikiWizAllRpcMethodMap;
 
@@ -2319,6 +2526,18 @@ export interface WikiWizRpcMethodMap extends Sprint15RpcMethodMap {
     readonly params: AppUpdateSettingsParams;
     readonly result: AppUpdateSettingsResult;
   };
+  "changes.undoSweep": {
+    readonly params: ChangesUndoSweepParams;
+    readonly result: ChangesUndoSweepResult;
+  };
+  "update.apply": {
+    readonly params: UpdateApplyParams;
+    readonly result: UpdateApplyResult;
+  };
+  "app.copyText": {
+    readonly params: AppCopyTextParams;
+    readonly result: AppCopyTextResult;
+  };
 }
 
 export const WIKIWIZ_RPC_METHODS = [
@@ -2348,6 +2567,9 @@ export const WIKIWIZ_RPC_METHODS = [
   "app.checkUpdate",
   "app.updateSettings",
   ...SPRINT15_PLANNED_RPC_METHODS,
+  CHANGES_UNDO_SWEEP_METHOD,
+  UPDATE_APPLY_METHOD,
+  APP_COPY_TEXT_METHOD,
 ] as const satisfies readonly (keyof WikiWizRpcMethodMap)[];
 
 export type WikiWizRpcMethod = keyof WikiWizRpcMethodMap;
@@ -2442,18 +2664,57 @@ export type WikiWizSprint15HostService = {
 };
 
 // ============================================================================
-// 7 Canonical Pull-First Model-Facing Tool Contracts (`D007`, `D013`)
+// Canonical Pull-First Model-Facing Tool Contracts (`D007`, `D013`, Sprint 19 `WOS-201` / `WOS-203`)
 // ============================================================================
 
-export const WIKIWIZ_CANONICAL_TOOL_NAMES = [
-  "context_compile",
+/**
+ * Locked Sprint 19 6-verb model-facing tool surface (`D007` / `D013` / `arch-dsh-plugin-contracts`,
+ * `WOS-201` / `WOS-203`). Retires standalone `context_compile` from the agent-advertised surface
+ * while keeping `wikiwiz_check({ include_context: true })` and internal `context.compile` RPC.
+ */
+export const WIKIWIZ_MODEL_FACING_TOOL_NAMES = [
+  "wikiwiz_search",
   "node_read",
   "graph_impact",
-  "proposals_submit",
-  "wikiwiz_search",
   "wikiwiz_check",
   "wikiwiz_capture",
+  "proposals_submit",
 ] as const;
+
+export type WikiWizModelFacingToolName = (typeof WIKIWIZ_MODEL_FACING_TOOL_NAMES)[number];
+
+export function isWikiWizModelFacingToolName(
+  value: unknown,
+): value is WikiWizModelFacingToolName {
+  return (
+    typeof value === "string" &&
+    (WIKIWIZ_MODEL_FACING_TOOL_NAMES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Model-facing tool names retired from MCP/DSH tool advertisement in Sprint 19 (`WOS-201` / `WOS-203`).
+ * `context.compile` remains an internal core/RPC engine method invoked by `wikiwiz_check({ include_context: true })`.
+ */
+export const WIKIWIZ_RETIRED_MODEL_TOOL_NAMES = ["context_compile"] as const;
+
+export type WikiWizRetiredModelToolName = (typeof WIKIWIZ_RETIRED_MODEL_TOOL_NAMES)[number];
+
+export function isWikiWizRetiredModelToolName(
+  value: unknown,
+): value is WikiWizRetiredModelToolName {
+  return (
+    typeof value === "string" &&
+    (WIKIWIZ_RETIRED_MODEL_TOOL_NAMES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Canonical 6-verb model-facing tool registry (`D007` / `D013` / `arch-dsh-plugin-contracts`,
+ * `WOS-201` / `WOS-203`). Retires standalone `context_compile` from the agent-advertised surface
+ * while keeping `wikiwiz_check({ include_context: true })` and internal `context.compile` RPC.
+ */
+export const WIKIWIZ_CANONICAL_TOOL_NAMES = WIKIWIZ_MODEL_FACING_TOOL_NAMES;
 
 export type WikiWizCanonicalToolName = (typeof WIKIWIZ_CANONICAL_TOOL_NAMES)[number];
 
@@ -2538,9 +2799,26 @@ export const CONTEXT_COMPILE_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
   },
 } as const;
 
+/** Safe character budget per `node_read` `L2` page keeping total render comfortably under the 8,192-char pruner ceiling. */
+export const NODE_READ_L2_MAX_CHARS = 7500 as const;
+
+export interface NodeReadCriticalEdgeSummary {
+  readonly kind: string;
+  readonly targetId: string;
+  readonly direction: "outbound" | "inbound";
+}
+
+export interface NodeReadEdgeSummary {
+  readonly outboundCount: number;
+  readonly inboundCount: number;
+  readonly criticalEdges?: readonly NodeReadCriticalEdgeSummary[];
+}
+
 export interface NodeReadToolArgs {
   readonly node_id: string;
   readonly resolution?: ResolutionTier;
+  /** Optional non-negative character offset for paginated `L2` reads (defaults to `0`, `WOS-201` / `WOS-203`). */
+  readonly offset?: number;
   readonly workspace_path?: string;
 }
 
@@ -2557,8 +2835,16 @@ export interface NodeReadToolOutput {
   readonly invariants?: NodeInvariants;
   readonly outboundEdges?: readonly GraphEdgeRecord[];
   readonly inboundEdges?: readonly GraphEdgeRecord[];
+  /** Compact edge counts & critical edges summary avoiding noisy full edge lists (`WOS-201` / `WOS-203`). */
+  readonly edgeSummary?: NodeReadEdgeSummary;
+  /** Optional `L1` section outline headings extracted from the canonical Markdown (`WOS-201` / `WOS-203`). */
+  readonly sectionHeadings?: readonly string[];
   readonly content?: string;
   readonly tokens?: number;
+  /** Next character offset when `L2` content continues past this page, or `null` at EOF (`WOS-201` / `WOS-203`). */
+  readonly nextOffset?: number | null;
+  /** Total character length of the underlying `L2` Markdown document (`WOS-201` / `WOS-203`). */
+  readonly totalChars?: number;
 }
 
 export const NODE_READ_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
@@ -2573,10 +2859,90 @@ export const NODE_READ_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
     description:
       'Disclosure tier: "L0" (~30-token signature), "L1" (~200-token digest), or "L2" (full Markdown). Defaults to "L2".',
   },
+  offset: {
+    type: "integer",
+    description:
+      "Optional character offset (defaults to 0) for paginated L2 reads of long documents without truncation.",
+  },
   workspace_path: {
     type: "string",
     description: "Absolute WikiWiz workspace root override. Defaults to the calling agent's working directory.",
   },
+} as const;
+
+export const NODE_READ_TOOL_OUTPUT_SCHEMA: WikiWizJsonSchemaNode = {
+  type: "object",
+  properties: {
+    found: { type: "boolean" },
+    nodeId: { type: "string" },
+    resolution: { type: "string", enum: RESOLUTION_TIERS },
+    title: { type: "string" },
+    type: { type: "string" },
+    status: { type: "string" },
+    delivery: { type: "string" },
+    governanceZone: { type: "string", enum: ["autonomous-agent", "human-ratified"] },
+    scopes: { type: "array", items: { type: "string" } },
+    invariants: { type: "object" },
+    outboundEdges: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          sourceId: { type: "string" },
+          verb: { type: "string" },
+          targetId: { type: "string" },
+          isExternalUri: { type: "boolean" },
+          ordinal: { type: "integer" },
+        },
+        required: ["sourceId", "verb", "targetId", "isExternalUri", "ordinal"],
+        additionalProperties: false,
+      },
+    },
+    inboundEdges: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          sourceId: { type: "string" },
+          verb: { type: "string" },
+          targetId: { type: "string" },
+          isExternalUri: { type: "boolean" },
+          ordinal: { type: "integer" },
+        },
+        required: ["sourceId", "verb", "targetId", "isExternalUri", "ordinal"],
+        additionalProperties: false,
+      },
+    },
+    edgeSummary: {
+      type: "object",
+      properties: {
+        outboundCount: { type: "integer" },
+        inboundCount: { type: "integer" },
+        criticalEdges: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              kind: { type: "string" },
+              targetId: { type: "string" },
+              direction: { type: "string", enum: ["outbound", "inbound"] },
+            },
+            required: ["kind", "targetId", "direction"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["outboundCount", "inboundCount"],
+      additionalProperties: false,
+    },
+    sectionHeadings: { type: "array", items: { type: "string" } },
+    content: { type: "string" },
+    tokens: { type: "integer" },
+    nextOffset: { oneOf: [{ type: "integer" }, { type: "null" }] },
+    totalChars: { type: "integer" },
+  },
+  required: ["found", "nodeId", "resolution"],
+  additionalProperties: false,
 } as const;
 
 export interface GraphImpactToolArgs {
@@ -2751,6 +3117,8 @@ export interface WikiWizSearchToolArgs {
   readonly scopes?: readonly string[];
   readonly types?: readonly NodeType[];
   readonly limit?: number;
+  /** When `true`, include `archived` and `superseded` nodes (defaults to `false`, `WOS-201` / `WOS-204`). */
+  readonly include_retired?: boolean;
   readonly workspace_path?: string;
 }
 
@@ -2778,6 +3146,8 @@ export interface WikiWizSearchToolOutput {
   readonly query: string;
   readonly totalHits: number;
   readonly hits: readonly WikiWizSearchHit[];
+  /** Supersession tombstones surfaced when a query matches a superseded node (`WOS-201` / `WOS-204`). */
+  readonly tombstones?: readonly SearchTombstoneNotice[];
   readonly renderedText: string;
 }
 
@@ -2814,6 +3184,11 @@ export const WIKIWIZ_SEARCH_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
   limit: {
     type: "integer",
     description: `Maximum compact 2-line hits to return (1..${WIKIWIZ_SEARCH_MAX_LIMIT}, default ${WIKIWIZ_SEARCH_DEFAULT_LIMIT}).`,
+  },
+  include_retired: {
+    type: "boolean",
+    description:
+      "When true, include archived and superseded documents in search results (defaults to false).",
   },
   workspace_path: {
     type: "string",
@@ -2852,6 +3227,19 @@ export const WIKIWIZ_SEARCH_TOOL_OUTPUT_SCHEMA: WikiWizJsonSchemaNode = {
         additionalProperties: false,
       },
     },
+    tombstones: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          supersededNodeId: { type: "string" },
+          supersededByNodeId: { type: "string" },
+          notice: { type: "string" },
+        },
+        required: ["supersededNodeId", "supersededByNodeId", "notice"],
+        additionalProperties: false,
+      },
+    },
     renderedText: { type: "string" },
   },
   required: ["workspaceId", "sourceRef", "commitSha", "query", "totalHits", "hits", "renderedText"],
@@ -2878,11 +3266,38 @@ export const WIKIWIZ_CHECK_CONSTRAINT_KINDS = [
 
 export type WikiWizCheckConstraintKind = (typeof WIKIWIZ_CHECK_CONSTRAINT_KINDS)[number];
 
+/** Token budget for `wikiwiz_check({ include_context: true })` keeping combined output safely under the 8k pruner ceiling. */
+export const WIKIWIZ_CHECK_INCLUDE_CONTEXT_TOKEN_BUDGET = 1800 as const;
+
+/** Verification postures supported by `wikiwiz_check` (`WOS-201` / `WOS-203`). */
+export const WIKIWIZ_CHECK_POSTURES = ["builder", "external-claims"] as const;
+export type WikiWizCheckPosture = (typeof WIKIWIZ_CHECK_POSTURES)[number];
+
+export function isWikiWizCheckPosture(value: unknown): value is WikiWizCheckPosture {
+  return (
+    typeof value === "string" &&
+    (WIKIWIZ_CHECK_POSTURES as readonly string[]).includes(value)
+  );
+}
+
+/** Ranked compaction modes reported by `wikiwiz_check` when keeping checklist + context under 8,000 chars. */
+export const WIKIWIZ_CHECK_RANKED_COMPACTION_MODES = [
+  "full",
+  "tiered-tail",
+  "ids-only",
+] as const;
+export type WikiWizCheckRankedCompactionMode =
+  (typeof WIKIWIZ_CHECK_RANKED_COMPACTION_MODES)[number];
+
 export interface WikiWizCheckToolArgs {
   readonly paths?: readonly string[];
   readonly scopes?: readonly string[];
   readonly plan_summary: string;
   readonly changes_summary?: string;
+  /** When `true`, compiles a bounded ~1,800-token contextual brief alongside the checklist (`WOS-201` / `WOS-203`). */
+  readonly include_context?: boolean;
+  /** Optional verification posture (`"builder"` default; `"external-claims"` restricts specs/context to `delivery: "shipped"`). */
+  readonly posture?: WikiWizCheckPosture;
   readonly workspace_path?: string;
 }
 
@@ -2930,6 +3345,14 @@ export interface WikiWizCheckToolOutput {
   readonly tombstones: readonly string[];
   readonly llmNotes?: readonly string[];
   readonly checklistMarkdown: string;
+  /** `true` when zero governing nodes matched and a Context Miss was recorded in `telemetry.sqlite` (`WOS-201` / `WOS-203`). */
+  readonly contextMissRecorded?: boolean;
+  /** Optional bounded compiled context Markdown included when `include_context: true` (`WOS-201` / `WOS-203`). */
+  readonly includedContextMarkdown?: string;
+  /** Diagnostic reporting how checklist compaction preserved priority constraints under the 8k pruner ceiling. */
+  readonly rankedCompactionMode?: WikiWizCheckRankedCompactionMode;
+  /** Number of lower-priority tail constraints compacted to IDs-only while top-ranked constraints retained summaries. */
+  readonly compactedTailCount?: number;
 }
 
 export const WIKIWIZ_CHECK_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
@@ -2954,6 +3377,17 @@ export const WIKIWIZ_CHECK_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
   changes_summary: {
     type: "string",
     description: "Optional summary of concrete code/doc edits already made before task completion.",
+  },
+  include_context: {
+    type: "boolean",
+    description:
+      "When true, compiles a bounded ~1,800-token contextual brief (8k-pruner-safe) alongside the guardrail checklist. Defaults to false.",
+  },
+  posture: {
+    type: "string",
+    enum: WIKIWIZ_CHECK_POSTURES,
+    description:
+      'Verification posture: "builder" (default) or "external-claims" (restricts specs/context to delivery: shipped).',
   },
   workspace_path: {
     type: "string",
@@ -3005,6 +3439,10 @@ export const WIKIWIZ_CHECK_TOOL_OUTPUT_SCHEMA: WikiWizJsonSchemaNode = {
     tombstones: { type: "array", items: { type: "string" } },
     llmNotes: { type: "array", items: { type: "string" } },
     checklistMarkdown: { type: "string" },
+    contextMissRecorded: { type: "boolean" },
+    includedContextMarkdown: { type: "string" },
+    rankedCompactionMode: { type: "string", enum: WIKIWIZ_CHECK_RANKED_COMPACTION_MODES },
+    compactedTailCount: { type: "integer" },
   },
   required: [
     "workspaceId",

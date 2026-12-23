@@ -13,7 +13,7 @@
  *   log sink and the stdio wrapper pins it to `stderr`. That is what makes the "0 non-JSON-RPC
  *   bytes on stdout" acceptance criterion structural instead of a convention.
  * - **Concurrent requests are legal.** Each line is dispatched without awaiting the previous one, so
- *   a long `context_compile` never blocks a `ping`. Responses are correlated by `id`, as JSON-RPC
+ *   a long `wikiwiz_check` never blocks a `ping`. Responses are correlated by `id`, as JSON-RPC
  *   requires.
  * - **Cancellation is cooperative.** `notifications/cancelled` aborts that request's
  *   `AbortController`; the runtime's tools check the signal at every await boundary, and a cancelled
@@ -37,6 +37,7 @@ import {
   createWikiWizToolDefinitions,
   detectAvailableHostAgentCli,
   getDefaultSessionGuardrailLedger,
+  hasWikiWizManifest,
   isLocalDesktopPickerSupported,
   pickLocalDesktopFolder,
   readByokConfigFromEnv,
@@ -303,6 +304,31 @@ export function createWikiWizMcpServer(
   const agentWorkspacePath: string | null =
     workspace.source === "registry" ? null : workspace.workspacePath;
 
+  const toolStorageOptions =
+    options.workspaceRegistryPath !== undefined
+      ? { registryPath: options.workspaceRegistryPath }
+      : undefined;
+  const defaultToolDeps = createDefaultHostToolDependencies(toolStorageOptions);
+
+  // Canonicalize `managed-separate` project/worktree paths to their bound vault root before
+  // opening the guardrail coverage ledger (`D008`, `D012`, `D018`), matching `resolveHookVaultRoot`
+  // without climbing to unrelated ancestor vaults.
+  const resolveLedgerWorkspaceRoot = (targetWorkspacePath: string): string => {
+    try {
+      const location = defaultToolDeps.resolveVaultLocation?.(targetWorkspacePath);
+      if (
+        location !== undefined &&
+        location.mode === "managed-separate" &&
+        hasWikiWizManifest(location.vaultRoot)
+      ) {
+        return location.vaultRoot;
+      }
+    } catch {
+      // Fall through so unreadable/non-vault paths degrade cleanly without breaking tool calls.
+    }
+    return targetWorkspacePath;
+  };
+
   // Durable per-workspace ledgers: every `wikiwiz_check` / `node_read` writes coverage into *that
   // target vault's* `.wikiwiz/telemetry.sqlite` (`session:active` + session key) so sibling
   // `wikiwiz hook pre-tool-use` subprocesses unlock in every repository served by a global server (`D012`, `D015`).
@@ -314,15 +340,10 @@ export function createWikiWizMcpServer(
     ledgerRegistry = createMultiWorkspaceMcpSessionLedgerRegistry();
     defaultLedger =
       agentWorkspacePath !== null
-        ? ledgerRegistry.getLedger(agentWorkspacePath)
+        ? ledgerRegistry.getLedger(resolveLedgerWorkspaceRoot(agentWorkspacePath))
         : getDefaultSessionGuardrailLedger();
   }
 
-  const toolStorageOptions =
-    options.workspaceRegistryPath !== undefined
-      ? { registryPath: options.workspaceRegistryPath }
-      : undefined;
-  const defaultToolDeps = createDefaultHostToolDependencies(toolStorageOptions);
   const openedRecentChangesStores = new Set<{ close?(): void }>();
   const resolveRecentChangesStore = (targetWorkspacePath: string) => {
     const store = defaultToolDeps.resolveRecentChangesStore?.(targetWorkspacePath);
@@ -338,7 +359,7 @@ export function createWikiWizMcpServer(
     ...(ledgerRegistry !== null
       ? {
           resolveLedger: (targetWorkspacePath: string) =>
-            ledgerRegistry.getLedger(targetWorkspacePath),
+            ledgerRegistry.getLedger(resolveLedgerWorkspaceRoot(targetWorkspacePath)),
         }
       : {}),
     resolveRecentChangesStore,

@@ -57,10 +57,10 @@ function successFrame(frame: unknown): JsonRpcSuccessResponse {
   return frame as JsonRpcSuccessResponse;
 }
 
-test("SEP-1865 capability negotiation: auto keeps 7 tools for text clients and advertises MCP Apps to UI hosts", async (t) => {
+test("SEP-1865 capability negotiation: auto keeps 6 tools for text clients and advertises MCP Apps to UI hosts", async (t) => {
   const vault = seedVault(t, { nodes: FIXTURE_NODES as never });
 
-  // 1. Plain text-only MCP client (`capabilities: {}`): sees only the 7 canonical tools.
+  // 1. Plain text-only MCP client (`capabilities: {}`): sees only the 6 canonical tools.
   const textServer = createWikiWizMcpServer({ workspacePath: vault.dir }, { env: {} });
   t.after(async () => {
     await textServer.close();
@@ -78,7 +78,7 @@ test("SEP-1865 capability negotiation: auto keeps 7 tools for text clients and a
   const textTools = successFrame(await textClient.request("tools/list")).result as {
     tools: Array<{ name: string }>;
   };
-  assert.equal(textTools.tools.length, 7);
+  assert.equal(textTools.tools.length, 6);
 
   // 2. SEP-1865 MCP Apps host (Antigravity 2.0 / Claude Desktop / Codex App): negotiates UI surface.
   const uiServer = createWikiWizMcpServer({ workspacePath: vault.dir }, { env: {} });
@@ -637,4 +637,64 @@ test("live ui://wikiwiz/workspace HTML bundle executes SEP-1865 handshake, mount
   deliverToGuest({ jsonrpc: "2.0", id: "td-1", method: "ui/resource-teardown", params: {} });
   assert.deepEqual(JSON.parse(JSON.stringify(hostReplies.get("td-1"))), {});
   assert.equal(rootEl.childNodes.length, 0, "teardown unmounts WikiWebShell cleanly");
+});
+
+test("app.copyText is blocked on wikiwiz_ui_query and validated on wikiwiz_ui_mutate (WOS-212)", async (t) => {
+  const vault = seedVault(t, { nodes: FIXTURE_NODES as never });
+  const server = createWikiWizMcpServer({ workspacePath: vault.dir, uiApps: "always" }, { env: {} });
+  t.after(async () => {
+    await server.close();
+  });
+  const client = connectClient(server);
+  t.after(async () => {
+    await client.close();
+  });
+
+  await client.request("initialize", { protocolVersion: "2025-03-26" });
+
+  // Read-only transport must refuse mutating `app.copyText`.
+  const queryDenied = successFrame(
+    await client.request("tools/call", {
+      name: WIKIWIZ_MCP_UI_QUERY_TOOL_NAME,
+      arguments: { id: "copy-q-1", method: "app.copyText", params: { text: "npm install -g wikiwiz" } },
+    }),
+  ).result as {
+    structuredContent: { response: { ok: boolean; error?: { code: string; message: string } } };
+  };
+  assert.equal(queryDenied.structuredContent.response.ok, false);
+  assert.equal(queryDenied.structuredContent.response.error?.code, "BAD_REQUEST");
+
+  // Mutating transport routes to `app.copyText` and enforces validation (empty text -> VALIDATION_ERROR)
+  // without touching the real OS clipboard.
+  const mutateEmpty = successFrame(
+    await client.request("tools/call", {
+      name: WIKIWIZ_MCP_UI_MUTATE_TOOL_NAME,
+      arguments: { id: "copy-m-1", method: "app.copyText", params: { text: "" } },
+    }),
+  ).result as {
+    structuredContent: { response: { ok: boolean; error?: { code: string; message: string } } };
+  };
+  assert.equal(mutateEmpty.structuredContent.response.ok, false);
+  assert.equal(mutateEmpty.structuredContent.response.error?.code, "VALIDATION_ERROR");
+
+  // Confirm the compiled MCP App bundle wires `app.copyText` onto hostAdapter.copyText.
+  const bundleText = fs.readFileSync(path.join(pkgRoot, "dist/mcp-app.js"), "utf8");
+  assert.equal(bundleText.includes("app.copyText"), true, "MCP App bundle must wire app.copyText");
+});
+
+test("MCP App wires explicit updateChannel='antigravity' and 120s update.apply timeout (WOS-209)", () => {
+  const mainSrc = fs.readFileSync(path.join(pkgRoot, "src/app/main.ts"), "utf8");
+  assert.match(mainSrc, /updateChannel:\s*"antigravity"/u);
+  assert.match(mainSrc, /UPDATE_APPLY_METHOD/u);
+  assert.match(mainSrc, /UPDATE_APPLY_RPC_TIMEOUT_MS/u);
+  assert.match(mainSrc, /timeoutMs/u);
+
+  const bundleText = fs.readFileSync(path.join(pkgRoot, "dist/mcp-app.js"), "utf8");
+  assert.equal(bundleText.includes('"antigravity"'), true, "bundle must pass updateChannel antigravity");
+  assert.equal(bundleText.includes("update.apply"), true, "bundle must special-case update.apply timeout");
+  assert.equal(
+    bundleText.includes("120_000") || bundleText.includes("120000") || bundleText.includes("12e4"),
+    true,
+    "bundle must embed 120_000ms timeout",
+  );
 });

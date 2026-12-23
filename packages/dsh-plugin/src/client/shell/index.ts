@@ -40,9 +40,28 @@ export interface WikiWebShellProps extends Omit<PortableWikiWebShellProps, "useL
 
 export function WikiWebShell(props: WikiWebShellProps): JSX.Element {
   const { layout: _layout, localeService, host, useLocale, ...rest } = props;
+  const rpcClient = rest.rpcClient;
   const mergedHost = useMemo<WikiWebShellHostAdapter | undefined>(() => {
+    const rpcCopyText =
+      typeof rpcClient?.call === "function"
+        ? async (text: string): Promise<boolean> => {
+            if (typeof text !== "string" || text.length === 0) {
+              return false;
+            }
+            try {
+              const res = await rpcClient.call("app.copyText", { text });
+              return Boolean(res?.copied);
+            } catch {
+              return false;
+            }
+          }
+        : undefined;
     if (localeService === undefined && host === undefined) {
-      return { surface: "full-page", updateChannel: "dsh" };
+      return {
+        surface: "full-page",
+        updateChannel: "dsh",
+        ...(rpcCopyText !== undefined ? { copyText: rpcCopyText } : {}),
+      };
     }
     const initialLocale = host?.locale ?? localeService?.getSnapshot?.().active;
     const subscribeLocale =
@@ -60,11 +79,12 @@ export function WikiWebShell(props: WikiWebShellProps): JSX.Element {
     return {
       surface: "full-page",
       updateChannel: "dsh",
+      ...(rpcCopyText !== undefined ? { copyText: rpcCopyText } : {}),
       ...host,
       ...(initialLocale !== undefined ? { locale: initialLocale } : {}),
       ...(subscribeLocale !== undefined ? { subscribeLocale } : {}),
     };
-  }, [host, localeService]);
+  }, [host, localeService, rpcClient]);
 
   return jsx(PortableWikiWebShell, {
     ...rest,

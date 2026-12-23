@@ -38,7 +38,10 @@ import type {
   ChangesListRecentResult,
   ChangesUndoParams,
   ChangesUndoResult,
-  WikiWizSprint15HostService,
+  ChangesUndoSweepFileOutcome,
+  ChangesUndoSweepParams,
+  ChangesUndoSweepResult,
+  WikiWizHostService,
 } from "../contracts.js";
 import { conflict, notFound, validationError } from "../errors.js";
 import {
@@ -514,13 +517,182 @@ export function lookupRecentChangeUndoneAtByProposalIds(
   return result;
 }
 
-/** Factory returning typed `changes.*` RPC handlers ready for `WOS-138` wiring in `service/index.ts`. */
+/**
+ * Reverses all non-undone `recent_changes` entries sharing `sweepRunId` in reverse chronological
+ * order using their durable `before_markdown` receipts (`D018` / `D019` / `D023`, `WOS-206`).
+ *
+ * Enforces stale-head safety: if a file's current disk contents diverge from the Sweep's written
+ * `after_markdown`, that entry is skipped with an error rather than clobbering newer edits.
+ */
+export function changesUndoSweep(
+  target: WorkspaceRuntime | string | undefined,
+  params: ChangesUndoSweepParams,
+  signal?: AbortSignal,
+  options: RecentChangesServiceOptions = {},
+): ChangesUndoSweepResult {
+  assertNotAborted(signal);
+  if (typeof params?.sweepRunId !== "string" || params.sweepRunId.trim().length === 0) {
+    throw validationError("changes.undoSweep requires a non-empty `sweepRunId`.");
+  }
+  const sweepRunId = params.sweepRunId.trim();
+  const requested = resolveRequestedWorkspacePath(target, params.workspacePath);
+  const location = resolveVaultLocation(requested, options);
+  const manifest = readVaultManifest(location.vaultRoot);
+  const stagingDbPath = resolveStagingDbPath(location.vaultRoot, manifest);
+
+  const store = openRecentChangesStore(stagingDbPath);
+  const outcomes: ChangesUndoSweepFileOutcome[] = [];
+  const restoredPaths: string[] = [];
+  let undoneCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+  let needsGitCommit = false;
+
+  try {
+    const queue = options.queue ?? getSharedBackgroundCommitQueue();
+    const changes = store.listChangesBySweepRunId(sweepRunId, { includeUndone: true });
+    const undoneAt = new Date().toISOString();
+
+    for (const change of changes) {
+      assertNotAborted(signal);
+      if (change.undoneAt !== null) {
+        outcomes.push({
+          changeId: change.changeId,
+          relativePath: change.relativePath,
+          nodeId: change.nodeId,
+          undone: false,
+          restoredFrom: "skipped",
+        });
+        skippedCount += 1;
+        continue;
+      }
+
+      try {
+        const writeTarget = resolveVaultWriteTarget(
+          location.vaultRoot,
+          manifest,
+          change.relativePath,
+        );
+        const currentDisk = readVaultMarkdown(writeTarget);
+        if (change.afterMarkdown !== null && currentDisk !== change.afterMarkdown) {
+          outcomes.push({
+            changeId: change.changeId,
+            relativePath: change.relativePath,
+            nodeId: change.nodeId,
+            undone: false,
+            restoredFrom: "skipped",
+            error:
+              "Current file contents differ from this Sweep's written state — skipped to avoid overwriting newer edits.",
+          });
+          failedCount += 1;
+          continue;
+        }
+
+        queue.cancelChange(location.vaultRoot, change.relativePath, change.changeId);
+        if (change.gitCommitSha !== null) {
+          needsGitCommit = true;
+        }
+
+        if (change.beforeMarkdown !== null) {
+          writeVaultMarkdown(writeTarget, change.beforeMarkdown);
+          if (readVaultMarkdown(writeTarget) !== change.beforeMarkdown) {
+            throw conflict("Restored Markdown verification failed.", {
+              changeId: change.changeId,
+              relativePath: writeTarget.relativePath,
+            });
+          }
+          store.markUndone(change.changeId, undoneAt);
+          outcomes.push({
+            changeId: change.changeId,
+            relativePath: change.relativePath,
+            nodeId: change.nodeId,
+            undone: true,
+            restoredFrom: "before-markdown",
+          });
+        } else {
+          deleteVaultMarkdown(writeTarget);
+          store.markUndone(change.changeId, undoneAt);
+          outcomes.push({
+            changeId: change.changeId,
+            relativePath: change.relativePath,
+            nodeId: change.nodeId,
+            undone: true,
+            restoredFrom: "deleted-new-file",
+          });
+        }
+        restoredPaths.push(writeTarget.relativePath);
+        undoneCount += 1;
+      } catch (error) {
+        outcomes.push({
+          changeId: change.changeId,
+          relativePath: change.relativePath,
+          nodeId: change.nodeId,
+          undone: false,
+          restoredFrom: "skipped",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        failedCount += 1;
+      }
+    }
+
+    if (undoneCount > 0) {
+      if (options.refreshRuntime !== undefined) {
+        options.refreshRuntime(location.vaultRoot);
+      } else if (
+        target !== undefined &&
+        typeof target === "object" &&
+        "prepare" in target &&
+        typeof target.prepare === "function"
+      ) {
+        target.prepare(signal);
+      }
+
+      const inRepoHistoryMode =
+        location.binding?.inRepoHistoryMode ??
+        readManifestExtendedFields(location.vaultRoot).storageConfig?.inRepoHistoryMode;
+      const shouldCommitRestore =
+        needsGitCommit &&
+        (location.mode === "managed-separate" || inRepoHistoryMode === "auto-background") &&
+        inspectGitCommitSafety(location.vaultRoot).safe;
+
+      if (shouldCommitRestore) {
+        try {
+          commitWikiChanges({
+            workspacePath: location.vaultRoot,
+            manifest,
+            paths: [...new Set(restoredPaths)],
+            includeExploratory: true,
+            message: `undo: restore sweep ${sweepRunId}`,
+            ...(options.author !== undefined ? { author: options.author } : {}),
+          });
+        } catch {
+          // Non-fatal: restored Markdown files are already safely written on disk.
+        }
+      }
+    }
+
+    return {
+      sweepRunId,
+      undoneCount,
+      skippedCount,
+      failedCount,
+      outcomes,
+    };
+  } finally {
+    store.close();
+  }
+}
+
+/** Alias for `changesUndoSweep` (`WOS-206`). */
+export const undoSweepRun = changesUndoSweep;
+
+/** Factory returning typed `changes.*` RPC handlers wired into `service/index.ts`. */
 export function createRecentChangesRpcHandlers(
   runtimeFor: (params: { readonly workspacePath?: string }) => WorkspaceRuntime,
   options: RecentChangesServiceOptions = {},
 ): Pick<
-  WikiWizSprint15HostService,
-  "changes.listRecent" | "changes.undo" | "changes.askNextTime"
+  WikiWizHostService,
+  "changes.listRecent" | "changes.undo" | "changes.askNextTime" | "changes.undoSweep"
 > {
   return {
     "changes.listRecent": (params, context) =>
@@ -529,5 +701,7 @@ export function createRecentChangesRpcHandlers(
       changesUndo(runtimeFor(params), params, context.signal, options),
     "changes.askNextTime": (params, context) =>
       changesAskNextTime(runtimeFor(params), params, context.signal, options),
+    "changes.undoSweep": (params, context) =>
+      changesUndoSweep(runtimeFor(params), params, context.signal, options),
   };
 }

@@ -181,13 +181,12 @@ test("ping, tools/list, prompts/list, and resources discovery answer in locked s
   assert.deepEqual(
     tools.tools.map((tool) => tool.name),
     [
-      "context_compile",
+      "wikiwiz_search",
       "node_read",
       "graph_impact",
-      "proposals_submit",
-      "wikiwiz_search",
       "wikiwiz_check",
       "wikiwiz_capture",
+      "proposals_submit",
     ],
   );
   for (const tool of tools.tools) {
@@ -263,7 +262,7 @@ test("resources/read resolves wiki://home and wiki://node/<id> from canonical tr
   const node = successFrame(
     await client.request("resources/read", { uri: "wiki://node/D001-mcp" }),
   ).result as { contents: Array<{ text: string }> };
-  assert.equal(node.contents[0]?.text.includes("id: D001-mcp"), true);
+  assert.equal(node.contents[0]?.text.startsWith("---"), false, "no duplicated YAML frontmatter");
   assert.equal(node.contents[0]?.text.includes("MCP transport decision"), true);
 
   // An unknown URI and an unknown node id are both `-32602` (JSON-RPC has no "not found" code).

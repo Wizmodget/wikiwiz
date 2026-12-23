@@ -251,4 +251,49 @@ describe("wikiwiz update CLI command & passive TTY notice (WOS-112)", () => {
 
     assert.equal(fetchCalls, 0);
   });
+
+  it("supports wikiwiz update --apply with provenance-aware success and failure exit codes (WOS-209)", async (t) => {
+    const homeDir = makeTempHome(t);
+
+    const helpBuf = createBuffers(homeDir);
+    assert.equal(await runUpdateCommand(["--help"], helpBuf.io), 0);
+    assert.match(helpBuf.stdoutText(), /--apply/u);
+    assert.match(helpBuf.stdoutText(), /4 hours/u);
+
+    // Success path (JSON & human)
+    const okJsonBuf = createBuffers(homeDir);
+    const okExit = await runUpdateCommand(["--apply", "--json"], okJsonBuf.io, {
+      homeDir,
+      env: {},
+      currentVersion: "1.0.0",
+      entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+      accessSync: () => undefined,
+      whichNpm: () => "/usr/local/bin/npm",
+      execFileImpl: async () => ({ stdout: "", stderr: "" }),
+    });
+    assert.equal(okExit, 0);
+    const appliedJson = JSON.parse(okJsonBuf.stdoutText()) as {
+      applied: boolean;
+      installProvenance: string;
+      restartRequired: boolean;
+    };
+    assert.equal(appliedJson.applied, true);
+    assert.equal(appliedJson.installProvenance, "npm-global");
+    assert.equal(appliedJson.restartRequired, true);
+
+    // Unsupported provenance exits 1 with manual command
+    const failBuf = createBuffers(homeDir);
+    const failExit = await runUpdateCommand(["--apply"], failBuf.io, {
+      homeDir,
+      env: {},
+      currentVersion: "1.0.0",
+      entryPath: "/tmp/.npm/_npx/12345/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+    });
+    assert.equal(failExit, 1);
+    assert.match(failBuf.stdoutText(), /npm install -g wikiwiz/u);
+  });
 });

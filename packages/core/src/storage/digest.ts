@@ -53,6 +53,7 @@ export interface GeneratedNodeDigest {
   readonly l0Tokens: number;
   readonly l1Tokens: number;
   readonly l2Tokens: number;
+  readonly sectionHeadings: readonly string[];
 }
 
 /** Collapses internal whitespace so one-line artifacts stay single-line and deterministic. */
@@ -115,6 +116,51 @@ function renderL1EdgeLines(node: WikiNode): readonly string[] {
     }
   }
   return lines;
+}
+
+/**
+ * Extracts top-level `##` ATX headings from a Markdown body (skipping fenced code blocks).
+ * Returned titles are normalized, trimmed, and deduplicated case-insensitively in order.
+ */
+export function extractSectionHeadings(body: string): readonly string[] {
+  const headings: string[] = [];
+  const seen = new Set<string>();
+  let fenceChar: string | null = null;
+  let fenceLength = 0;
+
+  for (const rawLine of body.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/u.exec(trimmed);
+    if (fenceMatch !== null) {
+      const marker = fenceMatch[1]!;
+      if (fenceChar === null) {
+        fenceChar = marker[0]!;
+        fenceLength = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLength) {
+        fenceChar = null;
+        fenceLength = 0;
+      }
+      continue;
+    }
+    if (fenceChar !== null) {
+      continue;
+    }
+    const headingMatch = /^##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/u.exec(trimmed);
+    if (headingMatch === null) {
+      continue;
+    }
+    const title = normalizeInlineText(headingMatch[1]!);
+    if (title.length === 0) {
+      continue;
+    }
+    const key = title.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    headings.push(title);
+  }
+  return headings;
 }
 
 /** Splits a Markdown body into trimmed paragraphs on blank-line boundaries. */
@@ -181,6 +227,7 @@ function fitHeaderLinesForSummary(
   typeLine: string,
   invariantEntries: readonly string[],
   edgeLines: readonly string[],
+  sectionHeadings: readonly string[],
   maxHeadTokens: number,
 ): readonly string[] {
   const coreLines: string[] = [nodeLine, titleLine, typeLine];
@@ -256,6 +303,19 @@ function fitHeaderLinesForSummary(
     }
   }
 
+  if (sectionHeadings.length > 0) {
+    const fittedSections = fitDelimitedLine(
+      coreLines,
+      "sections",
+      sectionHeadings.map((heading) => `## ${heading}`),
+      " | ",
+      maxHeadTokens,
+    );
+    if (fittedSections.line !== null) {
+      coreLines.push(fittedSections.line);
+    }
+  }
+
   return coreLines;
 }
 
@@ -308,6 +368,11 @@ export function generateL1Digest(node: WikiNode): string {
     fullHeaderLines.push("links:", ...edgeLines);
   }
 
+  const sectionHeadings = extractSectionHeadings(node.body);
+  if (sectionHeadings.length > 0) {
+    fullHeaderLines.push(`sections: ${sectionHeadings.map((heading) => `## ${heading}`).join(" | ")}`);
+  }
+
   const paragraphs = splitBodyParagraphs(node.body);
   if (paragraphs.length === 0) {
     return truncateToTokenBudget(fullHeaderLines.join("\n"), L1_TOKEN_LIMIT);
@@ -328,6 +393,7 @@ export function generateL1Digest(node: WikiNode): string {
           typeLine,
           invariantEntries,
           edgeLines,
+          sectionHeadings,
           maxHeadTokens,
         );
 
@@ -370,12 +436,14 @@ export function generateL1Digest(node: WikiNode): string {
 export function generateNodeDigest(node: WikiNode): GeneratedNodeDigest {
   const l0Signature = generateL0Signature(node);
   const l1Digest = generateL1Digest(node);
+  const sectionHeadings = extractSectionHeadings(node.body);
   return {
     l0Signature,
     l1Digest,
     l0Tokens: estimateTokens(l0Signature),
     l1Tokens: estimateTokens(l1Digest),
     l2Tokens: estimateTokens(node.rawMarkdown),
+    sectionHeadings,
   };
 }
 
@@ -398,5 +466,8 @@ export function createNodeDigestRecord(
     l2Tokens: generated.l2Tokens,
     generator: DETERMINISTIC_DIGEST_GENERATOR,
     createdAt,
+    ...(generated.sectionHeadings.length > 0
+      ? { sectionHeadings: generated.sectionHeadings }
+      : {}),
   };
 }

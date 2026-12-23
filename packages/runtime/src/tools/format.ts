@@ -1,5 +1,5 @@
 /**
- * Pruner-safe rendering helpers for the seven model-facing WikiWiz tools (`D007`, `D013`).
+ * Pruner-safe rendering helpers for the six model-facing WikiWiz tools (`D007`, `D013`, `WOS-203`).
  *
  * Every mainstream harness prunes oversized tool results before the next model turn (a 8,192-char
  * threshold is the widest common default — `landmine-dsh-web-presets-and-tool-result-pruner`).

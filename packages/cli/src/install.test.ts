@@ -24,6 +24,8 @@ import { fileURLToPath } from "node:url";
 import { CANONICAL_WIKIWIZ_SKILL_MD } from "@wikiwiz/runtime";
 
 import {
+  WIKIWIZ_SWEEP_HANDOFF_SKILL_MD,
+  WIKIWIZ_SWEEPER_AGENT_MD,
   detectEphemeralCliEntry,
   detectIncompatibleNodeBinary,
   isWikiwizEntry,
@@ -1327,5 +1329,17 @@ describe("WOS-173: hook-ownership detection independent of checkout directory na
     assert.equal(kiroDoc.hooks.length, 4, "expected 1 user hook + 3 WikiWiz hooks (PreToolUse, PostToolUse, AgentStop)");
     assert.deepEqual(kiroDoc.hooks[0], userKiroHook);
     assert.equal(kiroDoc.hooks.slice(1).every((entry) => isWikiwizEntry(entry)), true);
+  });
+
+  it("WOS-206: bundled wikiwiz-sweeper agent and /wikiwiz-sweep skill cover Sweep Journal, explicit-vs-ambient signal rule, and Tripwire fence", () => {
+    for (const template of [WIKIWIZ_SWEEPER_AGENT_MD, WIKIWIZ_SWEEP_HANDOFF_SKILL_MD]) {
+      assert.match(template, /Sweep Journal/u);
+      assert.match(template, /dismissed/iu);
+      assert.match(template, /decision-hint/u);
+      assert.match(template, /landmine-trap/u);
+      assert.match(template, /count >= 2/u);
+      assert.match(template, /D019/u);
+      assert.match(template, /ratified-decision/u);
+    }
   });
 });

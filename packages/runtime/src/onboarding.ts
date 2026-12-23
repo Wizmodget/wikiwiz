@@ -129,6 +129,8 @@ export interface OnboardingScanResult {
   readonly recommendedMode: OnboardingRunMode;
   /** Subdirectories inspected during brownfield discovery (`D022`). */
   readonly scannedDirectories: readonly string[];
+  /** Top 5 active Git-churn directories (offline `git log --name-only -n 100`, fail-open `[]`, `WOS-208`). */
+  readonly topChurnDirectories: readonly string[];
 }
 
 export interface ScanProjectForOnboardingOptions {
@@ -640,7 +642,120 @@ function discoverPackageReadmeSources(scanRoot: string): readonly DiscoveredSour
   return found;
 }
 
-/** Discovered candidates in prompt priority order: orientation, manifests, package READMEs, docs/ADR/RFC/architecture(/wiki). */
+/** Maximum `.cursor/rules/**` files discovered per onboarding scan (`WOS-208`). */
+export const ONBOARDING_MAX_CURSOR_RULE_FILES = 8;
+
+/** Maximum active Git-churn directories surfaced in scanner output (`WOS-208`). */
+export const ONBOARDING_MAX_CHURN_DIRECTORIES = 5;
+
+/**
+ * Reads top `limit` active Git-churn directories from recent history (`git log --name-only -n 100`).
+ * Strictly offline and fail-open (`[]` on non-Git folders or errors).
+ */
+export function readTopGitChurnDirectories(
+  workspacePath: string,
+  limit: number = ONBOARDING_MAX_CHURN_DIRECTORIES,
+): readonly string[] {
+  if (!isOnboardingGitRepository(workspacePath)) {
+    return [];
+  }
+  const requested =
+    Number.isFinite(limit) && limit > 0
+      ? Math.min(Math.trunc(limit), ONBOARDING_MAX_CHURN_DIRECTORIES)
+      : ONBOARDING_MAX_CHURN_DIRECTORIES;
+  try {
+    const stdout = execFileSync(
+      "git",
+      ["-C", workspacePath, "log", "--name-only", "-n", "100", "--no-color", "--format="],
+      {
+        encoding: "utf8",
+        timeout: ONBOARDING_GIT_LOG_TIMEOUT_MS,
+        maxBuffer: 512 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      },
+    );
+    const counts = new Map<string, number>();
+    for (const rawLine of stdout.split(/\r?\n/u)) {
+      const normalized = rawLine.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
+      if (normalized.length === 0 || isOnboardingSecretOrExcludedPath(normalized)) {
+        continue;
+      }
+      const segments = normalized.split("/").filter((part) => part.length > 0);
+      if (segments.length <= 1) {
+        continue;
+      }
+      // Group by top 2 segments when nested (`packages/runtime`), otherwise top segment (`src`).
+      const dirKey = segments.length >= 3 ? `${segments[0]}/${segments[1]}` : segments[0]!;
+      counts.set(dirKey, (counts.get(dirKey) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .slice(0, requested)
+      .map(([dir]) => dir);
+  } catch {
+    return [];
+  }
+}
+
+/** Discovers `.cursor/rules/**` (`.mdc`/`.md`) and `.github/copilot-instructions.md` (`WOS-208`). */
+function discoverHarnessRuleSources(scanRoot: string): readonly DiscoveredSource[] {
+  const found: DiscoveredSource[] = [];
+
+  const copilotPath = ".github/copilot-instructions.md";
+  if (!isOnboardingSecretOrExcludedPath(copilotPath)) {
+    try {
+      if (fs.statSync(path.join(scanRoot, ".github", "copilot-instructions.md")).isFile()) {
+        found.push({ relativePath: copilotPath, kind: "agent-guide" });
+      }
+    } catch {
+      // Absent.
+    }
+  }
+
+  const queue: { readonly relativeDir: string; readonly depth: number }[] = [
+    { relativeDir: ".cursor/rules", depth: 0 },
+  ];
+  let cursorRuleCount = 0;
+  while (queue.length > 0 && cursorRuleCount < ONBOARDING_MAX_CURSOR_RULE_FILES) {
+    const current = queue.shift();
+    if (current === undefined) {
+      break;
+    }
+    const absoluteDir = path.join(scanRoot, ...current.relativeDir.split("/"));
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(absoluteDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const sorted = [...entries].sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of sorted) {
+      if (cursorRuleCount >= ONBOARDING_MAX_CURSOR_RULE_FILES) {
+        break;
+      }
+      const relativePath = `${current.relativeDir}/${entry.name}`;
+      if (isOnboardingSecretOrExcludedPath(relativePath)) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (current.depth < 2) {
+          queue.push({ relativeDir: relativePath, depth: current.depth + 1 });
+        }
+        continue;
+      }
+      if (!entry.isFile() || !/\.(?:mdc|md)$/iu.test(entry.name)) {
+        continue;
+      }
+      cursorRuleCount += 1;
+      found.push({ relativePath, kind: "agent-guide" });
+    }
+  }
+
+  return found;
+}
+
+/** Discovered candidates in prompt priority order: orientation, harness rules, manifests, package READMEs, docs/ADR/RFC/architecture(/wiki). */
 function discoverOnboardingCandidates(
   scanRoot: string,
   includePreexistingWiki: boolean,
@@ -660,6 +775,9 @@ function discoverOnboardingCandidates(
   };
 
   for (const source of discoverOrientationSources(scanRoot)) {
+    push(source);
+  }
+  for (const source of discoverHarnessRuleSources(scanRoot)) {
     push(source);
   }
   for (const source of discoverManifestSources(scanRoot)) {
@@ -837,6 +955,9 @@ export function scanProjectForOnboarding(
   const recentCommitSubjects = gitAvailable
     ? readRecentCommitSubjects(scanRoot, ONBOARDING_MAX_RECENT_COMMITS)
     : [];
+  const topChurnDirectories = gitAvailable
+    ? readTopGitChurnDirectories(scanRoot, ONBOARDING_MAX_CHURN_DIRECTORIES)
+    : [];
   const hasExistingProjectSignals =
     sources.length > 0 ||
     recentCommitSubjects.length > 0 ||
@@ -855,6 +976,7 @@ export function scanProjectForOnboarding(
     hasExistingProjectSignals,
     recommendedMode,
     scannedDirectories: discovery.scannedDirectories,
+    topChurnDirectories,
   };
 }
 

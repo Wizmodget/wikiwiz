@@ -20,7 +20,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-import { SQLITE_SCHEMA_VERSION, getSidecarBootstrapSql } from "../contracts/ddl.js";
+import {
+  RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL,
+  SQLITE_SCHEMA_VERSION,
+  getSidecarBootstrapSql,
+} from "../contracts/ddl.js";
 import type { SidecarName } from "../contracts/storage.js";
 
 /** Minimum Node.js version that ships built-in `node:sqlite` (`DatabaseSync`) with FTS5 enabled. */
@@ -481,6 +485,12 @@ export function isSidecarSchemaIntact(database: DatabaseSync, sidecar: SidecarNa
 }
 
 function applyBootstrap(database: DatabaseSync, sidecar: SidecarName): void {
+  if (sidecar === "staging.sqlite") {
+    const existingColumns = listColumns(database, "recent_changes");
+    if (existingColumns.length > 0 && !existingColumns.includes("sweep_run_id")) {
+      database.exec(RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL);
+    }
+  }
   database.exec(getSidecarBootstrapSql(sidecar));
 }
 

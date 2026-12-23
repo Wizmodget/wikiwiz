@@ -42,19 +42,19 @@ This `.vsix` extension provides the native editor UI (`VS Code Extension (.vsix)
 
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| **VS Code (Copilot Agent Mode)** (`vscode`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
-| **Google Antigravity 2.0** (`antigravity`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
+| **VS Code (Copilot Agent Mode)** (`vscode`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
+| **Google Antigravity 2.0** (`antigravity`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
 | **DeepSeek Harness (DSH)** (`dsh`) | In-process | Native Hook | Native Hook | Native Hook | Native Adapter | Native UI |
 
 ### Headless (MCP + Hooks, no built-in UI)
 
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Claude Code (CLI)** (`claude-code`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Codex (CLI & Desktop)** (`codex`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Grok Build Desktop (formerly Cursor)** (`cursor`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Grok Build CLI** (`grok-build`) | 7 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
-| **AWS Kiro** (`kiro`) | 7 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
+| **Claude Code (CLI)** (`claude-code`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Codex (CLI & Desktop)** (`codex`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Grok Build Desktop (formerly Cursor)** (`cursor`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Grok Build CLI** (`grok-build`) | 6 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
+| **AWS Kiro** (`kiro`) | 6 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
 
 ## Privacy & Offline Guarantee (`D014`)
 
@@ -64,7 +64,7 @@ This `.vsix` extension provides the native editor UI (`VS Code Extension (.vsix)
   zero outbound network calls, zero silent telemetry pings, and zero `postinstall` beacons.
 - **Privacy-respecting passive update checks (opt-out, `D014` §1a):** The WikiWiz human UI checks
   public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) from the local
-  extension host at most once every 24 hours (`~/.wikiwiz/update-check.json`) with zero user IDs,
+  extension host at most once every 4 hours (`~/.wikiwiz/update-check.json`) with zero user IDs,
   version parameters, or workspace data. Disable anytime in **Settings → Updates**
   or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
 - **Zero data collection:** WikiWiz never collects PII, IP addresses, repository names, file paths,

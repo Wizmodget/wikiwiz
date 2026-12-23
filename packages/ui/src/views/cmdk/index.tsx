@@ -39,6 +39,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { copyTextToClipboard, type HostCopyTextFn } from "../../design-system/clipboard.js";
 import {
   cleanDisplayTitle,
   describeCertification,
@@ -109,6 +110,10 @@ export interface CmdkPaletteComponentProps extends CmdkPaletteProps {
   readonly onHandoffAction?: (
     handoff: AiChatHandoffPayload,
   ) => void | AiHandoffActionResult | Promise<AiHandoffActionResult | void>;
+  /** Optional host-native or host-RPC clipboard bridge (`WOS-212`). */
+  readonly copyText?: HostCopyTextFn;
+  /** Prefer `copyText` ahead of browser Clipboard APIs (e.g. VS Code Webviews). */
+  readonly preferHostCopyFirst?: boolean;
 }
 
 interface PaletteRow {
@@ -336,25 +341,6 @@ function renderHighlightedSnippet(snippet: string, rawQuery: string) {
 
 type HandoffStatus = "idle" | "sending" | "sent" | "copied";
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    const clipboard = (
-      globalThis as {
-        readonly navigator?: {
-          readonly clipboard?: { readonly writeText?: (value: string) => Promise<void> };
-        };
-      }
-    ).navigator?.clipboard;
-    if (clipboard && typeof clipboard.writeText === "function") {
-      await Promise.resolve(clipboard.writeText(text));
-      return true;
-    }
-  } catch {
-    // Ignore clipboard rejection in headless / restricted environments.
-  }
-  return false;
-}
-
 export function CmdkPalette({
   open,
   onClose,
@@ -368,6 +354,8 @@ export function CmdkPalette({
   onSelectDocument,
   onJumpToWorkspace,
   onHandoffAction,
+  copyText,
+  preferHostCopyFirst,
   onSwitchCanvasMode,
   onCreateScratchNote,
   onRunHarvesterNow,
@@ -426,21 +414,26 @@ export function CmdkPalette({
   const triggerHandoff = useCallback(
     async (payload: AiChatHandoffPayload) => {
       setHandoffStatus("sending");
+      const copyFallbackPrompt = async (promptToCopy: string): Promise<void> => {
+        const copied = await copyTextToClipboard(promptToCopy, {
+          hostCopyText: copyText,
+          preferHostFirst: preferHostCopyFirst,
+        });
+        setHandoffStatus(copied ? "copied" : "idle");
+      };
       try {
         if (typeof onHandoffAction === "function") {
           const outcome = await Promise.resolve(onHandoffAction(payload));
           if (outcome && typeof outcome === "object") {
             if (outcome.mode === "clipboard-fallback") {
-              await copyTextToClipboard(outcome.copyablePrompt ?? payload.prompt);
-              setHandoffStatus("copied");
+              await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
               return;
             }
             if (outcome.dispatched) {
               setHandoffStatus("sent");
               return;
             }
-            await copyTextToClipboard(outcome.copyablePrompt ?? payload.prompt);
-            setHandoffStatus("copied");
+            await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
             return;
           }
           setHandoffStatus("sent");
@@ -458,25 +451,22 @@ export function CmdkPalette({
             ...(payload.citedNodeIds !== undefined ? { citedNodeIds: payload.citedNodeIds } : {}),
           });
           if (outcome.mode === "clipboard-fallback") {
-            await copyTextToClipboard(outcome.copyablePrompt ?? payload.prompt);
-            setHandoffStatus("copied");
+            await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
             return;
           }
           if (outcome.dispatched) {
             setHandoffStatus("sent");
             return;
           }
-          await copyTextToClipboard(outcome.copyablePrompt ?? payload.prompt);
-          setHandoffStatus("copied");
+          await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
           return;
         }
       } catch {
         // Fall through cleanly to clipboard copy so the user never hits a dead error state.
       }
-      await copyTextToClipboard(payload.prompt);
-      setHandoffStatus("copied");
+      await copyFallbackPrompt(payload.prompt);
     },
-    [onHandoffAction, rpc],
+    [copyText, onHandoffAction, preferHostCopyFirst, rpc],
   );
 
   // Seed query/mode from the shell whenever the palette becomes visible or the shell

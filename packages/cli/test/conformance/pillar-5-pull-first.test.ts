@@ -44,7 +44,7 @@ import {
 const REPO_ROOT = fileURLToPath(new URL("../../../../../", import.meta.url));
 const DSH_SKILL_PATH = path.join(REPO_ROOT, "packages", "dsh-plugin", "skills", "wikiwiz", "SKILL.md");
 
-/** The seven model-facing pull-first tools (`D015`). */
+/** The six model-facing pull-first tools (`D015`, `WOS-203`). */
 const PULL_FIRST_TOOLS = [
   "wikiwiz_search",
   "node_read",
@@ -52,7 +52,6 @@ const PULL_FIRST_TOOLS = [
   "wikiwiz_capture",
   "proposals_submit",
   "graph_impact",
-  "context_compile",
 ] as const;
 
 /** Unique token that exists only in the uncommitted overlay copy of the fixture doc. */
@@ -141,11 +140,11 @@ describe("Pillar 5 — canonical skill and pull-first tooling", () => {
     const nonVaultDir = makeNonVaultDir(t);
 
     const tools = runMcpToolsList(nonVaultDir, isolatedEnv(fixture));
-    assert.equal(tools.length, 7, `MCP must advertise exactly 7 tools; got ${JSON.stringify(tools)}`);
+    assert.equal(tools.length, 6, `MCP must advertise exactly 6 tools; got ${JSON.stringify(tools)}`);
     assert.deepEqual(
       [...tools].sort(),
       [...PULL_FIRST_TOOLS].sort(),
-      `MCP must advertise the seven pull-first tools; got ${JSON.stringify(tools)}`,
+      `MCP must advertise the six pull-first tools; got ${JSON.stringify(tools)}`,
     );
   });
 

@@ -321,9 +321,11 @@ CREATE TABLE IF NOT EXISTS recent_changes (
   node_title TEXT,
   user_directed_quote TEXT,
   transcript_verified INTEGER CHECK (transcript_verified IS NULL OR transcript_verified IN (0, 1)),
-  proposal_id TEXT
+  proposal_id TEXT,
+  sweep_run_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_recent_changes_created ON recent_changes (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recent_changes_node ON recent_changes (node_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recent_changes_active ON recent_changes (created_at DESC) WHERE undone_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_recent_changes_sweep_run_id ON recent_changes (sweep_run_id, created_at DESC);

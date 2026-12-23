@@ -32,7 +32,7 @@ Verify your installation and inspect the live capability matrix offline:
 wikiwiz doctor
 wikiwiz distill --harness all   # Offline deterministic transcript distillation (0 API keys)
 wikiwiz sync                    # Isolated-index wiki/-only Git commit
-wikiwiz update --check          # Manual zero-identifier release check
+wikiwiz update [--check | --apply] # Check for updates or upgrade a global install
 ```
 
 ## Support Tiers & Capability Matrix (`D016`)
@@ -43,19 +43,19 @@ Matches the exact classifications emitted by `wikiwiz doctor` (`Native Hook` vs.
 
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Google Antigravity 2.0** (`antigravity`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
+| **Google Antigravity 2.0** (`antigravity`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
 | **DSH** (`wikiwiz-dsh-plugin`) | In-process | Native Hook | Native Hook | Native Hook | Native Adapter | Native UI |
-| **VS Code (Copilot Agent Mode)** (`vscode`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
+| **VS Code (Copilot Agent Mode)** (`vscode`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
 
 ### Headless (MCP + Hooks, no built-in UI)
 
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Claude Code (CLI)** (`claude-code`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Codex (CLI & Desktop)** (`codex`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Grok Build Desktop (formerly Cursor)** (`cursor`) | 7 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Grok Build CLI** (`grok-build`) | 7 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
-| **AWS Kiro** (`kiro`) | 7 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
+| **Claude Code (CLI)** (`claude-code`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Codex (CLI & Desktop)** (`codex`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Grok Build Desktop (formerly Cursor)** (`cursor`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Grok Build CLI** (`grok-build`) | 6 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
+| **AWS Kiro** (`kiro`) | 6 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |
 
 > **Unsupported & deprecated:** Claude Desktop, `claude.ai`, and ChatGPT web/app are unsupported in `v1.0.x`. Legacy CLI targets `windsurf` (**Devin**, formerly Windsurf) and `cline` (**Replit / Cline**, formerly Cline) remain installable with a deprecation warning for backwards compatibility only.
 
@@ -63,7 +63,7 @@ Matches the exact classifications emitted by `wikiwiz doctor` (`Native Hook` vs.
 
 - **`wikiwiz mcp` and `wikiwiz hook` make zero outbound network calls.**
 - **Zero runtime npm dependencies and zero `postinstall` scripts/beacons.**
-- **Privacy-respecting passive update checks (opt-out, `D014` §1a).** Interactive TTY invocations of `wikiwiz doctor`, `wikiwiz install`, and `wikiwiz update` (and the WikiWiz UI) check public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) at most once every 24 hours (`~/.wikiwiz/update-check.json`) with zero user IDs, version parameters, or workspace data. Automatic checks skip in `--json`/non-TTY mode and can be disabled anytime in **Settings → Updates** or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
+- **Privacy-respecting passive update checks (opt-out, `D014` §1a).** Interactive TTY invocations of `wikiwiz doctor`, `wikiwiz install`, and `wikiwiz update` (and the WikiWiz UI) check public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) at most once every 4 hours (`~/.wikiwiz/update-check.json`) with zero user IDs, version parameters, or workspace data. Automatic checks skip in `--json`/non-TTY mode and can be disabled anytime in **Settings → Updates** or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
 - **Zero collection of PII, IP addresses, repository names, file paths, or source code.**
 - **`.wikiwiz/telemetry.sqlite` stays strictly local and gitignored on your disk** — never sent off-machine.
 - Full policy: [`PRIVACY.md`](https://github.com/Wizmodget/wikiwiz/blob/main/PRIVACY.md).

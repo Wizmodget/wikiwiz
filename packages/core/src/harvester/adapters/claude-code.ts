@@ -17,11 +17,14 @@ import type {
   SessionTranscriptAdapter,
   TranscriptHarnessId,
 } from "../../contracts/index.js";
-import type { AdapterTurn, JsonRecord } from "./common.js";
+import type { AdapterTurn, JsonRecord, ToolExecutionEvent } from "./common.js";
 import {
   buildIncrementalSlice,
+  extractCommandFromToolArgs,
+  extractToolTransitionReceipts,
   trimExcerpt,
   extractTouchedPathsFromValues,
+  isEditToolName,
   isoOr,
   listDirectoryEntries,
   readJsonlFile,
@@ -89,6 +92,7 @@ interface DecodedClaudeCode {
   readonly turns: AdapterTurn[];
   readonly title: string | null;
   readonly toolErrorTexts: string[];
+  readonly toolExecutionEvents: ToolExecutionEvent[];
 }
 
 /** Decodes Claude Code rows into canonical turns (`seq` = JSONL line index). */
@@ -98,6 +102,11 @@ export function decodeClaudeCodeRows(
 ): DecodedClaudeCode {
   const turns: AdapterTurn[] = [];
   const toolErrorTexts: string[] = [];
+  const toolExecutionEvents: ToolExecutionEvent[] = [];
+  const toolUseById = new Map<
+    string,
+    { readonly toolName: string; readonly command?: string; readonly targetPath?: string }
+  >();
   let title: string | null = null;
   const fallbackIso = new Date(0).toISOString();
 
@@ -120,13 +129,50 @@ export function decodeClaudeCodeRows(
 
     const toolUseBlocks = blocks.filter((block) => block["type"] === "tool_use");
     const toolResultBlocks = blocks.filter((block) => block["type"] === "tool_result");
-    for (const block of toolResultBlocks) {
-      if (block["is_error"] === true) {
-        const errorText = typeof block["content"] === "string" ? block["content"] : "";
-        if (errorText.length > 0) {
-          toolErrorTexts.push(trimExcerpt(errorText));
-        }
+    for (const block of toolUseBlocks) {
+      const id = stringValue(block["id"]);
+      const toolName = stringValue(block["name"]);
+      if (id !== null && toolName !== null) {
+        const input = block["input"];
+        const command = extractCommandFromToolArgs(input);
+        const touched = extractTouchedPathsFromValues([input], workspaceRoot, 1);
+        toolUseById.set(id, {
+          toolName,
+          ...(command !== undefined ? { command } : {}),
+          ...(touched[0] !== undefined ? { targetPath: touched[0] } : {}),
+        });
       }
+    }
+    for (const block of toolResultBlocks) {
+      const useId = stringValue(block["tool_use_id"]);
+      const useMeta = useId !== null ? toolUseById.get(useId) : undefined;
+      const toolName = useMeta?.toolName ?? "tool";
+      const resultText =
+        typeof block["content"] === "string"
+          ? block["content"]
+          : Array.isArray(block["content"])
+            ? (block["content"] as readonly unknown[])
+                .map((part) =>
+                  typeof part === "object" && part !== null && typeof (part as JsonRecord)["text"] === "string"
+                    ? ((part as JsonRecord)["text"] as string)
+                    : "",
+                )
+                .filter((line) => line.length > 0)
+                .join("\n")
+            : "";
+      const isError = block["is_error"] === true;
+      if (isError && resultText.length > 0) {
+        toolErrorTexts.push(trimExcerpt(resultText));
+      }
+      toolExecutionEvents.push({
+        seq: index,
+        toolName,
+        ...(useMeta?.command !== undefined ? { command: useMeta.command } : {}),
+        ...(useMeta?.targetPath !== undefined ? { targetPath: useMeta.targetPath } : {}),
+        status: isError ? "fail" : "pass",
+        outputText: resultText,
+        ...(isEditToolName(toolName) ? { isEdit: true } : {}),
+      });
     }
 
     if (role === "user" && toolResultBlocks.length === 0) {
@@ -172,7 +218,7 @@ export function decodeClaudeCodeRows(
       });
     }
   }
-  return { turns, title, toolErrorTexts };
+  return { turns, title, toolErrorTexts, toolExecutionEvents };
 }
 
 /** Locked-contract adapter over `~/.claude/projects/**` transcripts. */
@@ -271,6 +317,11 @@ export class ClaudeCodeTranscriptAdapter implements SessionTranscriptAdapter {
     }
     const rows = await readJsonlFile(artifact.artifactPath);
     const decoded = decodeClaudeCodeRows(rows, artifact.workspaceRoot);
+    const toolTransitionReceipts = extractToolTransitionReceipts(decoded.toolExecutionEvents, {
+      harnessId: this.harnessId,
+      sessionId: artifact.sessionId,
+      afterSeq,
+    });
     return buildIncrementalSlice({
       harnessId: this.harnessId,
       sessionId: artifact.sessionId,
@@ -280,6 +331,7 @@ export class ClaudeCodeTranscriptAdapter implements SessionTranscriptAdapter {
       turns: decoded.turns,
       toolErrorTexts: decoded.toolErrorTexts,
       decodedWatermarkSeq: rows.length - 1,
+      toolTransitionReceipts,
     });
   }
 }

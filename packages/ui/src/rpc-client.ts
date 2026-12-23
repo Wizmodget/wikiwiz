@@ -41,6 +41,8 @@ import type {
   AiUpdateGlobalSettingsResult,
   AppCheckUpdateParams,
   AppCheckUpdateResult,
+  AppCopyTextParams,
+  AppCopyTextResult,
   ApprovalsGetSettingsParams,
   ApprovalsGetSettingsResult,
   ApprovalsUpdateSettingsParams,
@@ -55,6 +57,8 @@ import type {
   ChangesListRecentResult,
   ChangesUndoParams,
   ChangesUndoResult,
+  ChangesUndoSweepParams,
+  ChangesUndoSweepResult,
   ContextCompileRpcParams,
   ContextCompileRpcResult,
   GraphImpactParams,
@@ -96,6 +100,8 @@ import type {
   StorageSyncNowResult,
   TelemetryCatchUpParams,
   TelemetryCatchUpResult,
+  UpdateApplyParams,
+  UpdateApplyResult,
   WikiWizRpcErrorPayload,
   WikiWizRpcMethod,
   WikiWizRpcMethodMap,
@@ -127,6 +133,7 @@ import {
   type CreatePostMessageRpcClientOptions,
   DEFAULT_POST_MESSAGE_RPC_TIMEOUT_MS,
   DEFAULT_WIKIWIZ_FETCH_RPC_ENDPOINT,
+  UPDATE_APPLY_RPC_TIMEOUT_MS,
   type WikiWizPostMessageBridge,
   type WikiWizRpcCallOptions,
   type WikiWizRpcClient,
@@ -356,11 +363,38 @@ function createClientFromSender(
     ) {
       return call("app.checkUpdate", params, callOptions);
     },
+    applyUpdate(
+      params: UpdateApplyParams = {},
+      callOptions,
+    ) {
+      const requestedTimeout = (callOptions as { readonly timeoutMs?: number } | undefined)
+        ?.timeoutMs;
+      const timeoutMs =
+        typeof requestedTimeout === "number" &&
+        Number.isFinite(requestedTimeout) &&
+        requestedTimeout > 0
+          ? requestedTimeout
+          : UPDATE_APPLY_RPC_TIMEOUT_MS;
+      return call(
+        "update.apply",
+        params,
+        {
+          ...(callOptions ?? {}),
+          timeoutMs,
+        } as WikiWizRpcCallOptions,
+      );
+    },
     updateAppSettings(
       params: AppUpdateSettingsParams,
       callOptions,
     ) {
       return call("app.updateSettings", params, callOptions);
+    },
+    copyText(
+      params: AppCopyTextParams,
+      callOptions,
+    ) {
+      return call("app.copyText", params, callOptions);
     },
     getStorageStatus(params: StorageGetStatusParams = {}, callOptions): Promise<StorageGetStatusResult> {
       return callSprint15("storage.getStatus", params, callOptions);
@@ -385,6 +419,9 @@ function createClientFromSender(
     },
     undoChange(params: ChangesUndoParams, callOptions): Promise<ChangesUndoResult> {
       return callSprint15("changes.undo", params, callOptions);
+    },
+    undoSweep(params: ChangesUndoSweepParams, callOptions): Promise<ChangesUndoSweepResult> {
+      return call("changes.undoSweep", params, callOptions);
     },
     askNextTime(params: ChangesAskNextTimeParams, callOptions): Promise<ChangesAskNextTimeResult> {
       return callSprint15("changes.askNextTime", params, callOptions);
@@ -689,6 +726,15 @@ export function createPostMessageRpcClient(
       );
     }
 
+    const perRequestTimeout = (callOptions as { readonly timeoutMs?: number } | undefined)
+      ?.timeoutMs;
+    const effectiveTimeoutMs =
+      typeof perRequestTimeout === "number" &&
+      Number.isFinite(perRequestTimeout) &&
+      perRequestTimeout > 0
+        ? perRequestTimeout
+        : timeoutMs;
+
     return new Promise<WikiWizRpcResponse<M>>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(request.id);
@@ -697,13 +743,13 @@ export function createPostMessageRpcClient(
           new WikiWizRpcClientError(
             {
               code: "INTERNAL_ERROR",
-              message: `WikiWiz RPC "${request.method}" timed out after ${timeoutMs}ms`,
-              details: { requestId: request.id, timeoutMs },
+              message: `WikiWiz RPC "${request.method}" timed out after ${effectiveTimeoutMs}ms`,
+              details: { requestId: request.id, timeoutMs: effectiveTimeoutMs },
             },
             0,
           ),
         );
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
 
       const onAbort = () => {
         const active = pending.get(request.id);

@@ -663,6 +663,41 @@ export interface DiscoveredSessionArtifact {
   readonly lastEventAtIso: string;
 }
 
+export const DISTILLATION_BATCH_MAX_CHARS = 12_000 as const;
+
+/** Maximum tool-call failure -> recovery transition receipts retained per incremental session slice (`WOS-201` / `WOS-205`). */
+export const MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE = 24 as const;
+
+/** Maximum characters retained for each error or recovery excerpt in a `ToolTransitionReceipt` (`WOS-201` / `WOS-205`). */
+export const TOOL_TRANSITION_EXCERPT_MAX_CHARS = 400 as const;
+
+export const TOOL_TRANSITION_OUTCOMES = ["resolved", "mitigated"] as const;
+export type ToolTransitionOutcome = (typeof TOOL_TRANSITION_OUTCOMES)[number];
+
+export function isToolTransitionOutcome(value: unknown): value is ToolTransitionOutcome {
+  return (
+    typeof value === "string" &&
+    (TOOL_TRANSITION_OUTCOMES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Compact tool-call failure -> recovery transition receipt extracted from session transcripts
+ * (`D007`, `D008`, `D015`, Sprint 19 `WOS-201` / `WOS-205`).
+ *
+ * Surfaces empirically proven traps (a failing command/tool followed by a succeeding fix) into
+ * chunked session distillation without bloating prompts with raw full tool logs.
+ */
+export interface ToolTransitionReceipt {
+  readonly commandOrTool: string;
+  readonly errorExcerpt: string;
+  readonly recoveryExcerpt: string;
+  readonly outcome: ToolTransitionOutcome;
+  readonly seq?: number;
+  readonly targetPath?: string;
+  readonly provenanceUri?: string;
+}
+
 export interface IncrementalSessionSlice {
   readonly harnessId: TranscriptHarnessId;
   readonly sessionId: string;
@@ -677,6 +712,8 @@ export interface IncrementalSessionSlice {
   readonly toolErrorExcerpts: readonly string[];
   readonly escalationExcerpts: readonly string[];
   readonly referencedWorkRefs: readonly string[];
+  /** Tool-call failure -> recovery transitions observed in this slice (`WOS-201` / `WOS-205`). */
+  readonly toolTransitionReceipts?: readonly ToolTransitionReceipt[];
 }
 
 export interface SessionDiscoveryOptions {
@@ -849,6 +886,8 @@ export interface DshSessionTrajectorySummary {
   readonly assistantConclusions?: readonly string[];
   /** Highest DSH event `seq` decoded in this summary (`-1` when zero events carry `seq`). */
   readonly sessionWatermarkSeq?: number;
+  /** Tool-call failure -> recovery transitions observed in this session (`WOS-201` / `WOS-205`). */
+  readonly toolTransitionReceipts?: readonly ToolTransitionReceipt[];
 }
 
 export interface SessionTrajectoryScanOptions {
@@ -1196,4 +1235,197 @@ export interface WeeklyGardenReport {
 
 export interface WeeklyGardenerContract {
   runWeeklyGarden(options: WeeklyGardenOptions): Promise<WeeklyGardenReport>;
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Sprint 19 Sweeper Continuity, Ambient Signal Accumulator, Lease & Landmine Friction          */
+/* (`D018`, `D019`, `D023`, `spec-sqlite-ddl-v1`, `WOS-201` / `WOS-206` / `WOS-208`)            */
+/* -------------------------------------------------------------------------------------------- */
+
+/** `telemetry_meta` key prefix for the bounded rolling Sweeper continuity journal. */
+export const SWEEP_JOURNAL_META_KEY_PREFIX = "sweep_journal:" as const;
+/** Maximum rolling `SweepJournalEntry` items retained per workspace in `telemetry_meta`. */
+export const SWEEP_JOURNAL_MAX_ENTRIES = 25 as const;
+
+export interface SweepJournalSkippedItem {
+  readonly topicKey: string;
+  readonly reason: string;
+  readonly dismissedAt?: string;
+}
+
+export interface SweepJournalEntry {
+  readonly runId: string;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly commitRange: {
+    readonly sinceSha: string | null;
+    readonly headSha: string | null;
+  } | null;
+  readonly sessionRange: {
+    readonly sinceIso: string | null;
+    readonly untilIso: string;
+    readonly scannedSessionIds?: readonly string[];
+  } | null;
+  readonly stagedProposalIds: readonly string[];
+  readonly autoSavedChangeIds: readonly string[];
+  readonly skippedItems: readonly SweepJournalSkippedItem[];
+}
+
+export interface SweepJournalRecord {
+  readonly workspaceId: string;
+  readonly entries: readonly SweepJournalEntry[];
+  readonly updatedAt: string;
+}
+
+export function formatSweepJournalMetaKey(workspaceId: string): string {
+  const ws = workspaceId.trim();
+  if (ws.length === 0) {
+    throw new Error("formatSweepJournalMetaKey requires a non-empty workspaceId.");
+  }
+  return `${SWEEP_JOURNAL_META_KEY_PREFIX}${ws}`;
+}
+
+/** `telemetry_meta` key prefix for repeated low-signal ambient observations across Sweeper runs. */
+export const AMBIENT_SIGNAL_META_KEY_PREFIX = "ambient_signal:" as const;
+/** Sightings required before a low-signal ambient observation promotes into a candidate draft. */
+export const AMBIENT_SIGNAL_PROMOTION_THRESHOLD = 2 as const;
+
+/**
+ * Persisted ambient signal accumulator row (`telemetry_meta`, prefix `AMBIENT_SIGNAL_META_KEY_PREFIX`).
+ *
+ * IMPORTANT (`D007` / `D019` / `D023`): Explicit human rulings (`decision-hint`, verbatim chat
+ * directives) and empirically confirmed runtime bugs/traps (`landmine-trap` with error/recovery
+ * evidence) ALWAYS bypass the ambient signal accumulator and surface immediately on sighting #1.
+ */
+export interface AmbientSignalRecord {
+  readonly topicKey: string;
+  readonly count: number;
+  readonly evidenceRefs: readonly string[];
+  readonly firstSeenAt: string;
+  readonly lastSeenAt: string;
+  readonly promotedAt?: string | null;
+}
+
+export function formatAmbientSignalMetaKey(workspaceId: string, topicKey: string): string {
+  const ws = workspaceId.trim();
+  const topic = topicKey.trim();
+  if (ws.length === 0 || topic.length === 0) {
+    throw new Error("formatAmbientSignalMetaKey requires non-empty workspaceId and topicKey.");
+  }
+  return `${AMBIENT_SIGNAL_META_KEY_PREFIX}${ws}:${topic}`;
+}
+
+/** `telemetry_meta` key prefix for cooperative cross-process Sweeper run leases. */
+export const SWEEP_LEASE_META_KEY_PREFIX = "sweep_lease:" as const;
+/** Default Sweeper lease TTL (10 minutes) preventing concurrent overlapping runs while recovering cleanly after crashes. */
+export const SWEEP_LEASE_DEFAULT_TTL_MS = 10 * 60 * 1000;
+
+export interface SweepLeaseRecord {
+  readonly runId: string;
+  readonly ownerId: string;
+  readonly acquiredAt: string;
+  readonly expiresAt: string;
+}
+
+export function formatSweepLeaseMetaKey(workspaceId: string): string {
+  const ws = workspaceId.trim();
+  if (ws.length === 0) {
+    throw new Error("formatSweepLeaseMetaKey requires a non-empty workspaceId.");
+  }
+  return `${SWEEP_LEASE_META_KEY_PREFIX}${ws}`;
+}
+
+/** `telemetry_meta` key prefix tracking repeated guardrail denials/hits per landmine node. */
+export const LANDMINE_FRICTION_META_KEY_PREFIX = "landmine_friction:" as const;
+/** Friction hit count at or above which a landmine qualifies as a `code-over-doc` enforcement candidate. */
+export const CODE_OVER_DOC_FRICTION_THRESHOLD = 5 as const;
+
+export interface LandmineFrictionRecord {
+  readonly nodeId: string;
+  readonly hitCount: number;
+  readonly lastHitAt: string;
+  readonly recentReasons: readonly string[];
+}
+
+export function formatLandmineFrictionMetaKey(workspaceId: string, nodeId: string): string {
+  const ws = workspaceId.trim();
+  const id = nodeId.trim();
+  if (ws.length === 0 || id.length === 0) {
+    throw new Error("formatLandmineFrictionMetaKey requires non-empty workspaceId and nodeId.");
+  }
+  return `${LANDMINE_FRICTION_META_KEY_PREFIX}${ws}:${id}`;
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Sprint 19 Corpus Quality Audits: Symbol Staleness, Semantic Contradictions & Vault Entropy   */
+/* (`WOS-201` / `WOS-208`)                                                                      */
+/* -------------------------------------------------------------------------------------------- */
+
+export const SYMBOL_STALENESS_MATCH_KINDS = ["file-path", "code-symbol"] as const;
+export type SymbolStalenessMatchKind = (typeof SYMBOL_STALENESS_MATCH_KINDS)[number];
+
+export const SYMBOL_STALENESS_CHANGE_KINDS = ["deleted", "renamed", "symbol-removed"] as const;
+export type SymbolStalenessChangeKind = (typeof SYMBOL_STALENESS_CHANGE_KINDS)[number];
+
+/** Deterministic drift finding emitted when a canonical doc cites a deleted/renamed file or removed code symbol. */
+export interface SymbolStalenessFinding {
+  readonly nodeId: string;
+  readonly relativePath: string;
+  readonly symbolOrPath: string;
+  readonly matchKind: SymbolStalenessMatchKind;
+  readonly changeKind: SymbolStalenessChangeKind;
+  readonly commitSha: string;
+  readonly changedFilePath: string;
+}
+
+export const SEMANTIC_CONTRADICTION_SEVERITIES = ["high", "medium"] as const;
+export type SemanticContradictionSeverity = (typeof SEMANTIC_CONTRADICTION_SEVERITIES)[number];
+
+/** Semantic conflict finding pairing a pending proposal against an overlapping ratified/active node. */
+export interface SemanticContradictionFinding {
+  readonly proposalId: string;
+  readonly targetNodeId: string;
+  readonly conflictingNodeId: string;
+  readonly conflictingNodeTitle: string;
+  readonly overlappingScopes: readonly ScopeSelector[];
+  readonly severity: SemanticContradictionSeverity;
+  readonly explanation: string;
+  readonly suggestedResolution: string;
+}
+
+/** Scope cluster threshold for micro-landmine consolidation (`>= 4` landmines in one scope). */
+export const VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD = 4 as const;
+/** Supersession/amendment chain depth threshold (`>= 3` chained nodes). */
+export const VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD = 3 as const;
+
+export const VAULT_ENTROPY_FINDING_KINDS = [
+  "micro-landmine-cluster",
+  "amendment-chain",
+  "code-over-doc",
+] as const;
+export type VaultEntropyFindingKind = (typeof VAULT_ENTROPY_FINDING_KINDS)[number];
+
+export interface VaultEntropyMetrics {
+  /** Scope clusters containing `>= 4` (`VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD`) micro-landmines. */
+  readonly microLandmineClusters: number;
+  /** Supersession/amendment chains of depth `>= 3` (`VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD`). */
+  readonly amendmentChains: number;
+  /** Landmines with `>= 5` (`CODE_OVER_DOC_FRICTION_THRESHOLD`) friction hits suggesting a code/lint check. */
+  readonly codeOverDocCandidates: number;
+}
+
+export interface VaultEntropyFinding {
+  readonly kind: VaultEntropyFindingKind;
+  readonly summary: string;
+  readonly suggestedAction: string;
+  readonly nodeIds: readonly string[];
+  readonly scope?: ScopeSelector;
+}
+
+export interface VaultEntropyReport {
+  readonly generatedAt: string;
+  readonly metrics: VaultEntropyMetrics;
+  readonly findings: readonly VaultEntropyFinding[];
+  readonly totalLiveNodes: number;
+  readonly landmineCount: number;
 }

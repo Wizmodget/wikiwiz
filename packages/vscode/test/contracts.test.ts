@@ -20,7 +20,7 @@ import type * as vscode from "vscode";
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(currentDir, "../../..");
 
-test("@wikiwiz/vscode contracts lock view/command IDs, 6 Webview envelopes, nonce CSP, and offline vscode types", () => {
+test("@wikiwiz/vscode contracts lock view/command IDs, 11 Webview envelopes, nonce CSP, and offline vscode types", () => {
   const contractsSrc = fs.readFileSync(path.join(pkgRoot, "src/contracts.ts"), "utf8");
   assert.equal(/(?:from|import|require\s*\()\s*["']node:/u.test(contractsSrc), false);
   assert.equal(contractsSrc.includes("@deepseek-ai/"), false);
@@ -43,6 +43,11 @@ test("@wikiwiz/vscode contracts lock view/command IDs, 6 Webview envelopes, nonc
     "ww:theme-sync",
     "ww:open-external",
     "ww:focus-target",
+    "ww:copy-text",
+    "ww:copy-text-result",
+    "ww:visibility-changed",
+    "ww:reload-window",
+    "ww:open-extensions",
   ]);
   for (const t of WIKIWIZ_WEBVIEW_MESSAGE_TYPES) {
     assert.equal(isWikiWizWebviewMessageType(t), true);
@@ -74,8 +79,14 @@ test("@wikiwiz/vscode contracts lock view/command IDs, 6 Webview envelopes, nonc
     folders?.length ?? 0;
   const mockLmCheck = (selectFn: typeof vscode.lm.selectChatModels): boolean =>
     typeof selectFn === "function";
+  const mockClipboardCheck = (writeFn: typeof vscode.env.clipboard.writeText): boolean =>
+    typeof writeFn === "function";
 
   assert.equal(typeof mockProvider.resolveWebviewView, "function");
   assert.equal(mockFolderCheck(undefined), 0);
   assert.equal(mockLmCheck((async () => []) as unknown as typeof vscode.lm.selectChatModels), true);
+  assert.equal(
+    mockClipboardCheck((async () => undefined) as unknown as typeof vscode.env.clipboard.writeText),
+    true,
+  );
 });

@@ -40,3 +40,9 @@ export type {
   ResolveProposalEscalationInput,
 } from "@wikiwiz/runtime/proposal-brief";
 export * from "./rpc-client.js";
+export {
+  copyTextToClipboard,
+  selectElementText,
+  type CopyTextToClipboardOptions,
+  type HostCopyTextFn,
+} from "./design-system/clipboard.js";

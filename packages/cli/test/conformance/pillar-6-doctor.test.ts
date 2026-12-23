@@ -302,7 +302,7 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
       );
 
       assert.equal(report.mcpHandshake.ok, true, `${target}: the MCP handshake must succeed`);
-      assert.equal(report.mcpHandshake.tools.length, 7, `${target}: MCP must advertise seven tools`);
+      assert.equal(report.mcpHandshake.tools.length, 6, `${target}: MCP must advertise six model-facing tools`);
       assert.equal(report.probes.preToolUse.allow, true, `${target}: PreToolUse allow probe must pass`);
       assert.equal(report.probes.preToolUse.deny, true, `${target}: PreToolUse deny probe must pass`);
       assert.equal(report.probes.stop.routine, true, `${target}: Stop routine probe must pass`);

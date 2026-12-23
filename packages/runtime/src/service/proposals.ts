@@ -80,6 +80,7 @@ import type {
 } from "../contracts.js";
 import { assertNotAborted } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
+import { formatSecretRedactionNotice, scrubInlineSecrets } from "../secret-scrubber.js";
 import { conflict, notFound, validationError } from "../errors.js";
 import { isExistingUninitializedWorkspaceDir } from "../onboarding.js";
 import { readWorkspaceManifestIdentity } from "../workspace-registry.js";
@@ -944,7 +945,23 @@ function normalizeProposalSubmission(
       `modelTier is not a valid producer tier: ${String(rawSubmission.modelTier)} (expected one of ${PROPOSAL_PRODUCER_TIERS.join(", ")})`,
     );
   }
-  const rationale = requireNonEmptyText(rawSubmission.rationale, "rationale");
+  const rawRationale = requireNonEmptyText(rawSubmission.rationale, "rationale");
+  const rationaleScrub = scrubInlineSecrets(rawRationale);
+  const markdownScrub = scrubInlineSecrets(rawSubmission.proposedMarkdown);
+  const scrubbedProposedMarkdown = markdownScrub.text;
+
+  let totalRedactedCount = rationaleScrub.redactedCount + markdownScrub.redactedCount;
+  const matchedKindsSet = new Set<string>([
+    ...rationaleScrub.matchedKinds,
+    ...markdownScrub.matchedKinds,
+  ]);
+  const addScrubMetrics = (count: number, kinds: readonly string[]): void => {
+    totalRedactedCount += count;
+    for (const kind of kinds) {
+      matchedKindsSet.add(kind);
+    }
+  };
+
   const producerId = requireNonEmptyText(rawSubmission.producerId, "producerId");
   const baseContentSha256 = validateContentSha256(rawSubmission.baseContentSha256);
   const scopes = validateScopeSelectors(rawSubmission.scopes);
@@ -983,7 +1000,7 @@ function normalizeProposalSubmission(
   let candidate: WikiNode;
   if (options.allowCaseInsensitivePathId) {
     const parsed = parseWikiNode({
-      rawMarkdown: rawSubmission.proposedMarkdown,
+      rawMarkdown: scrubbedProposedMarkdown,
       relativePath: target.relativePath,
       workspaceId: snapshot.manifest.workspace.id,
       vaultRole: snapshot.manifest.workspace.role,
@@ -998,7 +1015,7 @@ function normalizeProposalSubmission(
     if (parsed.node === null || errors.length > 0) {
       // Delegate to `parseCandidateNodeMarkdown` so error message and `details.diagnostics` match.
       candidate = parseCandidateNodeMarkdown(
-        rawSubmission.proposedMarkdown,
+        scrubbedProposedMarkdown,
         target,
         snapshot.manifest,
       );
@@ -1007,7 +1024,7 @@ function normalizeProposalSubmission(
     }
   } else {
     candidate = parseCandidateNodeMarkdown(
-      rawSubmission.proposedMarkdown,
+      scrubbedProposedMarkdown,
       target,
       snapshot.manifest,
     );
@@ -1040,7 +1057,9 @@ function normalizeProposalSubmission(
     }
     const trimmedSummary = rawSubmission.summary.trim();
     if (trimmedSummary.length > 0) {
-      summary = trimmedSummary;
+      const summaryScrub = scrubInlineSecrets(trimmedSummary);
+      addScrubMetrics(summaryScrub.redactedCount, summaryScrub.matchedKinds);
+      summary = summaryScrub.text;
     }
   }
 
@@ -1054,7 +1073,12 @@ function normalizeProposalSubmission(
     }
     const cleaned = rawSubmission.implications
       .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0);
+      .filter((entry) => entry.length > 0)
+      .map((entry) => {
+        const entryScrub = scrubInlineSecrets(entry);
+        addScrubMetrics(entryScrub.redactedCount, entryScrub.matchedKinds);
+        return entryScrub.text;
+      });
     if (cleaned.length > 0) {
       implications = cleaned;
     }
@@ -1067,9 +1091,16 @@ function normalizeProposalSubmission(
     }
     const trimmedQuote = rawSubmission.userDirectedQuote.trim();
     if (trimmedQuote.length > 0) {
-      userDirectedQuote = trimmedQuote;
+      const quoteScrub = scrubInlineSecrets(trimmedQuote);
+      addScrubMetrics(quoteScrub.redactedCount, quoteScrub.matchedKinds);
+      userDirectedQuote = quoteScrub.text;
     }
   }
+
+  const rationale =
+    totalRedactedCount > 0
+      ? `${rationaleScrub.text}\n\n${formatSecretRedactionNotice(totalRedactedCount, [...matchedKindsSet])}`
+      : rationaleScrub.text;
 
   // Note: `transcriptVerified` is NEVER accepted from raw submission input (`D019` §3).
   return {
@@ -1081,7 +1112,7 @@ function normalizeProposalSubmission(
     targetRelativePath: target.relativePath,
     ...(baseContentSha256 !== undefined ? { baseContentSha256 } : {}),
     ...(rawSubmission.baseMarkdown !== undefined ? { baseMarkdown: rawSubmission.baseMarkdown } : {}),
-    proposedMarkdown: rawSubmission.proposedMarkdown,
+    proposedMarkdown: scrubbedProposedMarkdown,
     ...(rawSubmission.structuredPatch !== undefined && rawSubmission.structuredPatch !== null
       ? { structuredPatch: rawSubmission.structuredPatch }
       : {}),
@@ -1148,6 +1179,7 @@ export function submitProposal(
     transcriptVerification: options.transcriptVerification ?? null,
     hasDurableReceiptStore: options.recentChangesStore !== undefined,
     workspaceId: prepared.snapshot.manifest.workspace.id,
+    producerId: submission.producerId,
     ...(options.hostLabel !== undefined ? { hostLabel: options.hostLabel } : {}),
     ...(options.harness !== undefined ? { harness: options.harness } : {}),
   });

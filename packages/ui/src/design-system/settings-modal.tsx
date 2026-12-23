@@ -42,6 +42,7 @@ import {
   type StorageGetStatusResult,
   type StorageMode,
   type SyncHealthState,
+  type UpdateApplyResult,
   type UpdateCheckHostChannel,
   WIKIWIZ_SETTINGS_GLOBAL_TAB_IDS,
   WIKIWIZ_SETTINGS_PROJECT_TAB_IDS,
@@ -58,8 +59,10 @@ import {
   type WorkspaceSetConnectionEdgeResult,
   type WorkspaceSummary,
 } from "../contracts.js";
+import { copyTextToClipboard, type HostCopyTextFn } from "./clipboard.js";
 import { CustomDropdown, type CustomDropdownGroup, type CustomDropdownOption } from "./custom-dropdown.js";
 import { WIKIWIZ_UI_VERSION } from "./help-menu.js";
+import type { UpdateLifecyclePhase } from "./update-banner.js";
 import {
   applyPlanningPreset,
   boundaryText,
@@ -649,6 +652,15 @@ export interface SettingsModalProps {
   readonly onUpdateChecked?: (result: AppCheckUpdateResult) => void;
   readonly onAddProject?: () => void | Promise<void>;
   readonly openExternalUrl?: (url: string) => void | Promise<void>;
+  /** Lifted update lifecycle state shared with `UpdateBanner` (`WOS-200`, `WOS-210`). */
+  readonly updatePhase?: UpdateLifecyclePhase;
+  readonly updateApplyResult?: UpdateApplyResult | null;
+  readonly updateErrorMessage?: string | null;
+  readonly onApplyUpdate?: () => void | Promise<void>;
+  readonly onReloadHostWindow?: () => void | Promise<void>;
+  readonly onOpenExtensionsView?: () => void | Promise<void>;
+  readonly copyText?: HostCopyTextFn;
+  readonly preferHostCopyFirst?: boolean;
 }
 
 /**
@@ -679,6 +691,14 @@ export function SettingsModal({
   onUpdateChecked,
   onAddProject,
   openExternalUrl,
+  updatePhase = "idle",
+  updateApplyResult = null,
+  updateErrorMessage = null,
+  onApplyUpdate,
+  onReloadHostWindow,
+  onOpenExtensionsView,
+  copyText,
+  preferHostCopyFirst,
 }: SettingsModalProps): JSX.Element | null {
   const isZh = detectZhLocale(t, locale);
   const compact = resolveInitialCompact(compactProp, viewportWidthPx);
@@ -781,14 +801,31 @@ export function SettingsModal({
   const [updateChecking, setUpdateChecking] = useState<boolean>(false);
   const [updateResult, setUpdateResult] = useState<AppCheckUpdateResult | null>(initialUpdateResult);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateCmdCopied, setUpdateCmdCopied] = useState<boolean>(false);
+  const updateCmdRef = useRef<HTMLElement | null>(null);
+  const updateCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const mountedRef = useRef<boolean>(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (updateCopyTimerRef.current !== null) {
+        clearTimeout(updateCopyTimerRef.current);
+        updateCopyTimerRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (initialUpdateResult !== null) {
+      setUpdateResult(initialUpdateResult);
+      setUpdateCheckEnabled(initialUpdateResult.updateCheckEnabled);
+      if (initialUpdateResult.optOutEnvVar !== undefined) {
+        setUpdateOptOutEnvVar(initialUpdateResult.optOutEnvVar ?? null);
+      }
+    }
+  }, [initialUpdateResult]);
 
   // Re-sync tab when opened or initialTab changes.
   useEffect(() => {
@@ -3231,73 +3268,399 @@ export function SettingsModal({
               </div>
             ) : null}
 
-            {/* 6. Updates (`D016` / `D024` §1 — zero legacy `+ Add project` form) */}
-            {activeTab === "updates" ? (
-              <div className="ww-settings-panel" role="tabpanel" data-settings-panel="updates">
-                <div className="ww-settings-toggle-row">
-                  <div className="ww-boundary-toggle-copy">
-                    <span className="ww-settings-card-title">
-                      {boundaryText(t, "updatesAutoCheckLabel")}
-                    </span>
-                    <span className="ww-settings-card-desc">
-                      {boundaryText(t, "updatesAutoCheckHint")}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    className="ww-settings-switch"
-                    data-settings-update-toggle="true"
-                    aria-checked={updateCheckEnabled ? "true" : "false"}
-                    aria-label={boundaryText(t, "updatesAutoCheckLabel")}
-                    disabled={updateSaving || updateOptOutEnvVar !== null}
-                    onClick={() => {
-                      void handleToggleAutoUpdate();
-                    }}
-                  >
-                    <span className="ww-settings-switch-thumb" aria-hidden="true" />
-                  </button>
-                </div>
+            {/* 6. Updates (`D016` / `D024` §1, `WOS-200` / `WOS-210`) */}
+            {activeTab === "updates" ? (() => {
+              const latestVersion =
+                (updateApplyResult?.installedVersion ?? updateResult?.latestVersion ?? "").trim();
+              const isAvailable =
+                updateResult?.status === "update-available" && latestVersion.length > 0;
+              const releaseCandidate =
+                updateResult?.releaseNotesUrl ?? updateResult?.releaseUrl ?? null;
+              const releaseUrl =
+                typeof releaseCandidate === "string" && releaseCandidate.trim().length > 0
+                  ? releaseCandidate.trim()
+                  : null;
+              const canSelfUpdate =
+                updateResult?.canSelfUpdate === true && typeof onApplyUpdate === "function";
+              const canReload =
+                typeof onReloadHostWindow === "function" &&
+                updateApplyResult?.canReloadHost !== false;
+              const provenance =
+                updateApplyResult?.installProvenance ?? updateResult?.installProvenance;
+              const cmdCandidate =
+                updateApplyResult?.manualFallbackCommand ??
+                updateResult?.upgradeCommand ??
+                updateResult?.manualUpgradeCommand ??
+                null;
+              const manualCommand =
+                typeof cmdCandidate === "string" && cmdCandidate.trim().length > 0
+                  ? cmdCandidate.trim()
+                  : null;
+              const applyErrorText =
+                (updateErrorMessage && updateErrorMessage.trim().length > 0
+                  ? updateErrorMessage.trim()
+                  : updateApplyResult?.error && updateApplyResult.error.trim().length > 0
+                    ? updateApplyResult.error.trim()
+                    : "");
+              const restartHintText =
+                updateApplyResult?.restartHint && updateApplyResult.restartHint.trim().length > 0
+                  ? updateApplyResult.restartHint.trim()
+                  : modalText(
+                      t,
+                      isZh,
+                      "updateBannerRestartEditor",
+                      "Restart editor to apply.",
+                      "请重启编辑器以应用更新。",
+                    );
 
-                {updateOptOutEnvVar !== null ? (
-                  <p className="ww-boundary-hint" data-settings-update-env="true">
-                    {boundaryText(t, "updatesEnvDisabled", { envVar: updateOptOutEnvVar })}
-                  </p>
-                ) : null}
+              const handleCopyManualCommand = (): void => {
+                if (!manualCommand) {
+                  return;
+                }
+                void copyTextToClipboard(manualCommand, {
+                  hostCopyText: copyText,
+                  preferHostFirst: preferHostCopyFirst,
+                  fallbackSelectElement: updateCmdRef.current,
+                }).then((ok) => {
+                  if (!mountedRef.current || !ok) {
+                    return;
+                  }
+                  setUpdateCmdCopied(true);
+                  if (updateCopyTimerRef.current !== null) {
+                    clearTimeout(updateCopyTimerRef.current);
+                  }
+                  updateCopyTimerRef.current = setTimeout(() => {
+                    if (mountedRef.current) {
+                      setUpdateCmdCopied(false);
+                    }
+                    updateCopyTimerRef.current = null;
+                  }, 1800);
+                });
+              };
 
-                <div className="ww-settings-status-footer">
-                  <span className="ww-settings-status-text" data-settings-version-label="true">
-                    {updateResult?.status === "update-available" && updateResult.latestVersion
-                      ? boundaryText(t, "updatesAvailable", { version: updateResult.latestVersion })
-                      : updateResult?.status === "offline"
-                        ? boundaryText(t, "updatesOffline")
-                        : `v${currentVersion} · ${isZh ? "已是最新" : "Up to date"}`}
+              const handleReleaseNotesClick = (event: MouseEvent<HTMLAnchorElement>): void => {
+                if (releaseUrl && typeof openExternalUrl === "function") {
+                  event.preventDefault();
+                  void openExternalUrl(releaseUrl);
+                }
+              };
+
+              const releaseNotesLink = releaseUrl ? (
+                <a
+                  className="ww-update-banner-link"
+                  href={releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-settings-action="open-release-notes"
+                  onClick={handleReleaseNotesClick}
+                >
+                  {modalText(
+                    t,
+                    isZh,
+                    "updateBannerReleaseNotes",
+                    "Release notes",
+                    "更新日志",
+                  )}
+                </a>
+              ) : null;
+
+              const statusSuffix =
+                updateResult === null
+                  ? null
+                  : updateResult.status === "offline"
+                    ? modalText(t, isZh, "updatesOfflineShort", "Offline", "离线")
+                    : updateResult.status === "error"
+                      ? modalText(t, isZh, "updatesCheckFailedShort", "Check failed", "检查失败")
+                      : updateResult.status === "disabled" || updateOptOutEnvVar !== null
+                        ? modalText(
+                            t,
+                            isZh,
+                            "updatesAutoOffShort",
+                            "Automatic checks off",
+                            "自动检查已关闭",
+                          )
+                        : updateResult.status === "up-to-date"
+                          ? modalText(t, isZh, "updatesUpToDateShort", "Up to date", "已是最新")
+                          : null;
+
+              const checkNowButton = (
+                <button
+                  type="button"
+                  className="ww-boundary-secondary-btn"
+                  data-settings-action="check-update"
+                  disabled={updateChecking}
+                  aria-busy={updateChecking ? "true" : "false"}
+                  onClick={() => {
+                    void handleCheckUpdateNow();
+                  }}
+                >
+                  {updateChecking
+                    ? boundaryText(t, "updatesChecking")
+                    : isZh
+                      ? "立即检查"
+                      : "Check now"}
+                </button>
+              );
+
+              const commandChip = manualCommand ? (
+                <div className="ww-settings-quiet-callout-row">
+                  <span className="ww-update-banner-cmd-wrap">
+                    <code
+                      ref={(el) => {
+                        updateCmdRef.current = el;
+                      }}
+                      className="ww-update-banner-cmd"
+                      data-settings-update-command="true"
+                    >
+                      {manualCommand}
+                    </code>
+                    <button
+                      type="button"
+                      className="ww-update-banner-copy"
+                      data-settings-action="copy-update-command"
+                      onClick={handleCopyManualCommand}
+                    >
+                      {updateCmdCopied
+                        ? modalText(t, isZh, "updateBannerCopied", "Copied", "已复制")
+                        : modalText(t, isZh, "updateBannerCopy", "Copy", "复制")}
+                    </button>
                   </span>
-                  <button
-                    type="button"
-                    className="ww-boundary-secondary-btn"
-                    data-settings-action="check-update"
-                    disabled={updateChecking}
-                    aria-busy={updateChecking ? "true" : "false"}
-                    onClick={() => {
-                      void handleCheckUpdateNow();
-                    }}
-                  >
-                    {updateChecking
-                      ? boundaryText(t, "updatesChecking")
-                      : isZh
-                        ? "立即检查"
-                        : "Check now"}
-                  </button>
                 </div>
+              ) : null;
 
-                {updateError !== null ? (
-                  <p className="ww-boundary-error" role="alert" data-settings-update-error="true">
-                    {updateError}
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
+              return (
+                <div className="ww-settings-panel" role="tabpanel" data-settings-panel="updates">
+                  <div className="ww-settings-toggle-row">
+                    <div className="ww-boundary-toggle-copy">
+                      <span className="ww-settings-card-title">
+                        {boundaryText(t, "updatesAutoCheckLabel")}
+                      </span>
+                      <span className="ww-settings-card-desc">
+                        {boundaryText(t, "updatesAutoCheckHint")}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      className="ww-settings-switch"
+                      data-settings-update-toggle="true"
+                      aria-checked={
+                        updateOptOutEnvVar !== null ? "false" : updateCheckEnabled ? "true" : "false"
+                      }
+                      aria-label={boundaryText(t, "updatesAutoCheckLabel")}
+                      disabled={updateSaving || updateOptOutEnvVar !== null}
+                      onClick={() => {
+                        void handleToggleAutoUpdate();
+                      }}
+                    >
+                      <span className="ww-settings-switch-thumb" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {updateOptOutEnvVar !== null ? (
+                    <p className="ww-boundary-hint" data-settings-update-env="true">
+                      {boundaryText(t, "updatesEnvDisabled", { envVar: updateOptOutEnvVar })}
+                    </p>
+                  ) : null}
+
+                  {updatePhase === "restart-required" ? (
+                    <div
+                      className="ww-settings-quiet-callout is-ok"
+                      role="status"
+                      data-settings-update-restart="true"
+                    >
+                      <div className="ww-settings-quiet-callout-row">
+                        <span>
+                          <strong>
+                            {modalText(
+                              t,
+                              isZh,
+                              "updateBannerUpdated",
+                              "Updated to v{version}",
+                              "已更新至 v{version}",
+                              { version: latestVersion || currentVersion },
+                            )}
+                          </strong>
+                          {!canReload ? ` · ${restartHintText}` : ""}
+                        </span>
+                        {canReload ? (
+                          <button
+                            type="button"
+                            className="ww-ub-btn ww-ub-btn-primary"
+                            data-settings-action="reload-window"
+                            onClick={() => {
+                              void onReloadHostWindow?.();
+                            }}
+                          >
+                            {modalText(
+                              t,
+                              isZh,
+                              "updateBannerReloadWindow",
+                              "Reload window",
+                              "重新加载窗口",
+                            )}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : updatePhase === "updating" ? (
+                    <div className="ww-settings-version-row" data-settings-update-phase="updating">
+                      <div className="ww-settings-version-meta">
+                        <strong data-settings-version-label="true">
+                          {latestVersion
+                            ? `v${currentVersion} → v${latestVersion}`
+                            : `v${currentVersion}`}
+                        </strong>
+                      </div>
+                      <div className="ww-settings-version-actions">
+                        <button
+                          type="button"
+                          className="ww-ub-btn"
+                          disabled
+                          data-settings-action="apply-update"
+                        >
+                          <span className="ww-pulse-dot" aria-hidden="true" />
+                          {modalText(t, isZh, "updatesUpdating", "Updating…", "正在更新…")}
+                        </button>
+                      </div>
+                    </div>
+                  ) : updatePhase === "error" ? (
+                    <>
+                      <div className="ww-settings-version-row" data-settings-update-phase="error">
+                        <div className="ww-settings-version-meta">
+                          <strong data-settings-version-label="true">
+                            {latestVersion
+                              ? `v${currentVersion} → v${latestVersion}`
+                              : `v${currentVersion}`}
+                          </strong>
+                          {releaseNotesLink}
+                        </div>
+                        <div className="ww-settings-version-actions">
+                          {typeof onApplyUpdate === "function" ? (
+                            <button
+                              type="button"
+                              className="ww-ub-btn"
+                              data-settings-action="retry-update"
+                              onClick={() => {
+                                void onApplyUpdate();
+                              }}
+                            >
+                              {modalText(t, isZh, "updateBannerRetry", "Retry", "重试")}
+                            </button>
+                          ) : (
+                            checkNowButton
+                          )}
+                        </div>
+                      </div>
+                      <div
+                        className="ww-settings-quiet-callout is-err"
+                        role="alert"
+                        data-settings-update-error="true"
+                      >
+                        <div>
+                          <span className="ww-settings-err-title">
+                            {modalText(t, isZh, "updateBannerFailed", "Update failed", "更新失败")}
+                          </span>
+                          {applyErrorText.length > 0 ? (
+                            <span> · {applyErrorText}</span>
+                          ) : null}
+                        </div>
+                        {commandChip}
+                      </div>
+                    </>
+                  ) : isAvailable ? (
+                    <>
+                      <div className="ww-settings-version-row" data-settings-update-phase="available">
+                        <div className="ww-settings-version-meta">
+                          <strong data-settings-version-label="true">
+                            {`v${currentVersion} → v${latestVersion}`}
+                          </strong>
+                          {releaseNotesLink}
+                        </div>
+                        <div className="ww-settings-version-actions">
+                          {canSelfUpdate ? (
+                            <button
+                              type="button"
+                              className="ww-ub-btn ww-ub-btn-primary"
+                              data-settings-action="apply-update"
+                              onClick={() => {
+                                void onApplyUpdate?.();
+                              }}
+                            >
+                              {modalText(t, isZh, "updateBannerUpdateAction", "Update", "更新")}
+                            </button>
+                          ) : provenance === "vscode" &&
+                            typeof onOpenExtensionsView === "function" &&
+                            !manualCommand ? (
+                            <button
+                              type="button"
+                              className="ww-ub-btn"
+                              data-settings-action="open-extensions"
+                              onClick={() => {
+                                void onOpenExtensionsView();
+                              }}
+                            >
+                              {modalText(
+                                t,
+                                isZh,
+                                "updateBannerOpenExtensions",
+                                "Open Extensions",
+                                "打开扩展",
+                              )}
+                            </button>
+                          ) : (
+                            checkNowButton
+                          )}
+                        </div>
+                      </div>
+                      {!canSelfUpdate ? (
+                        <div className="ww-settings-quiet-callout" data-settings-update-fallback="true">
+                          {provenance === "dsh" ? (
+                            <span>
+                              {modalText(
+                                t,
+                                isZh,
+                                "updateBannerPluginManager",
+                                "Update in Plugin Manager.",
+                                "请在插件管理器中更新。",
+                              )}
+                            </span>
+                          ) : provenance === "source-checkout" ? (
+                            <span>
+                              {modalText(
+                                t,
+                                isZh,
+                                "updateBannerLocalSource",
+                                "Installed from local source.",
+                                "从本地源码安装。",
+                              )}
+                            </span>
+                          ) : commandChip ? (
+                            commandChip
+                          ) : updateResult.upgradeHint ? (
+                            <span>{updateResult.upgradeHint.replace(/`/gu, "")}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="ww-settings-version-row" data-settings-update-phase="idle">
+                      <div className="ww-settings-version-meta">
+                        <strong data-settings-version-label="true">{`v${currentVersion}`}</strong>
+                        {statusSuffix ? <span>{`· ${statusSuffix}`}</span> : null}
+                      </div>
+                      <div className="ww-settings-version-actions">{checkNowButton}</div>
+                    </div>
+                  )}
+
+                  {updateError !== null ? (
+                    <p className="ww-boundary-error" role="alert" data-settings-update-error="true">
+                      {updateError}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })() : null}
           </div>
 
           {compact ? (

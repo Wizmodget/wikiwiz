@@ -35,20 +35,30 @@ import type {
   VaultRole,
   WikiNode,
 } from "../contracts/ontology.js";
-import type {
-  FtsSearchHit,
-  FtsSearchQuery,
-  GraphEdgeRecord,
-  IndexRebuildOptions,
-  IndexRebuildSummary,
-  IndexStoreContract,
-  NodeDigestRecord,
-  NodeScopeRecord,
+import {
+  MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  SEARCH_AUTHORITY_MULTIPLIERS,
+  SEARCH_FIELD_WEIGHTS,
+  SEARCH_INBOUND_HUB_BONUS_CAP,
+  type FtsSearchHit,
+  type FtsSearchQuery,
+  type GlossarySynonymMap,
+  type GraphEdgeRecord,
+  type IndexRebuildOptions,
+  type IndexRebuildSummary,
+  type IndexStoreContract,
+  type NodeDigestRecord,
+  type NodeScopeRecord,
+  type SearchTombstoneNotice,
 } from "../contracts/storage.js";
 import { computeVaultSnapshotDigest } from "../contracts/validation.js";
 import type { VaultSnapshot } from "../contracts/validation.js";
 import { createNodeDigestRecord } from "./digest.js";
-import { buildFts5MatchQuery, escapeFts5Query, quoteFts5Token, tokenizeFts5Query } from "./fts-query.js";
+import {
+  buildExpandedFts5MatchQuery,
+  buildGlossarySynonymMap,
+  tokenizeFts5Query,
+} from "./fts-query.js";
 import {
   openIndexSidecar,
   openSidecarInMemory,
@@ -104,10 +114,11 @@ const DIGEST_COLUMNS = [
 
 /**
  * A disposable derived index store. Extends the locked `IndexStoreContract` with the raw
- * `node:sqlite` connection so callers (e.g. diagnostics) can run read-only inspection queries.
+ * `node:sqlite` connection and `WOS-204` supersession tombstone lookup.
  */
 export interface IndexStore extends IndexStoreContract {
   readonly database: DatabaseSync;
+  searchTombstones(query: FtsSearchQuery): readonly SearchTombstoneNotice[];
 }
 
 type SqlRow = Record<string, unknown>;
@@ -160,17 +171,35 @@ function renderInvariantsText(invariants: NodeInvariants): string {
     .join(" ");
 }
 
+function parseSectionHeadingsFromL1(l1Digest: string): readonly string[] | undefined {
+  for (const line of l1Digest.split(/\r?\n/u)) {
+    if (!line.startsWith("sections: ")) {
+      continue;
+    }
+    const items = line
+      .slice("sections: ".length)
+      .split(/\s+\|\s+/u)
+      .map((item) => item.replace(/^##\s+/u, "").trim())
+      .filter((item) => item.length > 0);
+    return items.length > 0 ? items : undefined;
+  }
+  return undefined;
+}
+
 function toDigestRecord(row: SqlRow): NodeDigestRecord {
+  const l1Digest = asString(row.l1_digest);
+  const sectionHeadings = parseSectionHeadingsFromL1(l1Digest);
   return {
     nodeId: asString(row.node_id),
     contentSha256: asString(row.content_sha256),
     l0Signature: asString(row.l0_signature),
-    l1Digest: asString(row.l1_digest),
+    l1Digest,
     l0Tokens: asNumber(row.l0_tokens),
     l1Tokens: asNumber(row.l1_tokens),
     l2Tokens: asNumber(row.l2_tokens),
     generator: asString(row.generator) as NodeDigestRecord["generator"],
     createdAt: asString(row.created_at),
+    ...(sectionHeadings !== undefined ? { sectionHeadings } : {}),
   };
 }
 
@@ -295,28 +324,102 @@ function placeholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(", ");
 }
 
+/** Loads live glossary nodes from SQLite to rebuild the in-memory synonym map after reopen. */
+function loadGlossarySynonymMapFromDb(database: DatabaseSync): GlossarySynonymMap {
+  const rows = database
+    .prepare(
+      "SELECT id, type, status, title, body_markdown, raw_markdown FROM nodes WHERE type = 'glossary' AND status NOT IN ('archived', 'superseded') ORDER BY id ASC",
+    )
+    .all() as ReadonlyArray<SqlRow>;
+  const glossaryNodes = rows.map((row) => ({
+    id: asString(row.id),
+    type: asString(row.type) as NodeType,
+    status: asString(row.status) as EpistemicStatus,
+    title: asString(row.title),
+    body: asString(row.body_markdown),
+    rawMarkdown: asString(row.raw_markdown),
+  }));
+  return buildGlossarySynonymMap(glossaryNodes, MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN);
+}
+
 /**
- * Executes one FTS5 `MATCH` query with optional allowlist/exclusion filters.
+ * Resolves the effective `AND` and `OR` FTS5 MATCH expressions for a query using the
+ * store's cached glossary synonym map.
+ */
+function buildSearchMatchPair(
+  queryText: string,
+  synonymMap: GlossarySynonymMap,
+): { readonly andMatch: string; readonly orMatch: string | null } | null {
+  const rawTokens = tokenizeFts5Query(queryText);
+  if (rawTokens.length === 0) {
+    return null;
+  }
+  const contentTokens = rawTokens.filter(
+    (tok) => tok.length >= 2 && !FTS_FALLBACK_STOPWORDS.has(tok.toLowerCase()),
+  );
+  const effectiveTokens = contentTokens.length > 0 ? contentTokens : rawTokens;
+  const andMatch = buildExpandedFts5MatchQuery(
+    effectiveTokens,
+    "AND",
+    synonymMap,
+    MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  );
+  if (andMatch === null || andMatch.length === 0) {
+    return null;
+  }
+  const orMatch = buildExpandedFts5MatchQuery(
+    effectiveTokens,
+    "OR",
+    synonymMap,
+    MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  );
+  return {
+    andMatch,
+    orMatch: orMatch !== null && orMatch.length > 0 && orMatch !== andMatch ? orMatch : null,
+  };
+}
+
+/** Lightweight inbound-link hub multiplier bonus capped at `SEARCH_INBOUND_HUB_BONUS_CAP`. */
+function computeInboundHubBonus(inboundCount: number): number {
+  if (inboundCount <= 0) {
+    return 0;
+  }
+  return Math.min(SEARCH_INBOUND_HUB_BONUS_CAP, Math.log1p(inboundCount) * 0.08);
+}
+
+/**
+ * Executes one weighted FTS5 `MATCH` query with retired-node filtering, epistemic authority
+ * multipliers, and capped inbound-link hub bonus.
  *
- * `nodes_fts.node_id` is `UNINDEXED`, so status/delivery/type allowlists are applied by
- * membership in the derived `nodes` table rather than by joining it into the FTS5 query.
+ * `nodes_fts` column order (see `schema.sql`):
+ * `(node_id UNINDEXED, title, scopes_text, invariants_text, l1_digest, body_markdown)`.
  */
 function executeFtsMatch(
   database: DatabaseSync,
   matchQuery: string,
   query: FtsSearchQuery,
   limit: number,
+  options?: { readonly forceStatuses?: readonly EpistemicStatus[] },
 ): readonly FtsSearchHit[] {
   const conditions: string[] = ["nodes_fts MATCH ?"];
   const parameters: Array<string | number> = [matchQuery];
 
   const allowlistConditions: string[] = [];
-  if (query.allowedStatuses !== undefined) {
+  if (options?.forceStatuses !== undefined) {
+    if (options.forceStatuses.length === 0) {
+      return [];
+    }
+    allowlistConditions.push(`status IN (${placeholders(options.forceStatuses.length)})`);
+    parameters.push(...options.forceStatuses);
+  } else if (query.allowedStatuses !== undefined) {
     if (query.allowedStatuses.length === 0) {
       return [];
     }
     allowlistConditions.push(`status IN (${placeholders(query.allowedStatuses.length)})`);
     parameters.push(...query.allowedStatuses);
+  } else if (query.includeRetired !== true && query.include_retired !== true) {
+    // Default out retired records (`WOS-204`); `DQS=0` requires single-quoted SQL literals.
+    allowlistConditions.push("status NOT IN ('archived', 'superseded')");
   }
   if (query.allowedDeliveries !== undefined) {
     if (query.allowedDeliveries.length === 0) {
@@ -344,31 +447,100 @@ function executeFtsMatch(
     parameters.push(...excluded);
   }
 
-  parameters.push(limit);
+  // Overfetch so authority + inbound-hub reranking can promote higher-trust docs inside top `limit`.
+  const candidateLimit = Math.min(FTS_LIMIT_MAX, Math.max(limit * 3, 25));
+  parameters.push(candidateLimit);
+  const bm25Expr = `bm25(nodes_fts, 0.0, ${SEARCH_FIELD_WEIGHTS.title}, ${SEARCH_FIELD_WEIGHTS.scopesText}, ${SEARCH_FIELD_WEIGHTS.invariantsText}, ${SEARCH_FIELD_WEIGHTS.l1Digest}, ${SEARCH_FIELD_WEIGHTS.bodyMarkdown})`;
   const sql = [
     "SELECT",
     "node_id,",
-    "bm25(nodes_fts) AS rank_value,",
+    `${bm25Expr} AS rank_value,`,
     "snippet(nodes_fts, 5, '', '', ' … ', 12) AS snippet_text",
     "FROM nodes_fts",
     `WHERE ${conditions.join(" AND ")}`,
-    "ORDER BY bm25(nodes_fts) ASC",
+    `ORDER BY ${bm25Expr} ASC`,
     "LIMIT ?",
   ].join(" ");
 
   const rows = database.prepare(sql).all(...parameters) as ReadonlyArray<SqlRow>;
-  return rows.map((row) => {
+  if (rows.length === 0) {
+    return [];
+  }
+
+  const nodeIds = rows.map((row) => asString(row.node_id));
+  const idPlaceholders = placeholders(nodeIds.length);
+  const statusRows = database
+    .prepare(`SELECT id, status FROM nodes WHERE id IN (${idPlaceholders})`)
+    .all(...nodeIds) as ReadonlyArray<SqlRow>;
+  const statusById = new Map<string, EpistemicStatus>();
+  for (const statusRow of statusRows) {
+    statusById.set(asString(statusRow.id), asString(statusRow.status) as EpistemicStatus);
+  }
+
+  const inboundRows = database
+    .prepare(
+      `SELECT target_id, count(*) AS inbound_count FROM node_edges WHERE is_external_uri = 0 AND target_id IN (${idPlaceholders}) GROUP BY target_id`,
+    )
+    .all(...nodeIds) as ReadonlyArray<SqlRow>;
+  const inboundCountById = new Map<string, number>();
+  for (const inboundRow of inboundRows) {
+    inboundCountById.set(asString(inboundRow.target_id), asNumber(inboundRow.inbound_count));
+  }
+
+  const ranked = rows.map((row) => {
     const nodeId = asString(row.node_id);
     const rank = asNumber(row.rank_value);
-    // SQLite FTS5 `bm25()` is negative for matching rows; normalize to a positive score.
-    // Rank 0 (zero idf) can occur for degenerate corpora; collapse to the smallest positive
-    // number so the contract's "positive lexicalScore" invariant always holds.
-    const lexicalScore = rank < 0 ? -rank : Number.MIN_VALUE;
+    const rawBm25 = rank < 0 ? -rank : Number.MIN_VALUE;
+    const status = statusById.get(nodeId) ?? "exploratory";
+    const authorityMultiplier = SEARCH_AUTHORITY_MULTIPLIERS[status] ?? 1.0;
+    const inboundBonus = computeInboundHubBonus(inboundCountById.get(nodeId) ?? 0);
+    const lexicalScore = rawBm25 * authorityMultiplier * (1 + inboundBonus);
     const snippet = asNullableString(row.snippet_text);
     return snippet !== null && snippet.length > 0
       ? { nodeId, lexicalScore, snippet }
       : { nodeId, lexicalScore };
   });
+
+  ranked.sort((left, right) => {
+    if (right.lexicalScore !== left.lexicalScore) {
+      return right.lexicalScore - left.lexicalScore;
+    }
+    return left.nodeId < right.nodeId ? -1 : left.nodeId > right.nodeId ? 1 : 0;
+  });
+
+  return ranked.slice(0, limit);
+}
+
+/**
+ * Resolves the active successor node ID for a `superseded` node by walking `supersedes` edges
+ * (guarded against cycles). Returns `null` when no active successor exists.
+ */
+function findActiveSuccessorId(database: DatabaseSync, supersededId: string): string | null {
+  const visited = new Set<string>([supersededId]);
+  const queue: string[] = [supersededId];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const rows = database
+      .prepare(
+        "SELECT e.source_id, n.status FROM node_edges e JOIN nodes n ON n.id = e.source_id WHERE e.verb = 'supersedes' AND e.target_id = ? ORDER BY e.source_id ASC",
+      )
+      .all(currentId) as ReadonlyArray<SqlRow>;
+    for (const row of rows) {
+      const candidateId = asString(row.source_id);
+      const status = asString(row.status) as EpistemicStatus;
+      if (visited.has(candidateId)) {
+        continue;
+      }
+      visited.add(candidateId);
+      if (status !== "archived" && status !== "superseded") {
+        return candidateId;
+      }
+      if (status === "superseded") {
+        queue.push(candidateId);
+      }
+    }
+  }
+  return null;
 }
 
 /** Reads one `index_meta.value`, treating a missing key as `null`. */
@@ -444,6 +616,14 @@ function createIndexStoreWithClose(
   database.exec(getSidecarBootstrapSql("index.sqlite"));
 
   let closed = false;
+  let glossarySynonyms: GlossarySynonymMap | null = null;
+
+  const ensureGlossarySynonyms = (): GlossarySynonymMap => {
+    if (glossarySynonyms === null) {
+      glossarySynonyms = loadGlossarySynonymMapFromDb(database);
+    }
+    return glossarySynonyms;
+  };
 
   return {
     database,
@@ -462,6 +642,10 @@ function createIndexStoreWithClose(
         options?.forceRebuild !== true &&
         isIndexSnapshotCurrent(database, snapshot, snapshotDigest)
       ) {
+        glossarySynonyms = buildGlossarySynonymMap(
+          snapshot.nodes,
+          MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+        );
         return {
           ...summarizeUnchangedIndex(database, snapshot, snapshotDigest),
           durationMs: Math.max(0, Date.now() - startedAt),
@@ -657,6 +841,11 @@ function createIndexStoreWithClose(
         },
       );
 
+      glossarySynonyms = buildGlossarySynonymMap(
+        snapshot.nodes,
+        MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+      );
+
       return {
         ...partial,
         durationMs: Math.max(0, Date.now() - startedAt),
@@ -749,36 +938,54 @@ function createIndexStoreWithClose(
 
     searchFts(query: FtsSearchQuery): readonly FtsSearchHit[] {
       const limit = clampFtsLimit(query.limit);
-      const rawTokens = tokenizeFts5Query(query.queryText);
-      if (rawTokens.length === 0) {
+      const matchPair = buildSearchMatchPair(query.queryText, ensureGlossarySynonyms());
+      if (matchPair === null) {
         return [];
       }
-      const contentTokens = rawTokens.filter(
-        (tok) => tok.length >= 2 && !FTS_FALLBACK_STOPWORDS.has(tok.toLowerCase()),
-      );
-      const effectiveTokens = contentTokens.length > 0 ? contentTokens : rawTokens;
-
-      const andMatch =
-        effectiveTokens.length === rawTokens.length
-          ? escapeFts5Query(query.queryText)
-          : effectiveTokens.map((tok) => quoteFts5Token(tok)).join(" AND ");
-      if (andMatch === null || andMatch.length === 0) {
-        return [];
-      }
-      const andHits = executeFtsMatch(database, andMatch, query, limit);
+      const andHits = executeFtsMatch(database, matchPair.andMatch, query, limit);
       if (andHits.length > 0) {
         return andHits;
       }
-      // Precision-first: retry content tokens with OR so partially-overlapping documents are
-      // still discoverable without matching English stopwords like `and` or `the` everywhere.
-      const orMatch =
-        effectiveTokens.length === rawTokens.length
-          ? buildFts5MatchQuery(query.queryText, "OR")
-          : effectiveTokens.map((tok) => quoteFts5Token(tok)).join(" OR ");
-      if (orMatch === null || orMatch.length === 0 || orMatch === andMatch) {
+      if (matchPair.orMatch === null) {
         return [];
       }
-      return executeFtsMatch(database, orMatch, query, limit);
+      // Precision-first: retry content tokens with OR so partially-overlapping documents are
+      // still discoverable without matching English stopwords like `and` or `the` everywhere.
+      return executeFtsMatch(database, matchPair.orMatch, query, limit);
+    },
+
+    searchTombstones(query: FtsSearchQuery): readonly SearchTombstoneNotice[] {
+      const matchPair = buildSearchMatchPair(query.queryText, ensureGlossarySynonyms());
+      if (matchPair === null) {
+        return [];
+      }
+      const limit = clampFtsLimit(query.limit);
+      let supersededHits = executeFtsMatch(database, matchPair.andMatch, query, limit, {
+        forceStatuses: ["superseded"],
+      });
+      if (supersededHits.length === 0 && matchPair.orMatch !== null) {
+        supersededHits = executeFtsMatch(database, matchPair.orMatch, query, limit, {
+          forceStatuses: ["superseded"],
+        });
+      }
+      const tombstones: SearchTombstoneNotice[] = [];
+      const seen = new Set<string>();
+      for (const hit of supersededHits) {
+        if (seen.has(hit.nodeId)) {
+          continue;
+        }
+        const successorId = findActiveSuccessorId(database, hit.nodeId);
+        if (successorId === null) {
+          continue;
+        }
+        seen.add(hit.nodeId);
+        tombstones.push({
+          supersededNodeId: hit.nodeId,
+          supersededByNodeId: successorId,
+          notice: `TOMBSTONE: ${hit.nodeId} is superseded by ${successorId}`,
+        });
+      }
+      return tombstones;
     },
 
     close(): void {

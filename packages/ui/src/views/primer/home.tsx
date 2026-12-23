@@ -58,6 +58,7 @@ import {
   RichMarkdownArticle,
   type PlanningDraft,
 } from "../../design-system/index.js";
+import { copyTextToClipboard, type HostCopyTextFn } from "../../design-system/clipboard.js";
 import { createPrimerTranslator, type PrimerTranslateFn } from "./locales.js";
 import {
   countOnboardingCommits,
@@ -132,6 +133,8 @@ export interface PrimerOnboardingViewProps {
   readonly globalAiSettings?: AiGlobalSettings | null;
   readonly supportsCodingAgentHandoff?: boolean;
   readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
+  readonly copyText?: HostCopyTextFn;
+  readonly preferHostCopyFirst?: boolean;
   readonly onHandoffInitiated?: (session: ActiveHandoffSession) => void;
   readonly onReconnectBackup?: (vaultSlug: string) => void | Promise<void>;
 }
@@ -163,6 +166,10 @@ export interface HomeViewExtendedProps extends HomeViewProps {
   readonly supportsCodingAgentHandoff?: boolean;
   /** Optional Plane A coding-agent handoff delivery mode (`D023` §1, `WOS-182`). */
   readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
+  /** Optional host-native or host-RPC clipboard writer (`WOS-212`). */
+  readonly copyText?: HostCopyTextFn;
+  /** Prefer `copyText` ahead of browser Clipboard APIs (e.g. VS Code Webviews). */
+  readonly preferHostCopyFirst?: boolean;
   /** Optional callback to reconnect a matched backup (`D018` / `D022`). */
   readonly onReconnectBackup?: (vaultSlug: string) => void | Promise<void>;
 }
@@ -349,21 +356,6 @@ function folderSlugFromPath(folderPath: string | undefined | null): string {
   }
   const parts = clean.split(/[\\/]+/u).filter((p) => p.length > 0);
   return parts.at(-1) ?? "";
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    const nav = globalThis.navigator as
-      | { readonly clipboard?: { readonly writeText?: (value: string) => Promise<void> } }
-      | undefined;
-    if (typeof nav?.clipboard?.writeText === "function") {
-      await nav.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Ignore clipboard restrictions in headless or sandboxed environments.
-  }
-  return false;
 }
 
 /**
@@ -673,6 +665,8 @@ export function PrimerOnboardingView({
   globalAiSettings: propGlobalAiSettings,
   supportsCodingAgentHandoff,
   codingAgentHandoffMode: propHandoffMode,
+  copyText,
+  preferHostCopyFirst,
   onHandoffInitiated,
   onReconnectBackup,
 }: PrimerOnboardingViewProps): JSX.Element {
@@ -984,7 +978,10 @@ export function PrimerOnboardingView({
 
         let copiedToClipboard = false;
         if (resolvedMode === "clipboard-prompt") {
-          copiedToClipboard = await copyTextToClipboard(copyablePrompt);
+          copiedToClipboard = await copyTextToClipboard(copyablePrompt, {
+            hostCopyText: copyText,
+            preferHostFirst: preferHostCopyFirst,
+          });
         }
 
         const message =
@@ -1023,6 +1020,8 @@ export function PrimerOnboardingView({
     onHandoffInitiated,
     onOnboardingCompleted,
     onboardingPlanningDraft.mode,
+    preferHostCopyFirst,
+    copyText,
     rpc,
     scope.workspacePath,
     storageMode,
@@ -1780,6 +1779,8 @@ export function HomeView({
   onHandoffAction,
   supportsCodingAgentHandoff,
   codingAgentHandoffMode,
+  copyText,
+  preferHostCopyFirst,
   onReconnectBackup,
   onJumpToWorkspace,
 }: HomeViewExtendedProps): JSX.Element {
@@ -1799,6 +1800,7 @@ export function HomeView({
   const [handoffCopiedFlash, setHandoffCopiedFlash] = useState<boolean>(false);
   const [peekState, setPeekState] = useState<HomeMarginPeekState | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
+  const handoffPromptRef = useRef<HTMLPreElement | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef<boolean>(true);
 
@@ -2015,12 +2017,16 @@ export function HomeView({
     if (!activeHandoff) {
       return;
     }
-    void copyTextToClipboard(activeHandoff.copyablePrompt).then((copied) => {
+    void copyTextToClipboard(activeHandoff.copyablePrompt, {
+      hostCopyText: copyText,
+      preferHostFirst: preferHostCopyFirst,
+      fallbackSelectElement: handoffPromptRef.current,
+    }).then((copied) => {
       if (copied && mountedRef.current) {
         setHandoffCopiedFlash(true);
       }
     });
-  }, [activeHandoff]);
+  }, [activeHandoff, copyText, preferHostCopyFirst]);
 
   if (noWorkspaceActive) {
     return (
@@ -2048,6 +2054,8 @@ export function HomeView({
         {...(globalAiSettings !== undefined ? { globalAiSettings } : {})}
         {...(supportsCodingAgentHandoff !== undefined ? { supportsCodingAgentHandoff } : {})}
         {...(codingAgentHandoffMode !== undefined ? { codingAgentHandoffMode } : {})}
+        {...(copyText !== undefined ? { copyText } : {})}
+        {...(preferHostCopyFirst !== undefined ? { preferHostCopyFirst } : {})}
         onHandoffInitiated={handleHandoffInitiated}
         {...(onReconnectBackup !== undefined ? { onReconnectBackup } : {})}
       />
@@ -2119,6 +2127,9 @@ export function HomeView({
                     </button>
                   </div>
                   <pre
+                    ref={(el) => {
+                      handoffPromptRef.current = el;
+                    }}
                     className="ww-onb-prompt-box ww-onb-prompt-box-embedded"
                     data-home-handoff-prompt="true"
                   >
@@ -2157,7 +2168,13 @@ export function HomeView({
                     </button>
                   </div>
                   {handoffPromptExpanded ? (
-                    <pre className="ww-onb-prompt-box" data-home-handoff-prompt="true">
+                    <pre
+                      ref={(el) => {
+                        handoffPromptRef.current = el;
+                      }}
+                      className="ww-onb-prompt-box"
+                      data-home-handoff-prompt="true"
+                    >
                       {activeHandoff.copyablePrompt}
                     </pre>
                   ) : null}

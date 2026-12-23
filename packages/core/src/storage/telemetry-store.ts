@@ -30,6 +30,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import type { AudiencePosture } from "../contracts/compiler.js";
 import type {
+  AmbientSignalRecord,
   MetabolismCadence,
   MetabolismRunInput,
   MetabolismRunRecord,
@@ -42,11 +43,19 @@ import type {
   SessionGuardrailCoverageRecord,
   SessionWatermarkCursor,
   SessionWatermarkCursorInput,
+  SweepJournalEntry,
+  SweepJournalRecord,
+  SweepLeaseRecord,
 } from "../contracts/metabolism.js";
 import {
+  AMBIENT_SIGNAL_META_KEY_PREFIX,
+  AMBIENT_SIGNAL_PROMOTION_THRESHOLD,
+  formatAmbientSignalMetaKey,
   formatSessionCaptureCheckpointMetaKey,
   formatSessionGuardrailCoverageMetaKey,
   formatSessionWatermarkMetaKey,
+  formatSweepJournalMetaKey,
+  formatSweepLeaseMetaKey,
   normalizeSessionCaptureCheckpointRecord,
   parseSessionCaptureCheckpoint,
   parseSessionGuardrailCoverage,
@@ -57,6 +66,8 @@ import {
   SESSION_CAPTURE_CHECKPOINT_META_KEY_PREFIX,
   SESSION_GUARDRAIL_COVERAGE_META_KEY_PREFIX,
   SESSION_WATERMARK_META_KEY_PREFIX,
+  SWEEP_JOURNAL_MAX_ENTRIES,
+  SWEEP_LEASE_DEFAULT_TTL_MS,
 } from "../contracts/metabolism.js";
 import type { ModelTier, NodeType, ScopeSelector } from "../contracts/ontology.js";
 import type {
@@ -85,6 +96,17 @@ type ProposalReviewEventInput = Parameters<
 >[0];
 
 type SqlRow = Record<string, unknown>;
+
+export interface AmbientSignalInput {
+  readonly topicKey: string;
+  readonly evidenceRef?: string;
+  readonly evidenceRefs?: readonly string[];
+  readonly observedAt?: string;
+}
+
+export type AcquireSweepLeaseResult =
+  | { readonly acquired: true; readonly lease: SweepLeaseRecord }
+  | { readonly acquired: false; readonly activeLease: SweepLeaseRecord };
 
 /**
  * `TelemetryStoreContract` plus the underlying connection, so integration code and tests can
@@ -115,6 +137,27 @@ export interface TelemetryStore extends TelemetryStoreContract {
     input: SessionGuardrailCoverageInput,
   ): SessionGuardrailCoverageRecord;
   listSessionGuardrailCoverages(workspaceId: string): readonly SessionGuardrailCoverageRecord[];
+  /** Hidden bounded rolling Sweeper continuity journal (`WOS-206`). */
+  getSweepJournal(workspaceId: string): SweepJournalRecord | null;
+  appendSweepJournalEntry(workspaceId: string, entry: SweepJournalEntry): SweepJournalRecord;
+  /** Ambient-only signal accumulator (`count >= 2` promotion threshold, `WOS-206`). */
+  getAmbientSignal(workspaceId: string, topicKey: string): AmbientSignalRecord | null;
+  recordAmbientSignal(workspaceId: string, input: AmbientSignalInput): AmbientSignalRecord;
+  promoteAmbientSignal(
+    workspaceId: string,
+    topicKey: string,
+    promotedAt?: string,
+  ): AmbientSignalRecord | null;
+  listAmbientSignals(workspaceId: string): readonly AmbientSignalRecord[];
+  /** Transactional `BEGIN IMMEDIATE` single-flight Sweep lease (`WOS-206`). */
+  getSweepLease(workspaceId: string): SweepLeaseRecord | null;
+  acquireSweepLease(
+    workspaceId: string,
+    ownerId: string,
+    ttlMs?: number,
+    options?: { readonly runId?: string; readonly nowMs?: number },
+  ): AcquireSweepLeaseResult;
+  releaseSweepLease(workspaceId: string, ownerId: string): boolean;
 }
 
 /* -------------------------------------------------------------------------------------------- */
@@ -427,6 +470,114 @@ function requireCheckpointId(value: unknown, field: string): string {
     );
   }
   return value.trim();
+}
+
+function parseSweepJournalRecord(
+  rawJson: string | null,
+  expectedWorkspaceId: string,
+): SweepJournalRecord | null {
+  if (typeof rawJson !== "string" || rawJson.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      readonly workspaceId?: unknown;
+      readonly entries?: unknown;
+      readonly updatedAt?: unknown;
+    };
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const workspaceId = typeof parsed.workspaceId === "string" ? parsed.workspaceId.trim() : "";
+    if (workspaceId !== expectedWorkspaceId || !Array.isArray(parsed.entries)) {
+      return null;
+    }
+    const entries = parsed.entries
+      .filter((entry): entry is SweepJournalEntry => typeof entry === "object" && entry !== null)
+      .slice(-SWEEP_JOURNAL_MAX_ENTRIES);
+    const updatedAt =
+      typeof parsed.updatedAt === "string" && parsed.updatedAt.trim().length > 0
+        ? parsed.updatedAt.trim()
+        : new Date(0).toISOString();
+    return { workspaceId, entries, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+function parseAmbientSignalRecord(
+  rawJson: string | null,
+  expectedTopicKey: string,
+): AmbientSignalRecord | null {
+  if (typeof rawJson !== "string" || rawJson.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      readonly topicKey?: unknown;
+      readonly count?: unknown;
+      readonly evidenceRefs?: unknown;
+      readonly firstSeenAt?: unknown;
+      readonly lastSeenAt?: unknown;
+      readonly promotedAt?: unknown;
+    };
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const topicKey = typeof parsed.topicKey === "string" ? parsed.topicKey.trim() : "";
+    const count =
+      typeof parsed.count === "number" && Number.isFinite(parsed.count)
+        ? Math.max(0, Math.trunc(parsed.count))
+        : -1;
+    if (topicKey !== expectedTopicKey || count < 0) {
+      return null;
+    }
+    const evidenceRefs = Array.isArray(parsed.evidenceRefs)
+      ? parsed.evidenceRefs.filter((ref): ref is string => typeof ref === "string" && ref.trim().length > 0)
+      : [];
+    const firstSeenAt =
+      typeof parsed.firstSeenAt === "string" && parsed.firstSeenAt.trim().length > 0
+        ? parsed.firstSeenAt.trim()
+        : new Date(0).toISOString();
+    const lastSeenAt =
+      typeof parsed.lastSeenAt === "string" && parsed.lastSeenAt.trim().length > 0
+        ? parsed.lastSeenAt.trim()
+        : firstSeenAt;
+    const promotedAt =
+      typeof parsed.promotedAt === "string" && parsed.promotedAt.trim().length > 0
+        ? parsed.promotedAt.trim()
+        : null;
+    return { topicKey, count, evidenceRefs, firstSeenAt, lastSeenAt, promotedAt };
+  } catch {
+    return null;
+  }
+}
+
+function parseSweepLeaseRecord(rawJson: string | null): SweepLeaseRecord | null {
+  if (typeof rawJson !== "string" || rawJson.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      readonly runId?: unknown;
+      readonly ownerId?: unknown;
+      readonly acquiredAt?: unknown;
+      readonly expiresAt?: unknown;
+    };
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const runId = typeof parsed.runId === "string" ? parsed.runId.trim() : "";
+    const ownerId = typeof parsed.ownerId === "string" ? parsed.ownerId.trim() : "";
+    const acquiredAt = typeof parsed.acquiredAt === "string" ? parsed.acquiredAt.trim() : "";
+    const expiresAt = typeof parsed.expiresAt === "string" ? parsed.expiresAt.trim() : "";
+    if (!runId || !ownerId || !acquiredAt || !expiresAt || Number.isNaN(Date.parse(expiresAt))) {
+      return null;
+    }
+    return { runId, ownerId, acquiredAt, expiresAt };
+  } catch {
+    return null;
+  }
 }
 
 /** Closes a raw connection, tolerating a connection the caller already closed. */
@@ -1138,6 +1289,216 @@ class SqliteTelemetryStore implements TelemetryStore {
     return [...bySession.values()].sort((left, right) =>
       left.sessionId < right.sessionId ? -1 : left.sessionId > right.sessionId ? 1 : 0,
     );
+  }
+
+  /* ------------------------------------------------------------------------------------------ */
+  /* Sprint 19 Sweep Journal, Ambient Signal Accumulator & Cooperative Lease (`WOS-206`)        */
+  /* ------------------------------------------------------------------------------------------ */
+
+  getSweepJournal(workspaceId: string): SweepJournalRecord | null {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const metaKey = formatSweepJournalMetaKey(ws);
+    return parseSweepJournalRecord(readMetaValue(this.#database, metaKey), ws);
+  }
+
+  appendSweepJournalEntry(workspaceId: string, entry: SweepJournalEntry): SweepJournalRecord {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const metaKey = formatSweepJournalMetaKey(ws);
+
+    return withTransaction(this.#database, () => {
+      const existing = parseSweepJournalRecord(readMetaValue(this.#database, metaKey), ws);
+      const nextEntries = [...(existing?.entries ?? []), entry].slice(-SWEEP_JOURNAL_MAX_ENTRIES);
+      const record: SweepJournalRecord = {
+        workspaceId: ws,
+        entries: nextEntries,
+        updatedAt: entry.finishedAt || new Date().toISOString(),
+      };
+      this.#database
+        .prepare(
+          `INSERT INTO telemetry_meta (key, value) VALUES (?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(metaKey, JSON.stringify(record));
+      return record;
+    });
+  }
+
+  getAmbientSignal(workspaceId: string, topicKey: string): AmbientSignalRecord | null {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const topic = requireCheckpointId(topicKey, "topicKey");
+    const metaKey = formatAmbientSignalMetaKey(ws, topic);
+    return parseAmbientSignalRecord(readMetaValue(this.#database, metaKey), topic);
+  }
+
+  recordAmbientSignal(workspaceId: string, input: AmbientSignalInput): AmbientSignalRecord {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const topic = requireCheckpointId(input.topicKey, "topicKey");
+    const metaKey = formatAmbientSignalMetaKey(ws, topic);
+    const observedAt =
+      typeof input.observedAt === "string" && input.observedAt.trim().length > 0
+        ? input.observedAt.trim()
+        : new Date().toISOString();
+    const incomingRefs = [
+      ...(typeof input.evidenceRef === "string" && input.evidenceRef.trim().length > 0
+        ? [input.evidenceRef.trim()]
+        : []),
+      ...(input.evidenceRefs ?? [])
+        .map((ref) => ref.trim())
+        .filter((ref) => ref.length > 0),
+    ];
+
+    return withTransaction(this.#database, () => {
+      const existing = parseAmbientSignalRecord(readMetaValue(this.#database, metaKey), topic);
+      const mergedRefs = [...new Set([...(existing?.evidenceRefs ?? []), ...incomingRefs])];
+      const nextCount = (existing?.count ?? 0) + 1;
+      const record: AmbientSignalRecord = {
+        topicKey: topic,
+        count: nextCount,
+        evidenceRefs: mergedRefs,
+        firstSeenAt: existing?.firstSeenAt ?? observedAt,
+        lastSeenAt: observedAt,
+        promotedAt: existing?.promotedAt ?? null,
+      };
+      this.#database
+        .prepare(
+          `INSERT INTO telemetry_meta (key, value) VALUES (?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(metaKey, JSON.stringify(record));
+      return record;
+    });
+  }
+
+  promoteAmbientSignal(
+    workspaceId: string,
+    topicKey: string,
+    promotedAt?: string,
+  ): AmbientSignalRecord | null {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const topic = requireCheckpointId(topicKey, "topicKey");
+    const metaKey = formatAmbientSignalMetaKey(ws, topic);
+    const timestamp =
+      typeof promotedAt === "string" && promotedAt.trim().length > 0
+        ? promotedAt.trim()
+        : new Date().toISOString();
+
+    return withTransaction(this.#database, () => {
+      const existing = parseAmbientSignalRecord(readMetaValue(this.#database, metaKey), topic);
+      if (existing === null) {
+        return null;
+      }
+      if (existing.promotedAt !== null) {
+        return existing;
+      }
+      if (existing.count < AMBIENT_SIGNAL_PROMOTION_THRESHOLD) {
+        return existing;
+      }
+      const updated: AmbientSignalRecord = {
+        ...existing,
+        promotedAt: timestamp,
+      };
+      this.#database
+        .prepare(
+          `INSERT INTO telemetry_meta (key, value) VALUES (?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(metaKey, JSON.stringify(updated));
+      return updated;
+    });
+  }
+
+  listAmbientSignals(workspaceId: string): readonly AmbientSignalRecord[] {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const prefix = `${AMBIENT_SIGNAL_META_KEY_PREFIX}${ws}:`;
+    const upperBound = `${AMBIENT_SIGNAL_META_KEY_PREFIX}${ws};`;
+    const rows = this.#database
+      .prepare("SELECT key, value FROM telemetry_meta WHERE key >= ? AND key < ?")
+      .all(prefix, upperBound) as readonly { readonly key?: unknown; readonly value?: unknown }[];
+
+    const signals: AmbientSignalRecord[] = [];
+    for (const row of rows) {
+      const key = typeof row.key === "string" ? row.key : null;
+      if (key === null || !key.startsWith(prefix)) {
+        continue;
+      }
+      const topic = key.slice(prefix.length);
+      const record = parseAmbientSignalRecord(
+        typeof row.value === "string" ? row.value : null,
+        topic,
+      );
+      if (record !== null) {
+        signals.push(record);
+      }
+    }
+    return signals.sort((left, right) =>
+      left.topicKey < right.topicKey ? -1 : left.topicKey > right.topicKey ? 1 : 0,
+    );
+  }
+
+  getSweepLease(workspaceId: string): SweepLeaseRecord | null {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const metaKey = formatSweepLeaseMetaKey(ws);
+    return parseSweepLeaseRecord(readMetaValue(this.#database, metaKey));
+  }
+
+  acquireSweepLease(
+    workspaceId: string,
+    ownerId: string,
+    ttlMs: number = SWEEP_LEASE_DEFAULT_TTL_MS,
+    options?: { readonly runId?: string; readonly nowMs?: number },
+  ): AcquireSweepLeaseResult {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const owner = requireCheckpointId(ownerId, "ownerId");
+    const metaKey = formatSweepLeaseMetaKey(ws);
+    const effectiveTtlMs =
+      typeof ttlMs === "number" && Number.isFinite(ttlMs) && ttlMs > 0
+        ? Math.trunc(ttlMs)
+        : SWEEP_LEASE_DEFAULT_TTL_MS;
+    const nowMs =
+      typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+        ? Math.trunc(options.nowMs)
+        : Date.now();
+
+    return withTransaction(this.#database, () => {
+      const existing = parseSweepLeaseRecord(readMetaValue(this.#database, metaKey));
+      if (existing !== null) {
+        const expiresAtMs = Date.parse(existing.expiresAt);
+        if (expiresAtMs > nowMs && existing.ownerId !== owner) {
+          return { acquired: false, activeLease: existing };
+        }
+      }
+      const lease: SweepLeaseRecord = {
+        runId:
+          typeof options?.runId === "string" && options.runId.trim().length > 0
+            ? options.runId.trim()
+            : randomUUID(),
+        ownerId: owner,
+        acquiredAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + effectiveTtlMs).toISOString(),
+      };
+      this.#database
+        .prepare(
+          `INSERT INTO telemetry_meta (key, value) VALUES (?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(metaKey, JSON.stringify(lease));
+      return { acquired: true, lease };
+    });
+  }
+
+  releaseSweepLease(workspaceId: string, ownerId: string): boolean {
+    const ws = requireCheckpointId(workspaceId, "workspaceId");
+    const owner = requireCheckpointId(ownerId, "ownerId");
+    const metaKey = formatSweepLeaseMetaKey(ws);
+
+    return withTransaction(this.#database, () => {
+      const existing = parseSweepLeaseRecord(readMetaValue(this.#database, metaKey));
+      if (existing === null || existing.ownerId !== owner) {
+        return false;
+      }
+      this.#database.prepare("DELETE FROM telemetry_meta WHERE key = ?").run(metaKey);
+      return true;
+    });
   }
 
   close(): void {

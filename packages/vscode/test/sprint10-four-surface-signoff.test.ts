@@ -822,7 +822,7 @@ test(
       },
     });
     t.after(() => disposeDshHost());
-    assert.equal(registeredDshTools.size, 7, "DSH Host must register all 7 canonical tools");
+    assert.equal(registeredDshTools.size, 6, "DSH Host must register all 6 canonical model-facing tools");
     assert.ok(registeredDshRpcFetch !== null, "DSH Host must register /api/wikiwiz/rpc");
 
     const dshBrowserRpc = createFetchRpcClient({
@@ -945,13 +945,12 @@ test(
       (toolsListFrame.result as { tools: Array<{ name: string }> }).tools ?? []
     ).map((tool) => tool.name);
     assert.deepEqual(mcpToolNames, [
-      "context_compile",
+      "wikiwiz_search",
       "node_read",
       "graph_impact",
-      "proposals_submit",
-      "wikiwiz_search",
       "wikiwiz_check",
       "wikiwiz_capture",
+      "proposals_submit",
     ]);
 
     // -------------------------------------------------------------------------

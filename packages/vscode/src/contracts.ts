@@ -63,6 +63,11 @@ export const WIKIWIZ_WEBVIEW_MESSAGE_TYPES = [
   "ww:theme-sync",
   "ww:open-external",
   "ww:focus-target",
+  "ww:copy-text",
+  "ww:copy-text-result",
+  "ww:visibility-changed",
+  "ww:reload-window",
+  "ww:open-extensions",
 ] as const;
 
 export type WikiWizWebviewMessageType = (typeof WIKIWIZ_WEBVIEW_MESSAGE_TYPES)[number];
@@ -118,15 +123,46 @@ export interface WikiWizWebviewFocusTargetMessage {
   readonly initialSearchQuery?: string;
 }
 
+export interface WikiWizWebviewCopyTextMessage {
+  readonly type: "ww:copy-text";
+  readonly requestId: string;
+  readonly text: string;
+}
+
+export interface WikiWizWebviewCopyTextResultMessage {
+  readonly type: "ww:copy-text-result";
+  readonly requestId: string;
+  readonly copied: boolean;
+}
+
+export interface WikiWizWebviewVisibilityChangedMessage {
+  readonly type: "ww:visibility-changed";
+  readonly visible: boolean;
+}
+
+export interface WikiWizWebviewReloadWindowMessage {
+  readonly type: "ww:reload-window";
+}
+
+export interface WikiWizWebviewOpenExtensionsMessage {
+  readonly type: "ww:open-extensions";
+  readonly query?: string;
+}
+
 export type WikiWizWebviewToExtensionMessage =
   | WikiWizWebviewRpcRequestMessage
   | WikiWizWebviewReadyMessage
-  | WikiWizWebviewOpenExternalMessage;
+  | WikiWizWebviewOpenExternalMessage
+  | WikiWizWebviewCopyTextMessage
+  | WikiWizWebviewReloadWindowMessage
+  | WikiWizWebviewOpenExtensionsMessage;
 
 export type WikiWizExtensionToWebviewMessage =
   | WikiWizWebviewRpcResponseMessage
   | WikiWizWebviewThemeSyncMessage
-  | WikiWizWebviewFocusTargetMessage;
+  | WikiWizWebviewFocusTargetMessage
+  | WikiWizWebviewCopyTextResultMessage
+  | WikiWizWebviewVisibilityChangedMessage;
 
 export type WikiWizWebviewEnvelope =
   | WikiWizWebviewToExtensionMessage

@@ -24,7 +24,7 @@ import type {
 import { containsDomNode } from "./custom-dropdown.js";
 
 /** Single UI version fallback aligned with the active release cut (`D016`, `WOS-97`). */
-export const WIKIWIZ_UI_VERSION = "1.0.1" as const;
+export const WIKIWIZ_UI_VERSION = "1.1.0" as const;
 
 /** Public GitHub Issues URL for quiet user feedback (`D016` §4). */
 export const WIKIWIZ_FEEDBACK_URL = "https://github.com/wizmodget/wikiwiz/issues" as const;

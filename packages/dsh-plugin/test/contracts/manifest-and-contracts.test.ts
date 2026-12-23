@@ -206,7 +206,10 @@ describe("wikiwiz-dsh-plugin manifest, assets & Cut 2 contracts", () => {
     for (const method of WIKIWIZ_RPC_METHODS) {
       assert.equal(isWikiWizRpcMethod(method), true);
     }
-    assert.equal(WIKIWIZ_RPC_METHODS.length, 47);
+    assert.equal(WIKIWIZ_RPC_METHODS.length, 50);
+    assert.equal(isWikiWizRpcMethod("changes.undoSweep"), true);
+    assert.equal(isWikiWizRpcMethod("update.apply"), true);
+    assert.equal(isWikiWizRpcMethod("app.copyText"), true);
     assert.equal(isWikiWizRpcMethod("proposals.getRevision"), true);
     assert.equal(isWikiWizRpcMethod("storage.getStatus"), true);
     assert.equal(isWikiWizRpcMethod("changes.listRecent"), true);

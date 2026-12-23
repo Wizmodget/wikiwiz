@@ -4949,11 +4949,10 @@ WikiWiz prevents narrow single-issue fixes that silently break wider architectur
 
 1. \`wikiwiz_search\` — fast BM25 + scope discovery (~100 tokens/page).
 2. \`node_read\` — read \`L0\` (~30 tokens) or \`L1\` (~200 tokens) first; load \`L2\` only to cite, audit, or update.
-3. \`wikiwiz_check\` — run **before proposing fixes/plans/tickets** (\`paths\` and/or \`scopes\`), before editing governed files, and again after the final edit (\`changes_summary\`) before \`git commit\`, \`merge\`, \`push\`, or finishing a milestone.
+3. \`wikiwiz_check\` — run **before proposing fixes/plans/tickets** (\`paths\` and/or \`scopes\`; optional \`include_context: true\` for bounded causal context and \`posture: "external-claims"\` for shipped-only checks), before editing governed files, and again after the final edit (\`changes_summary\`) before \`git commit\`, \`merge\`, \`push\`, or finishing a milestone.
 4. \`wikiwiz_capture\` — record live human rulings (\`decision-hint\`), runtime traps (\`landmine-trap\`), \`design-research\`, or \`working-note\` immediately.
 5. \`proposals_submit\` — stage valid Markdown Context Diffs (\`create-node\`, \`patch-node\`, \`supersede-node\`, \`flag-needs-review\`, \`archive-node\`) into **Inbox**.
 6. \`graph_impact\` — inspect lineage, staleness cascades, contradictions, and tombstones before refactors.
-7. \`context_compile\` — compile one bounded multi-node pack on demand for causal neighborhood context.
 
 ## 3. Verify guardrails and related docs (\`wikiwiz_check\`)
 

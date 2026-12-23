@@ -79,7 +79,7 @@ function submissionFor(): ProposalSubmission {
 }
 
 test("the service implements every locked RPC method", () => {
-  assert.equal(WIKIWIZ_RPC_METHODS.length, 47);
+  assert.equal(WIKIWIZ_RPC_METHODS.length, 50);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("proposals.getRevision"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.configurePlanning"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.register"), true);
@@ -88,6 +88,7 @@ test("the service implements every locked RPC method", () => {
   assert.equal(WIKIWIZ_RPC_METHODS.includes("app.updateSettings"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("storage.getStatus"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("changes.listRecent"), true);
+  assert.equal(WIKIWIZ_RPC_METHODS.includes("changes.undoSweep"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("approvals.getSettings"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.setConnectionEdge"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.rename"), true);
@@ -97,6 +98,8 @@ test("the service implements every locked RPC method", () => {
   assert.equal(WIKIWIZ_RPC_METHODS.includes("onboarding.initialize"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("ai.saveApiKey"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("ai.handoffAction"), true);
+  assert.equal(WIKIWIZ_RPC_METHODS.includes("update.apply"), true);
+  assert.equal(WIKIWIZ_RPC_METHODS.includes("app.copyText"), true);
 });
 
 test("every locked RPC method answers coherently on one vault", async (t) => {

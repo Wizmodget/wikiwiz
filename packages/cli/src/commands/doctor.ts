@@ -36,7 +36,11 @@ import {
   defaultTranscriptAdapters,
   isNodeSqliteAvailable,
   isSupportedNodeSqliteVersion,
+  openTelemetryStore,
+  readVaultSnapshot,
 } from "@wikiwiz/core";
+import { auditVaultEntropy } from "@wikiwiz/core/gardener/drift-audit.js";
+import type { VaultEntropyReport } from "@wikiwiz/core";
 import { createWikiWizMcpServer } from "@wikiwiz/mcp";
 import {
   CANONICAL_WIKIWIZ_SKILL_MD,
@@ -181,6 +185,8 @@ export interface DoctorReport {
   readonly fixes: readonly string[];
   /** Informational observations that do not make the install unhealthy (uncommitted docs, one vault). */
   readonly notices: readonly string[];
+  /** Vault Entropy & Code-over-Doc self-audit report for the active vault (`WOS-208`, CLI only). */
+  readonly vaultEntropy: VaultEntropyReport | null;
   /** Offline config check status (`"configured"` verifies files & in-process probe, not a live host). */
   readonly status: "configured" | "problems-found";
   readonly healthy: boolean;
@@ -827,7 +833,41 @@ export async function runDoctorCommand(
     workspacePath !== null && manifest !== null
       ? readUncommittedWikiFiles(workspacePath, manifest)
       : [];
+  let vaultEntropy: VaultEntropyReport | null = null;
+  if (workspacePath !== null && manifest !== null) {
+    try {
+      const snapshot = readVaultSnapshot({
+        workspaceRoot: workspacePath,
+        mode: "git-ref",
+        includeInherited: false,
+      });
+      const telemetryDbPath = path.resolve(
+        workspacePath,
+        manifest.storage.telemetryStore || ".wikiwiz/telemetry.sqlite",
+      );
+      if (fs.existsSync(telemetryDbPath)) {
+        const telemetryStore = openTelemetryStore(telemetryDbPath);
+        try {
+          vaultEntropy = auditVaultEntropy(snapshot, {
+            telemetryStore,
+            workspaceId: snapshot.manifest.workspace.id,
+          });
+        } finally {
+          telemetryStore.close();
+        }
+      } else {
+        vaultEntropy = auditVaultEntropy(snapshot);
+      }
+    } catch {
+      vaultEntropy = null;
+    }
+  }
   const notices: string[] = [];
+  if (vaultEntropy !== null && vaultEntropy.findings.length > 0) {
+    notices.push(
+      `Vault entropy: ${vaultEntropy.metrics.microLandmineClusters} micro-landmine cluster(s), ${vaultEntropy.metrics.amendmentChains} amendment chain(s), ${vaultEntropy.metrics.codeOverDocCandidates} code-over-doc candidate(s).`,
+    );
+  }
   if (uncommittedWikiFiles.length > 0) {
     notices.push(
       `${uncommittedWikiFiles.length} uncommitted file(s) under ${manifest?.workspace.nodesDir ?? "wiki"}/ — run \`wikiwiz sync\` to publish them with an isolated index.`,
@@ -898,8 +938,8 @@ export async function runDoctorCommand(
     ),
     pillar(
       5,
-      tools.length >= 7 ? "pass" : "fail",
-      tools.length >= 7
+      tools.length >= 6 ? "pass" : "fail",
+      tools.length >= 6
         ? `MCP advertises ${tools.length} tools: ${tools.join(", ")}.`
         : `MCP advertises ${tools.length} tool(s)${handshakeOk ? "" : ` (${handshakeDetail})`}.`,
     ),
@@ -961,6 +1001,7 @@ export async function runDoctorCommand(
     pillars,
     fixes,
     notices,
+    vaultEntropy,
     status: pillars.every((entry) => entry.status !== "fail") && fixes.length === 0 ? "configured" : "problems-found",
     healthy: pillars.every((entry) => entry.status !== "fail") && fixes.length === 0,
     networkCalls: 0,
@@ -1209,6 +1250,16 @@ function formatDoctorReport(report: DoctorReport): string {
       : []),
     ...(report.notices.length > 0
       ? ["Notices:", ...report.notices.map((notice) => `  - ${notice}`), ""]
+      : []),
+    ...(report.vaultEntropy !== null
+      ? [
+          "Vault Entropy & Code-over-Doc:",
+          `  live nodes: ${report.vaultEntropy.totalLiveNodes}, landmines: ${report.vaultEntropy.landmineCount}, micro-landmine clusters: ${report.vaultEntropy.metrics.microLandmineClusters}, amendment chains: ${report.vaultEntropy.metrics.amendmentChains}, code-over-doc candidates: ${report.vaultEntropy.metrics.codeOverDocCandidates}`,
+          ...report.vaultEntropy.findings.map(
+            (finding) => `  - [${finding.kind}] ${finding.summary} -> ${finding.suggestedAction}`,
+          ),
+          "",
+        ]
       : []),
   ];
   return lines.join("\n");

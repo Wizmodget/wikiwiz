@@ -21,15 +21,14 @@ import { fileURLToPath } from "node:url";
 
 const CLI_PATH = fileURLToPath(new URL("./index.js", import.meta.url));
 
-/** The locked seven-tool registry every harness publishes (`D007`, `D013`). */
+/** The locked six-tool model-facing registry every harness publishes (`D007`, `D013`, `WOS-203`). */
 const CANONICAL_TOOL_NAMES = [
-  "context_compile",
+  "wikiwiz_search",
   "node_read",
   "graph_impact",
-  "proposals_submit",
-  "wikiwiz_search",
   "wikiwiz_check",
   "wikiwiz_capture",
+  "proposals_submit",
 ].sort();
 
 const MANIFEST_YAML = [
@@ -217,5 +216,315 @@ describe("wikiwiz mcp — stdio MCP server entrypoint", () => {
     assert.equal(run.status, 0, `a vault-less server must still exit 0: ${run.stderr}`);
     assert.ok(run.frames.some((frame) => frame.id === 1 && frame.result !== undefined));
     assert.ok(run.frames.some((frame) => frame.id === 2 && Array.isArray(frame.result?.["tools"])));
+  });
+});
+
+interface ManagedSeparateFixture {
+  readonly home: string;
+  readonly wikiwizHome: string;
+  readonly registryPath: string;
+  readonly codeRepo: string;
+  readonly worktreeDir: string;
+  readonly managedVault: string;
+}
+
+function seedManagedSeparateFixture(t: TestContext): ManagedSeparateFixture {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wos195-mcp-")));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const home = path.join(root, "home");
+  const wikiwizHome = path.join(home, ".wikiwiz");
+  const registryPath = path.join(wikiwizHome, "registry.json");
+  const codeRepo = path.join(root, "orbit");
+  const worktreeDir = path.join(root, "orbit-wt-a");
+  const managedVault = path.join(wikiwizHome, "vaults", "orbit");
+
+  fs.mkdirSync(path.join(codeRepo, "src"), { recursive: true });
+  fs.mkdirSync(path.join(managedVault, ".wikiwiz"), { recursive: true });
+  fs.mkdirSync(path.join(managedVault, "wiki", "landmines"), { recursive: true });
+
+  // Seed code repository (zero `.wikiwiz/` pointer files inside).
+  execFileSync("git", ["init", "-q", "-b", "main", codeRepo], { encoding: "utf8" });
+  fs.writeFileSync(path.join(codeRepo, "src", "app.ts"), "export const value = 1;\n", "utf8");
+  execFileSync("git", ["-C", codeRepo, "add", "-A"], { encoding: "utf8" });
+  execFileSync(
+    "git",
+    [
+      "-C",
+      codeRepo,
+      "-c",
+      "user.name=WOS-195",
+      "-c",
+      "user.email=wos195@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-q",
+      "-m",
+      "seed code repo",
+    ],
+    { encoding: "utf8" },
+  );
+  execFileSync("git", ["-C", codeRepo, "worktree", "add", "-q", "-b", "feat/wt-a", worktreeDir, "main"], {
+    encoding: "utf8",
+  });
+
+  // Seed managed-separate vault repository.
+  execFileSync("git", ["init", "-q", "-b", "main", managedVault], { encoding: "utf8" });
+  fs.writeFileSync(path.join(managedVault, ".wikiwiz", "config.yaml"), MANIFEST_YAML, "utf8");
+  fs.writeFileSync(
+    path.join(managedVault, ".gitignore"),
+    [".wikiwiz/*.sqlite", ".wikiwiz/*.sqlite-shm", ".wikiwiz/*.sqlite-wal", ""].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(path.join(managedVault, "wiki", "landmines", "guarded.md"), FIXTURE_NODE, "utf8");
+  execFileSync("git", ["-C", managedVault, "add", "-A"], { encoding: "utf8" });
+  execFileSync(
+    "git",
+    [
+      "-C",
+      managedVault,
+      "-c",
+      "user.name=WOS-195",
+      "-c",
+      "user.email=wos195@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-q",
+      "-m",
+      "seed managed vault",
+    ],
+    { encoding: "utf8" },
+  );
+
+  const commonDir = fs.realpathSync(
+    execFileSync("git", ["-C", codeRepo, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      encoding: "utf8",
+    }).trim(),
+  );
+  fs.writeFileSync(
+    path.join(wikiwizHome, "storage-bindings.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        bindings: [
+          {
+            canonicalProjectKey: commonDir,
+            projectRoot: codeRepo,
+            workspaceId: "mcp-fixture",
+            workspaceName: "MCP Fixture Workspace",
+            isGitRepo: true,
+            mode: "managed-separate",
+            managedVaultPath: managedVault,
+            updatedAt: "2026-12-23T00:00:00.000Z",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  fs.writeFileSync(
+    registryPath,
+    JSON.stringify(
+      {
+        version: 1,
+        workspaces: [
+          {
+            workspaceId: "mcp-fixture",
+            name: "MCP Fixture Workspace",
+            workspacePath: managedVault,
+            boundaryMode: "walled-garden",
+            updatedAt: "2026-12-23T00:00:00.000Z",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  return { home, wikiwizHome, registryPath, codeRepo, worktreeDir, managedVault };
+}
+
+function runGlobalMcp(fixture: ManagedSeparateFixture, methods: readonly string[]): McpRun {
+  const input = [
+    initializeFrame(),
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    ...methods,
+  ]
+    .join("\n")
+    .concat("\n");
+  const result = spawnSync(
+    process.execPath,
+    [CLI_PATH, "mcp", "--workspace-registry", fixture.registryPath],
+    {
+      cwd: fixture.home,
+      encoding: "utf8",
+      input,
+      maxBuffer: 32 * 1024 * 1024,
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        HOME: fixture.home,
+        WIKIWIZ_HOME: fixture.wikiwizHome,
+        WIKIWIZ_WORKSPACE: "",
+        WIKIWIZ_SESSION_ID: "",
+      },
+    },
+  );
+  assert.equal(result.error, undefined, `failed to spawn global wikiwiz mcp: ${String(result.error)}`);
+  const lines = result.stdout.split("\n").filter((line) => line.trim().length > 0);
+  const frames = lines.map((line) => JSON.parse(line) as JsonRpcFrame);
+  return { status: result.status ?? -1, frames, stdout: result.stdout, stderr: result.stderr };
+}
+
+function runClaudePreToolUse(
+  fixture: ManagedSeparateFixture,
+  cwd: string,
+  payload: Readonly<Record<string, unknown>>,
+): { readonly status: number; readonly decision: string | null; readonly stdout: string; readonly stderr: string } {
+  const result = spawnSync(
+    process.execPath,
+    [CLI_PATH, "hook", "pre-tool-use", "--harness", "claude-code"],
+    {
+      cwd,
+      encoding: "utf8",
+      input: JSON.stringify(payload),
+      maxBuffer: 16 * 1024 * 1024,
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        HOME: fixture.home,
+        WIKIWIZ_HOME: fixture.wikiwizHome,
+        WIKIWIZ_WORKSPACE: "",
+        WIKIWIZ_SESSION_ID: "",
+      },
+    },
+  );
+  assert.equal(result.error, undefined, `failed to spawn wikiwiz hook pre-tool-use: ${String(result.error)}`);
+  let decision: string | null = null;
+  if (result.stdout.trim().length > 0) {
+    const parsed = JSON.parse(result.stdout) as {
+      readonly hookSpecificOutput?: { readonly permissionDecision?: string };
+    };
+    decision = parsed.hookSpecificOutput?.permissionDecision ?? null;
+  }
+  return { status: result.status ?? -1, decision, stdout: result.stdout, stderr: result.stderr };
+}
+
+describe("WOS-195: managed-separate MCP -> hook coverage canonicalization", () => {
+  it("unlocks pre-tool-use when wikiwiz_check passes the managed-separate projectRoot", (t) => {
+    const fixture = seedManagedSeparateFixture(t);
+
+    // 1. Before any wikiwiz_check, editing src/app.ts in codeRepo is blocked.
+    const blocked = runClaudePreToolUse(fixture, fixture.codeRepo, {
+      hook_event_name: "PreToolUse",
+      session_id: "claude-managed-primary",
+      cwd: fixture.codeRepo,
+      tool_name: "Edit",
+      tool_input: { file_path: path.join(fixture.codeRepo, "src", "app.ts") },
+    });
+    assert.equal(blocked.decision, "deny", `expected deny before check: ${blocked.stdout} ${blocked.stderr}`);
+
+    // 2. Global MCP wikiwiz_check called with codeRepo (NOT managedVault) records coverage in managedVault.
+    const mcp = runGlobalMcp(fixture, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "wikiwiz_check",
+          arguments: {
+            workspace_path: fixture.codeRepo,
+            paths: ["src/app.ts"],
+            plan_summary: "Update app value",
+          },
+        },
+      }),
+    ]);
+    assert.equal(mcp.status, 0, mcp.stderr);
+    const checkFrame = mcp.frames.find((frame) => frame.id === 2);
+    assert.equal(checkFrame?.result?.["isError"], undefined, JSON.stringify(checkFrame));
+    assert.equal(
+      fs.existsSync(path.join(fixture.codeRepo, ".wikiwiz")),
+      false,
+      "managed-separate code repo must remain pointer-free",
+    );
+
+    // 3. Subsequent pre-tool-use on codeRepo sees the unlock from managedVault telemetry.sqlite.
+    const allowed = runClaudePreToolUse(fixture, fixture.codeRepo, {
+      hook_event_name: "PreToolUse",
+      session_id: "claude-managed-primary",
+      cwd: fixture.codeRepo,
+      tool_name: "Edit",
+      tool_input: { file_path: path.join(fixture.codeRepo, "src", "app.ts") },
+    });
+    assert.notEqual(allowed.decision, "deny", `expected allow after check: ${allowed.stdout} ${allowed.stderr}`);
+  });
+
+  it("unlocks pre-tool-use from a linked worktreeRoot and preserves WOS-174 commit-gate isolation", (t) => {
+    const fixture = seedManagedSeparateFixture(t);
+
+    // 1. Global MCP wikiwiz_check called with the linked worktreeDir unlocks edits in that worktree.
+    const mcp = runGlobalMcp(fixture, [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "wikiwiz_check",
+          arguments: {
+            workspace_path: fixture.worktreeDir,
+            paths: ["src/app.ts"],
+            plan_summary: "Update app value inside linked worktree",
+          },
+        },
+      }),
+    ]);
+    assert.equal(mcp.status, 0, mcp.stderr);
+    const checkFrame = mcp.frames.find((frame) => frame.id === 2);
+    assert.equal(checkFrame?.result?.["isError"], undefined, JSON.stringify(checkFrame));
+
+    // 2. Editing src/app.ts inside worktreeDir is allowed and records a worktree-scoped pending edit.
+    const wtEdit = runClaudePreToolUse(fixture, fixture.worktreeDir, {
+      hook_event_name: "PreToolUse",
+      session_id: "claude-managed-wt",
+      cwd: fixture.worktreeDir,
+      tool_name: "Edit",
+      tool_input: { file_path: path.join(fixture.worktreeDir, "src", "app.ts") },
+    });
+    assert.notEqual(wtEdit.decision, "deny", `expected worktree edit allow: ${wtEdit.stdout} ${wtEdit.stderr}`);
+
+    // 3. Committing inside worktreeDir is blocked until a post-edit wikiwiz_check clears it.
+    const wtCommit = runClaudePreToolUse(fixture, fixture.worktreeDir, {
+      hook_event_name: "PreToolUse",
+      session_id: "claude-managed-wt",
+      cwd: fixture.worktreeDir,
+      tool_name: "Bash",
+      tool_input: { command: 'git commit -m "wt-a change"' },
+    });
+    assert.equal(wtCommit.decision, "deny", `expected worktree commit blocked: ${wtCommit.stdout} ${wtCommit.stderr}`);
+
+    // 4. Committing inside primary codeRepo is NOT blocked by worktreeDir's pending edit (WOS-174).
+    const primaryCommit = runClaudePreToolUse(fixture, fixture.codeRepo, {
+      hook_event_name: "PreToolUse",
+      session_id: "claude-managed-wt",
+      cwd: fixture.codeRepo,
+      tool_name: "Bash",
+      tool_input: { command: 'git commit -m "primary change"' },
+    });
+    assert.notEqual(
+      primaryCommit.decision,
+      "deny",
+      `primary commit must not be blocked by worktreeDir pending edit: ${primaryCommit.stdout} ${primaryCommit.stderr}`,
+    );
+
+    assert.equal(fs.existsSync(path.join(fixture.codeRepo, ".wikiwiz")), false);
+    assert.equal(fs.existsSync(path.join(fixture.worktreeDir, ".wikiwiz")), false);
   });
 });

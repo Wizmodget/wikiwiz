@@ -18,7 +18,7 @@ To let you know when bug fixes and new versions are released, the WikiWiz UI and
 
 - **Enabled by default, easy to disable:** Toggle off **Automatic update checks** in **Settings → Updates**, or set any of `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`. Automatic checks also skip in `--json` and non-TTY CLI invocations.
 - **Zero custom servers and zero identifiers:** Checks send a plain, unauthenticated `GET https://registry.npmjs.org/wikiwiz/latest` request with no custom headers, no machine or user IDs, no workspace metadata, and no installed-version query parameters. Version comparison runs strictly locally.
-- **Cached and fail-open:** Results are cached locally in `~/.wikiwiz/update-check.json` for 24 hours, time out quickly (`<= 2500ms`), and fail silently when offline.
+- **Cached and fail-open:** Results are cached locally in `~/.wikiwiz/update-check.json` for 4 hours, time out quickly (`<= 2500ms`), and fail silently when offline.
 - **Agent paths stay strictly offline:** `wikiwiz mcp` and `wikiwiz hook` never perform update checks.
 
 ## 3. Passive Distribution Metrics Only

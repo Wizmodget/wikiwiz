@@ -13,6 +13,8 @@ import type { TestContext } from "node:test";
 import {
   APP_CHECK_UPDATE_METHOD,
   APP_UPDATE_SETTINGS_METHOD,
+  UPDATE_APPLY_METHOD,
+  UPDATE_APPLY_RPC_TIMEOUT_MS,
   UPDATE_CHECK_CACHE_FILENAME,
   UPDATE_CHECK_DEFAULT_REGISTRY_URL,
   UPDATE_CHECK_DEFAULT_RELEASE_URL,
@@ -20,9 +22,11 @@ import {
   UPDATE_CHECK_PREFERENCES_FILENAME,
   UPDATE_CHECK_TTL_MS,
   WikiWizHostError,
+  applySelfUpdate,
   checkForUpdates,
   compareSemver,
   createWikiWizHostService,
+  detectInstallProvenance,
   detectUpdateCheckOptOutEnvVar,
   getUpdateCheckSettings,
   isNewerVersion,
@@ -281,6 +285,355 @@ test("strict fail-open on offline errors, timeouts, non-2xx HTTP, and malformed 
   });
   assert.equal(badPayload.status, "error");
   assert.equal(badPayload.latestVersion, null);
+
+  // D014 invariant: failed/timed-out cold-start checks NEVER write update-check.json or claim up-to-date.
+  assert.equal(fs.existsSync(path.join(homeDir, UPDATE_CHECK_CACHE_FILENAME)), false);
+  assert.equal(offline.fromCache, false);
+  assert.equal(timedOut.fromCache, false);
+  assert.equal(http503.fromCache, false);
+  assert.equal(badPayload.fromCache, false);
+  assert.equal(offline.releaseNotesUrl, UPDATE_CHECK_DEFAULT_RELEASE_URL);
+  assert.equal(UPDATE_CHECK_TTL_MS, 4 * 60 * 60 * 1000);
+});
+
+test("detectInstallProvenance classifies all 6 installation modes deterministically", () => {
+  // 1. DSH
+  assert.deepEqual(detectInstallProvenance({ hostChannel: "dsh" }), {
+    installProvenance: "dsh",
+    canSelfUpdate: false,
+    selfUpdateUnsupportedReason: "Update in Plugin Manager.",
+    manualUpgradeCommand: null,
+  });
+
+  // 2. VS Code dev vs prod (with and without installExtension)
+  assert.deepEqual(detectInstallProvenance({ hostChannel: "vscode", extensionMode: 2 }), {
+    installProvenance: "source-checkout",
+    canSelfUpdate: false,
+    selfUpdateUnsupportedReason: "Installed from local source.",
+    manualUpgradeCommand: null,
+  });
+  assert.deepEqual(
+    detectInstallProvenance({ hostChannel: "vscode", extensionMode: 1, vscodeCanInstallExtension: true }),
+    {
+      installProvenance: "vscode",
+      canSelfUpdate: true,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: null,
+    },
+  );
+  assert.deepEqual(
+    detectInstallProvenance({ hostChannel: "vscode", extensionMode: 1, vscodeCanInstallExtension: false }),
+    {
+      installProvenance: "vscode",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Open Extensions to update.",
+      manualUpgradeCommand: null,
+    },
+  );
+
+  // 3. Ephemeral runners
+  for (const runnerPath of [
+    "/tmp/.npm/_npx/12345/node_modules/wikiwiz/dist/bin.js",
+    "/Users/dev/.cache/pnpm/dlx/abc/node_modules/wikiwiz/dist/bin.js",
+    "/tmp/bunx-501-wikiwiz/node_modules/wikiwiz/dist/bin.js",
+  ]) {
+    assert.deepEqual(
+      detectInstallProvenance({
+        hostChannel: "cli",
+        entryPath: runnerPath,
+        realpathSync: (p) => p,
+        existsSync: () => false,
+      }),
+      {
+        installProvenance: "ephemeral-npx",
+        canSelfUpdate: false,
+        selfUpdateUnsupportedReason: null,
+        manualUpgradeCommand: "npm install -g wikiwiz",
+      },
+    );
+  }
+
+  // 4. Source checkout (.git or monorepo)
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/Users/dev/WikiWiz/packages/cli/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: (p) => p === "/Users/dev/WikiWiz/.git",
+    }),
+    {
+      installProvenance: "source-checkout",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Installed from local source.",
+      manualUpgradeCommand: null,
+    },
+  );
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/Users/dev/WikiWiz/packages/cli/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: (p) =>
+        p === "/Users/dev/WikiWiz/pnpm-workspace.yaml" ||
+        p === "/Users/dev/WikiWiz/packages/cli/package.json",
+    }),
+    {
+      installProvenance: "source-checkout",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Installed from local source.",
+      manualUpgradeCommand: null,
+    },
+  );
+
+  // 5. Read-only package managers (Nix, Homebrew Cellar, pnpm global)
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/nix/store/abc-wikiwiz/lib/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+    }),
+    {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    },
+  );
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/opt/homebrew/Cellar/wikiwiz/1.0.0/libexec/lib/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+    }),
+    {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    },
+  );
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/Users/dev/Library/pnpm/global/5/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+    }),
+    {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "pnpm add -g wikiwiz",
+    },
+  );
+
+  // 6. Writable vs non-writable npm-global & missing npm
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+      accessSync: () => undefined,
+      whichNpm: () => "/usr/local/bin/npm",
+    }),
+    {
+      installProvenance: "npm-global",
+      canSelfUpdate: true,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    },
+  );
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+      accessSync: () => {
+        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      },
+      whichNpm: () => "/usr/local/bin/npm",
+    }),
+    {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Permission denied for global install.",
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    },
+  );
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+      accessSync: () => undefined,
+      whichNpm: () => null,
+    }),
+    {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "npm is not available on PATH.",
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    },
+  );
+
+  // 7. Unknown
+  assert.deepEqual(
+    detectInstallProvenance({
+      hostChannel: "cli",
+      entryPath: "/opt/custom/bin/wikiwiz",
+      realpathSync: (p) => p,
+      existsSync: () => false,
+    }),
+    {
+      installProvenance: "unknown",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    },
+  );
+});
+
+test("applySelfUpdate executes writable npm-global upgrade, refreshes cache & harnesses, and guards failures", async (t) => {
+  const homeDir = makeTempHome(t);
+  const execCalls: Array<{ file: string; args: readonly string[]; timeout: number }> = [];
+
+  // 1. Success path with harness refresh + cache write
+  const applied = await applySelfUpdate({
+    homeDir,
+    env: {},
+    hostChannel: "cli",
+    currentVersion: "1.0.0",
+    targetVersion: "1.2.0",
+    entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+    realpathSync: (p) => p,
+    existsSync: () => false,
+    accessSync: () => undefined,
+    whichNpm: () => "/usr/local/bin/npm",
+    now: () => Date.parse("2026-12-23T12:00:00.000Z"),
+    execFileImpl: async (file, args, opts) => {
+      execCalls.push({ file, args, timeout: opts.timeout });
+      return { stdout: "added 1 package", stderr: "" };
+    },
+    refreshInstalledHarnesses: async () => ["claude-code", "antigravity"],
+  });
+  assert.equal(applied.applied, true);
+  assert.equal(applied.previousVersion, "1.0.0");
+  assert.equal(applied.installedVersion, "1.2.0");
+  assert.equal(applied.installProvenance, "npm-global");
+  assert.equal(applied.restartRequired, true);
+  assert.equal(applied.canReloadHost, false);
+  assert.equal(applied.restartHint, "Restart editor to apply.");
+  assert.equal(applied.manualFallbackCommand, null);
+  assert.deepEqual(applied.refreshedHarnesses, ["claude-code", "antigravity"]);
+  assert.equal(applied.error, null);
+  assert.deepEqual(execCalls, [
+    {
+      file: "/usr/local/bin/npm",
+      args: ["install", "-g", "wikiwiz@latest", "--no-audit", "--no-fund"],
+      timeout: UPDATE_APPLY_RPC_TIMEOUT_MS,
+    },
+  ]);
+
+  // Cache should now report up-to-date for 1.2.0 without hitting network
+  const afterCheck = await checkForUpdates({
+    homeDir,
+    env: {},
+    currentVersion: "1.2.0",
+    now: () => Date.parse("2026-12-23T12:05:00.000Z"),
+    fetchImpl: async () => {
+      throw new Error("should not fetch from network when cache was updated");
+    },
+  });
+  assert.equal(afterCheck.status, "up-to-date");
+  assert.equal(afterCheck.fromCache, true);
+
+  // 2. Unsupported provenance (dsh) never spawns a subprocess
+  let spawnedForDsh = false;
+  const dshBlocked = await applySelfUpdate({
+    homeDir,
+    hostChannel: "dsh",
+    currentVersion: "1.0.0",
+    execFileImpl: async () => {
+      spawnedForDsh = true;
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(spawnedForDsh, false);
+  assert.equal(dshBlocked.applied, false);
+  assert.equal(dshBlocked.installProvenance, "dsh");
+  assert.equal(dshBlocked.error, "Update in Plugin Manager.");
+  assert.equal(dshBlocked.manualFallbackCommand, null);
+
+  // 3. EACCES failure returns clean fallback command
+  const permDenied = await applySelfUpdate({
+    homeDir,
+    hostChannel: "cli",
+    currentVersion: "1.0.0",
+    entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+    realpathSync: (p) => p,
+    existsSync: () => false,
+    accessSync: () => undefined,
+    whichNpm: () => "/usr/local/bin/npm",
+    execFileImpl: async () => {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    },
+  });
+  assert.equal(permDenied.applied, false);
+  assert.equal(permDenied.manualFallbackCommand, "npm install -g wikiwiz");
+  assert.equal(permDenied.error, "Permission denied for global install.");
+
+  // 4. Refresh failure does not fail an already-applied upgrade
+  const refreshWarned = await applySelfUpdate({
+    homeDir,
+    hostChannel: "cli",
+    currentVersion: "1.0.0",
+    targetVersion: "1.3.0",
+    entryPath: "/usr/local/lib/node_modules/wikiwiz/dist/bin.js",
+    realpathSync: (p) => p,
+    existsSync: () => false,
+    accessSync: () => undefined,
+    whichNpm: () => "/usr/local/bin/npm",
+    execFileImpl: async () => ({ stdout: "", stderr: "" }),
+    refreshInstalledHarnesses: async () => {
+      throw new Error("config warning");
+    },
+  });
+  assert.equal(refreshWarned.applied, true);
+  assert.deepEqual(refreshWarned.refreshedHarnesses, []);
+
+  // 5. RPC handler `update.apply` delegates to host `applyUpdate` override when supplied
+  const hostHandle = createWikiWizHostService({
+    defaultWorkspacePath: homeDir,
+    updateCheck: {
+      homeDir,
+      defaultHostChannel: "vscode",
+      applyUpdate: async (params) => ({
+        applied: true,
+        previousVersion: "1.0.0",
+        installedVersion: params.targetVersion ?? "1.2.0",
+        installProvenance: "vscode",
+        restartRequired: true,
+        canReloadHost: true,
+        restartHint: "Reload window to apply.",
+        manualFallbackCommand: null,
+        error: null,
+      }),
+    },
+  });
+  t.after(() => hostHandle.close());
+  const rpcApplied = await hostHandle.service[UPDATE_APPLY_METHOD](
+    { targetVersion: "1.2.0" },
+    {},
+  );
+  assert.equal(rpcApplied.applied, true);
+  assert.equal(rpcApplied.installProvenance, "vscode");
+  assert.equal(rpcApplied.canReloadHost, true);
+  assert.equal(rpcApplied.installedVersion, "1.2.0");
 });
 
 test("host-aware upgrade instructions match D016 channels", () => {

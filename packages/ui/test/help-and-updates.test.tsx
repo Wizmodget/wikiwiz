@@ -254,7 +254,7 @@ test("HelpMenuPopover renders plain-English Why & How copy, version, manual chec
   }
 });
 
-test("UpdateBanner stays strictly zero-noise unless status is update-available, and supports copy + dismiss", () => {
+test("UpdateBanner stays strictly zero-noise unless status is update-available, and supports copy + dismiss", async () => {
   for (const status of ["up-to-date", "disabled", "offline", "error"] as const) {
     assert.equal(
       shouldShowUpdateBanner(makeUpdateResult({ status }), false),
@@ -281,11 +281,16 @@ test("UpdateBanner stays strictly zero-noise unless status is update-available, 
     const root = createStandaloneRoot(asNode(container), asDocument(env.document));
 
     let dismissed = 0;
+    const copiedTexts: string[] = [];
     root.render(
       <UpdateBanner
         result={makeUpdateResult()}
         dismissed={false}
         t={makeTranslator(enMessages)}
+        copyText={async (text) => {
+          copiedTexts.push(text);
+          return true;
+        }}
         onDismiss={() => {
           dismissed += 1;
         }}
@@ -295,8 +300,12 @@ test("UpdateBanner stays strictly zero-noise unless status is update-available, 
 
     const banner = container.querySelector('[data-wikiwiz-update-banner="true"]');
     assert.ok(banner);
-    assert.match(container.textContent, /Update available \(v1\.0\.0\)/u);
-    assert.match(container.textContent, /Run npm install -g wikiwiz to update\./u);
+    assert.match(container.textContent, /v1\.0\.0 available/u);
+    assert.equal(
+      (container.textContent.match(/npm install -g wikiwiz/gu) ?? []).length,
+      1,
+      "UpdateBanner must never duplicate upgradeCommand alongside upgradeHint",
+    );
 
     const cmd = container.querySelector('[data-wikiwiz-update-command="true"]');
     assert.ok(cmd);
@@ -307,7 +316,9 @@ test("UpdateBanner stays strictly zero-noise unless status is update-available, 
     ) as FakeElement | null;
     assert.ok(copyBtn);
     copyBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     flushPendingWork();
+    assert.deepEqual(copiedTexts, ["npm install -g wikiwiz"]);
     assert.equal(copyBtn.textContent, "Copied");
 
     const releaseLink = container.querySelector(
@@ -551,12 +562,12 @@ test("UpdateBanner strips raw backticks from upgradeHint and WikiWebShell forwar
     env.document.body.appendChild(container);
     const root = createStandaloneRoot(asNode(container), asDocument(env.document));
 
-    // 1. Raw backticks in runtime upgradeHint never leak onto screen.
+    // 1. Raw backticks in runtime upgradeHint never leak onto screen (when no command chip overrides it).
     root.render(
       <UpdateBanner
         result={makeUpdateResult({
-          upgradeHint: "Run `npm install -g wikiwiz` to update.",
-          upgradeCommand: "npm install -g wikiwiz",
+          upgradeHint: "Update via `Plugin Manager` to get the latest release.",
+          upgradeCommand: null,
         })}
         dismissed={false}
         t={makeTranslator(enMessages)}
@@ -567,7 +578,7 @@ test("UpdateBanner strips raw backticks from upgradeHint and WikiWebShell forwar
     const hint = container.querySelector('[data-wikiwiz-update-hint="true"]');
     assert.ok(hint);
     assert.equal(hint.textContent.includes("`"), false, "UpdateBanner must strip raw markdown backticks");
-    assert.equal(hint.textContent, "Run npm install -g wikiwiz to update.");
+    assert.match(hint.textContent, /Update via Plugin Manager to get the latest release\./u);
 
     // 2. WikiWebShell forwards host.updateChannel to app.checkUpdate and interpolates unexpanded host strings.
     const checkCalls: AppCheckUpdateParams[] = [];
@@ -642,7 +653,7 @@ test("UpdateBanner strips raw backticks from upgradeHint and WikiWebShell forwar
       false,
       "shell must interpolate {version} even when hostTranslator drops params",
     );
-    assert.match(banner.textContent, /Update available \(v1\.2\.0\)/u);
+    assert.match(banner.textContent, /v1\.2\.0 available/u);
 
     root.unmount();
   } finally {

@@ -8,7 +8,7 @@ WikiWiz runs directly inside your coding harness (native lifecycle hooks + compa
 
 ### Token Footprint & Pull-First Architecture
 
-- **7 canonical pull-first MCP tools** (`wikiwiz_search`, `node_read`, `wikiwiz_check`, `wikiwiz_capture`, `proposals_submit`, `graph_impact`, `context_compile`), plus the optional `wikiwiz_open` MCP App launcher (`8` model-facing tools with `--ui-apps`; `2` app-only UI RPC bridge tools hidden via `visibility: ["app"]`).
+- **6 canonical pull-first MCP tools** (`wikiwiz_search`, `node_read`, `graph_impact`, `wikiwiz_check`, `wikiwiz_capture`, `proposals_submit`), plus the optional `wikiwiz_open` MCP App launcher (`7` model-facing tools with `--ui-apps`; `2` app-only UI RPC bridge tools hidden via `visibility: ["app"]`).
 - **Zero bulk preloading:** `<= 250`-token Turn-1 map over MCP (`<= 350` in DSH), ~100-token search hits, and tiered reads (`L0` ~30 tokens, `L1` ~200 tokens) before loading full `L2` Markdown.
 
 ### How WikiWiz Compares
@@ -30,7 +30,7 @@ WikiWiz runs directly inside your coding harness (native lifecycle hooks + compa
 
 - **`wikiwiz mcp` and `wikiwiz hook` run 100% offline** with zero outbound network calls.
 - **Zero telemetry and zero npm `postinstall` beacons.** Published packages ship with zero runtime npm dependencies and zero install-time network callbacks.
-- **Privacy-respecting passive update checks (opt-out).** To let you know when a newer version is available, the WikiWiz UI and interactive CLI check public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) at most once every 24 hours with zero user IDs, version parameters, or workspace data. You can disable this anytime in **Settings → Updates** or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
+- **Privacy-respecting passive update checks (opt-out).** To let you know when a newer version is available, the WikiWiz UI and interactive CLI check public npm release metadata (`GET https://registry.npmjs.org/wikiwiz/latest`) at most once every 4 hours with zero user IDs, version parameters, or workspace data. You can disable this anytime in **Settings → Updates** or via `WIKIWIZ_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, `CI=true`, or `WIKIWIZ_NO_TELEMETRY=1`.
 - **Zero collection of sensitive data.** WikiWiz never collects PII, IP addresses, repository names, file paths, or source code.
 - **Local `.wikiwiz/telemetry.sqlite` stays strictly on disk.** It is a gitignored local SQLite file inside your own workspace recording session guardrail coverage and local Sweeper runs — it is never transmitted off your machine.
 - **Passive distribution metrics only.** Download and install counts come solely from public/maintainer registry counters (npm, VS Code Marketplace, Open VSX, GitHub Releases/Traffic) and cookieless website analytics on `wizmodget.com`.
@@ -80,19 +80,19 @@ WikiWiz separates harnesses into two clear modes reported verbatim by `wikiwiz d
 
 | Harness | Install / Wiring | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Google Antigravity 2.0** (`antigravity`) | `wikiwiz install antigravity` | 7 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop`) | Native Adapter | MCP App UI (`SEP-1865`) |
-| **DeepSeek Harness (DSH)** (`dsh`) | `wikiwiz-dsh-plugin` | In-process (7 tools) | Native Hook (in-process) | Native Hook (in-process) | Native Hook (`turn/end`) | Native Adapter | Native UI (left sidebar) |
-| **VS Code (Copilot Agent Mode)** (`vscode`) | `wikiwiz install vscode` + `.vsix` | 7 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop`) | Not exposed by host | VS Code Extension (`.vsix`) |
+| **Google Antigravity 2.0** (`antigravity`) | `wikiwiz install antigravity` | 6 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop`) | Native Adapter | MCP App UI (`SEP-1865`) |
+| **DeepSeek Harness (DSH)** (`dsh`) | `wikiwiz-dsh-plugin` | In-process (6 tools) | Native Hook (in-process) | Native Hook (in-process) | Native Hook (`turn/end`) | Native Adapter | Native UI (left sidebar) |
+| **VS Code (Copilot Agent Mode)** (`vscode`) | `wikiwiz install vscode` + `.vsix` | 6 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop`) | Not exposed by host | VS Code Extension (`.vsix`) |
 
 #### Headless (MCP + Hooks, no built-in UI)
 
 | Harness | Install / Wiring | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Claude Code (CLI)** (`claude-code`) | `wikiwiz install claude-code` | 7 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop` + `SessionEnd`) | Native Adapter | Not exposed by host |
-| **Codex (CLI & Desktop)** (`codex`) | `wikiwiz install codex` | 7 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop` + `SessionEnd`) | Native Adapter | Not exposed by host |
-| **Grok Build Desktop (formerly Cursor)** (`cursor`) | `wikiwiz install cursor` | 7 MCP tools | Native Hook (`sessionStart`) | Native Hook (`preToolUse` + `beforeShellExecution`) | Native Hook (`stop` + `sessionEnd`) | Native Adapter (`CursorTranscriptAdapter`) | Not exposed by host |
-| **Grok Build CLI** (`grok-build`) | `wikiwiz install grok-build` | 7 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Skill Fallback | Not exposed by host | Not exposed by host |
-| **AWS Kiro** (`kiro`) | `wikiwiz install kiro` | 7 MCP tools | MCP Fallback | Native Hook (`PreToolUse`) | Native Hook (`AgentStop`) | Not exposed by host | Not exposed by host |
+| **Claude Code (CLI)** (`claude-code`) | `wikiwiz install claude-code` | 6 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop` + `SessionEnd`) | Native Adapter | Not exposed by host |
+| **Codex (CLI & Desktop)** (`codex`) | `wikiwiz install codex` | 6 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Native Hook (`Stop` + `SessionEnd`) | Native Adapter | Not exposed by host |
+| **Grok Build Desktop (formerly Cursor)** (`cursor`) | `wikiwiz install cursor` | 6 MCP tools | Native Hook (`sessionStart`) | Native Hook (`preToolUse` + `beforeShellExecution`) | Native Hook (`stop` + `sessionEnd`) | Native Adapter (`CursorTranscriptAdapter`) | Not exposed by host |
+| **Grok Build CLI** (`grok-build`) | `wikiwiz install grok-build` | 6 MCP tools | Native Hook (`SessionStart`) | Native Hook (`PreToolUse`) | Skill Fallback | Not exposed by host | Not exposed by host |
+| **AWS Kiro** (`kiro`) | `wikiwiz install kiro` | 6 MCP tools | MCP Fallback | Native Hook (`PreToolUse`) | Native Hook (`AgentStop`) | Not exposed by host | Not exposed by host |
 
 #### Unsupported & Deprecated Targets
 
@@ -120,7 +120,7 @@ wikiwiz sync                                             # Isolated-index wiki/-
 wikiwiz workspace add <path> [--name <label>]            # Register a workspace in ~/.wikiwiz/registry.json
 wikiwiz workspace rename <path-or-id> --name <label>     # Rename a registered workspace display label
 wikiwiz workspace remove <path>                          # Unregister a workspace (never deletes files)
-wikiwiz update --check                                   # Manual zero-identifier release check
+wikiwiz update [--check | --apply]                       # Check for updates or apply a global upgrade
 ```
 
 ---
@@ -131,9 +131,9 @@ wikiwiz update --check                                   # Manual zero-identifie
 | --- | --- |
 | `packages/cli/` | Standalone zero-dependency **`wikiwiz`** npm CLI (bundles core, runtime, UI, MCP, and `mcp-app.js`) |
 | `packages/dsh-plugin/` | Standalone zero-dependency **`wikiwiz-dsh-plugin`** package for DeepSeek Harness |
-| `packages/vscode/` | Universal Code-OSS extension packaged offline into **`wikiwiz-vscode-1.0.1.vsix`** |
+| `packages/vscode/` | Universal Code-OSS extension packaged offline into **`wikiwiz-vscode-1.1.0.vsix`** |
 | `packages/core/` | Headless graph parser, compiler, Git object reader, SQLite sidecars, Harvester & Gardener (`private`) |
-| `packages/runtime/` | Host-neutral workspace runtime, RPC service, 7 pull-first tools, and cross-harness guardrails (`private`) |
+| `packages/runtime/` | Host-neutral workspace runtime, RPC service, 6 pull-first tools, and cross-harness guardrails (`private`) |
 | `packages/ui/` | Portable `WikiWebShell` UI shared by DSH, VS Code webview, and `SEP-1865` MCP Apps (`private`) |
 | `packages/mcp/` | Zero-dependency JSON-RPC 2.0 stdio MCP server and `SEP-1865` MCP App bundler (`private`) |
 | `PRIVACY.md` | Full zero-telemetry, offline, and passive-update-check policy |

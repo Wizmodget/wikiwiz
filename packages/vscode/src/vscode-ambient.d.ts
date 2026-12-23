@@ -62,6 +62,12 @@ declare module "vscode" {
     update(key: string, value: unknown): Thenable<void>;
   }
 
+  export enum ExtensionMode {
+    Production = 1,
+    Development = 2,
+    Test = 3,
+  }
+
   export interface ExtensionContext {
     readonly subscriptions: Disposable[];
     readonly extensionUri: Uri;
@@ -70,6 +76,7 @@ declare module "vscode" {
     readonly globalState: Memento;
     readonly storageUri?: Uri;
     readonly globalStorageUri?: Uri;
+    readonly extensionMode?: ExtensionMode;
   }
 
   export enum ColorThemeKind {
@@ -200,11 +207,18 @@ declare module "vscode" {
       thisArg?: unknown,
     ): Disposable;
     export function executeCommand<T = unknown>(command: string, ...rest: unknown[]): Thenable<T>;
+    export function getCommands(filterInternal?: boolean): Thenable<string[]>;
+  }
+
+  export interface Clipboard {
+    readText(): Thenable<string>;
+    writeText(value: string): Thenable<void>;
   }
 
   export namespace env {
     export const appName: string;
     export const language: string;
+    export const clipboard: Clipboard;
     export function openExternal(target: Uri): Thenable<boolean>;
   }
 

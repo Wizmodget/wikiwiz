@@ -1,22 +1,32 @@
 /**
- * `node_read` model-facing Host tool (`WOS-5`, `arch-dsh-plugin-contracts` §2.1).
+ * `node_read` model-facing Host tool (`WOS-5`, `WOS-203`, `arch-dsh-plugin-contracts` §2.1).
  *
- * Progressive-disclosure reader for one canonical node: `L0` signature, `L1` digest, or `L2` full
- * Markdown, plus epistemic/delivery/governance metadata and typed inbound/outbound edges. Reads
- * `refs/heads/main` only (`D001`, `HOST_TOOL_READ_MODE`); a missing node is a structured
+ * Progressive-disclosure reader for one canonical node: `L0` signature, `L1` digest (with optional
+ * `sectionHeadings`), or `L2` body Markdown (without duplicated YAML frontmatter), plus
+ * epistemic/delivery/governance metadata and a compact `edgeSummary` (keeping only critical
+ * `supersedes`, `contradicts`, and `superseded-by` edges inline). Supports character `offset`
+ * pagination so long `L2` docs remain 100% readable within the 8,000-char pruner ceiling.
+ *
+ * Reads `refs/heads/main` only (`D001`, `HOST_TOOL_READ_MODE`); a missing node is a structured
  * `{ found: false }` result, never an exception (agents probe IDs while exploring lineage).
  */
 
 import { defineWikiWizTool } from "./define-tool.js";
-import type {
-  WikiWizAuthorParameterMap,
-  WikiWizJsonSchemaNode,
-  WikiWizToolCallContext,
+import type { WikiWizToolCallContext } from "../contracts.js";
+import {
+  NODE_READ_L2_MAX_CHARS,
+  NODE_READ_TOOL_OUTPUT_SCHEMA,
+  NODE_READ_TOOL_PARAMETERS,
+  RESOLUTION_TIERS,
+  WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
+  estimateUtf8Tokens,
+  getGovernanceZone,
 } from "../contracts.js";
-import { WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS } from "../contracts.js";
-import { RESOLUTION_TIERS, estimateUtf8Tokens, getGovernanceZone } from "../contracts.js";
 import type {
+  GraphEdgeRecord,
   NodeDigestRecord,
+  NodeReadCriticalEdgeSummary,
+  NodeReadEdgeSummary,
   NodeReadToolArgs,
   NodeReadToolOutput,
   ResolutionTier,
@@ -31,12 +41,12 @@ import { assertNotAborted, resolveToolWorkspacePath } from "../runtime.js";
 import {
   asArgsRecord,
   readOptionalEnum,
+  readOptionalInteger,
   readOptionalString,
   readRequiredString,
 } from "./args.js";
 import {
   assertWithinPrunerBudget,
-  formatGraphEdge,
   joinSections,
   renderTextBlocks,
   truncateForPruner,
@@ -46,69 +56,63 @@ import type { HostToolDependencies } from "./index.js";
 /** Tool name registered on the Host `ctx.tools` plane (canonical constant lives in the gate). */
 export { NODE_READ_TOOL_NAME };
 
-const parameters: WikiWizAuthorParameterMap = {
-  node_id: {
-    type: "string",
-    description: 'Canonical WikiWiz node ID, e.g. "D003-tiered-epistemic-governance".',
-    required: true,
-  },
-  resolution: {
-    type: "string",
-    enum: RESOLUTION_TIERS,
-    description:
-      'Disclosure tier: "L0" (~30-token signature), "L1" (~200-token digest), or "L2" (full Markdown). Defaults to "L2".',
-  },
-  workspace_path: {
-    type: "string",
-    description:
-      "Absolute WikiWiz workspace root override. Defaults to the calling agent's working directory.",
-  },
-};
+/** Edge verbs kept inline inside `edgeSummary.criticalEdges` and Markdown render output. */
+const CRITICAL_EDGE_VERBS: ReadonlySet<string> = new Set([
+  "supersedes",
+  "contradicts",
+  "superseded-by",
+]);
 
-const edgeSchema: WikiWizJsonSchemaNode = {
-  type: "object",
-  properties: {
-    sourceId: { type: "string" },
-    verb: { type: "string" },
-    targetId: { type: "string" },
-    isExternalUri: { type: "boolean" },
-    ordinal: { type: "integer" },
-  },
-  required: ["sourceId", "verb", "targetId", "isExternalUri", "ordinal"],
-  additionalProperties: false,
-};
-
-const outputSchema: WikiWizJsonSchemaNode = {
-  type: "object",
-  properties: {
-    found: { type: "boolean" },
-    nodeId: { type: "string" },
-    resolution: { type: "string", enum: RESOLUTION_TIERS },
-    title: { type: "string" },
-    type: { type: "string" },
-    status: { type: "string" },
-    delivery: { type: "string" },
-    governanceZone: { type: "string", enum: ["autonomous-agent", "human-ratified"] },
-    scopes: { type: "array", items: { type: "string" } },
-    invariants: { type: "object" },
-    outboundEdges: { type: "array", items: edgeSchema },
-    inboundEdges: { type: "array", items: edgeSchema },
-    content: { type: "string" },
-    tokens: { type: "integer" },
-  },
-  required: ["found", "nodeId", "resolution"],
-  additionalProperties: false,
-};
-
-function renderNodeResult(value: NodeReadToolOutput): string {
-  if (!value.found) {
-    return joinSections([
-      `# node_read: ${value.nodeId}`,
-      `not found in the canonical refs/heads/main snapshot (requested tier: ${value.resolution}).`,
-      "Use graph_impact or context_compile to discover valid node IDs.",
-    ]);
+/** Builds a compact edge summary preserving only critical direct edges inline. */
+export function summarizeNodeEdges(
+  outboundEdges: readonly GraphEdgeRecord[],
+  inboundEdges: readonly GraphEdgeRecord[],
+): NodeReadEdgeSummary {
+  const criticalEdges: NodeReadCriticalEdgeSummary[] = [];
+  for (const edge of outboundEdges) {
+    if (CRITICAL_EDGE_VERBS.has(edge.verb)) {
+      criticalEdges.push({ kind: edge.verb, targetId: edge.targetId, direction: "outbound" });
+    }
   }
+  for (const edge of inboundEdges) {
+    if (CRITICAL_EDGE_VERBS.has(edge.verb)) {
+      criticalEdges.push({ kind: edge.verb, targetId: edge.sourceId, direction: "inbound" });
+    }
+  }
+  return {
+    outboundCount: outboundEdges.length,
+    inboundCount: inboundEdges.length,
+    ...(criticalEdges.length > 0 ? { criticalEdges } : {}),
+  };
+}
 
+function buildEdgeSummaryLines(
+  edgeSummary: NodeReadEdgeSummary | undefined,
+  outboundEdges: readonly GraphEdgeRecord[] | undefined,
+  inboundEdges: readonly GraphEdgeRecord[] | undefined,
+): string {
+  const summary =
+    edgeSummary ?? summarizeNodeEdges(outboundEdges ?? [], inboundEdges ?? []);
+  const lines = [
+    `links: ${summary.outboundCount} outbound, ${summary.inboundCount} inbound — call graph_impact for lineage`,
+  ];
+  const critical = summary.criticalEdges ?? [];
+  if (critical.length > 0) {
+    const formatted = critical.map((edge) =>
+      edge.direction === "outbound"
+        ? `  - ${edge.kind} -> ${edge.targetId}`
+        : `  - ${edge.kind} <- ${edge.targetId}`,
+    );
+    lines.push("critical edges:", ...formatted);
+  }
+  return lines.join("\n");
+}
+
+function continuationFooter(nodeId: string, nextOffset: number, totalChars: number): string {
+  return `…[truncated at char ${nextOffset} of ${totalChars} — call node_read with node_id "${nodeId}", resolution "L2", offset ${nextOffset} to continue]`;
+}
+
+function buildMetadataHeader(value: NodeReadToolOutput): string {
   const metadata = [
     `- id: ${value.nodeId}`,
     `- title: ${value.title ?? value.nodeId}`,
@@ -121,19 +125,57 @@ function renderNodeResult(value: NodeReadToolOutput): string {
   const formattedInvariants = invariantEntries
     .map(([key, item]) => `${key}=${Array.isArray(item) ? item.join("|") : String(item)}`)
     .join(", ");
-  const outbound = (value.outboundEdges ?? []).map((edge) => formatGraphEdge(edge));
-  const inbound = (value.inboundEdges ?? []).map((edge) => formatGraphEdge(edge));
+  const sections =
+    value.resolution === "L1" && value.sectionHeadings && value.sectionHeadings.length > 0
+      ? `sections: ${value.sectionHeadings.join(" | ")}`
+      : undefined;
 
-  const text = joinSections([
+  return joinSections([
     `# node_read: ${value.title ?? value.nodeId}`,
     metadata.join("\n"),
     scopes.length > 0 ? `scopes: ${scopes.join(", ")}` : undefined,
     invariantEntries.length > 0 ? `invariants: ${formattedInvariants}` : undefined,
-    `outbound edges (${outbound.length}):\n${outbound.length > 0 ? outbound.map((line) => `- ${line}`).join("\n") : "- (none)"}`,
-    `inbound edges (${inbound.length}):\n${inbound.length > 0 ? inbound.map((line) => `- ${line}`).join("\n") : "- (none)"}`,
-    `## ${value.resolution} content\n${value.content ?? ""}`,
+    sections,
+    buildEdgeSummaryLines(value.edgeSummary, value.outboundEdges, value.inboundEdges),
   ]);
+}
 
+function surrogateSafeSlice(text: string, start: number, maxLength: number): string {
+  if (start >= text.length || maxLength <= 0) {
+    return "";
+  }
+  let end = Math.min(text.length, start + maxLength);
+  if (end < text.length) {
+    const lastCodeUnit = text.charCodeAt(end - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  if (end <= start) {
+    return text.slice(start, Math.min(text.length, start + 1));
+  }
+  return text.slice(start, end);
+}
+
+function renderNodeResult(value: NodeReadToolOutput): string {
+  if (!value.found) {
+    return joinSections([
+      `# node_read: ${value.nodeId}`,
+      `not found in the canonical refs/heads/main snapshot (requested tier: ${value.resolution}).`,
+      "Use wikiwiz_search or graph_impact to discover valid node IDs.",
+    ]);
+  }
+
+  const header = buildMetadataHeader(value);
+  const contentHeading = `## ${value.resolution} content\n`;
+  const footer =
+    value.resolution === "L2" &&
+    typeof value.nextOffset === "number" &&
+    typeof value.totalChars === "number"
+      ? `\n\n${continuationFooter(value.nodeId, value.nextOffset, value.totalChars)}`
+      : "";
+
+  const text = `${header}\n\n${contentHeading}${value.content ?? ""}${footer}`;
   const truncated = truncateForPruner(text, WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS);
   assertWithinPrunerBudget(truncated.text, `${NODE_READ_TOOL_NAME} render`);
   return truncated.text;
@@ -142,11 +184,11 @@ function renderNodeResult(value: NodeReadToolOutput): string {
 function resolveContent(
   resolution: ResolutionTier,
   nodeId: string,
-  rawMarkdown: string,
+  bodyMarkdown: string,
   digest: NodeDigestRecord | null,
 ): { readonly content: string; readonly tokens: number } {
   if (resolution === "L2") {
-    return { content: rawMarkdown, tokens: estimateUtf8Tokens(rawMarkdown) };
+    return { content: bodyMarkdown, tokens: estimateUtf8Tokens(bodyMarkdown) };
   }
   if (digest === null) {
     throw internalError(
@@ -166,12 +208,12 @@ export function createNodeReadTool(deps: HostToolDependencies) {
   return defineWikiWizTool<NodeReadToolArgs, NodeReadToolOutput>({
     name: NODE_READ_TOOL_NAME,
     description:
-      "Read one WikiWiz node from canonical refs/heads/main truth at L0 (signature), L1 (digest), or L2 (full Markdown). " +
-      "Returns governance zone, scopes, invariants, typed edges, and token counts. " +
+      "Read one WikiWiz node from canonical refs/heads/main truth at L0 (signature), L1 (digest), or L2 (body Markdown without duplicated YAML). " +
+      "Returns governance zone, scopes, invariants, compact edgeSummary, token counts, and offset pagination for long L2 docs. " +
       "Missing node IDs return { found: false } instead of throwing.",
-    parameters,
+    parameters: NODE_READ_TOOL_PARAMETERS,
     output: {
-      schema: outputSchema,
+      schema: NODE_READ_TOOL_OUTPUT_SCHEMA,
       render(_args: NodeReadToolArgs, value: NodeReadToolOutput) {
         return renderTextBlocks(renderNodeResult(value));
       },
@@ -181,12 +223,21 @@ export function createNodeReadTool(deps: HostToolDependencies) {
       assertNotAborted(context.signal);
       const record = asArgsRecord(args, NODE_READ_TOOL_NAME);
       const nodeId = readRequiredString(record, "node_id", `${NODE_READ_TOOL_NAME}.node_id`);
-      const resolution = readOptionalEnum(
-        record,
-        "resolution",
-        `${NODE_READ_TOOL_NAME}.resolution`,
-        RESOLUTION_TIERS,
-      ) ?? "L2";
+      const resolution =
+        readOptionalEnum(
+          record,
+          "resolution",
+          `${NODE_READ_TOOL_NAME}.resolution`,
+          RESOLUTION_TIERS,
+        ) ?? "L2";
+      const requestedOffset =
+        readOptionalInteger(
+          record,
+          "offset",
+          `${NODE_READ_TOOL_NAME}.offset`,
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ) ?? 0;
       const workspacePath = await resolveToolWorkspacePath(
         context,
         readOptionalString(record, "workspace_path", `${NODE_READ_TOOL_NAME}.workspace_path`),
@@ -205,23 +256,19 @@ export function createNodeReadTool(deps: HostToolDependencies) {
         const digest = prepared.indexStore.getDigest(nodeId, node.provenance.contentSha256);
         const outboundEdges = prepared.indexStore.getOutboundEdges(nodeId);
         const inboundEdges = prepared.indexStore.getInboundEdges(nodeId);
-        const { content, tokens } = resolveContent(
+        const edgeSummary = summarizeNodeEdges(outboundEdges, inboundEdges);
+        const sectionHeadings =
+          resolution === "L1" && digest?.sectionHeadings && digest.sectionHeadings.length > 0
+            ? digest.sectionHeadings
+            : undefined;
+        const { content: fullContent, tokens } = resolveContent(
           resolution,
           nodeId,
-          node.rawMarkdown,
+          node.body,
           digest,
         );
-        const renderedContent = truncateForPruner(content, WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS);
 
-        // `D008` / `WOS-54`: reading a guardrail node covers it for this session, so an agent that
-        // pulls one `landmine` body directly never gets blocked again for that same guardrail.
-        const ledger =
-          deps.resolveLedger?.(workspacePath) ??
-          deps.ledger ??
-          getDefaultSessionGuardrailLedger();
-        ledger.recordInspectedNode(sessionKeyForContext(context), node.id);
-
-        return {
+        const baseOutput: NodeReadToolOutput = {
           found: true,
           nodeId,
           resolution,
@@ -234,8 +281,48 @@ export function createNodeReadTool(deps: HostToolDependencies) {
           invariants: node.invariants,
           outboundEdges,
           inboundEdges,
-          content: renderedContent.text,
+          edgeSummary,
+          ...(sectionHeadings !== undefined ? { sectionHeadings } : {}),
           tokens,
+        };
+
+        let pageContent: string;
+        let nextOffset: number | null = null;
+        const totalChars = fullContent.length;
+
+        if (resolution === "L2") {
+          const footerReserve = `\n\n${continuationFooter(nodeId, totalChars, totalChars)}`.length;
+          const headerOverhead =
+            buildMetadataHeader(baseOutput).length +
+            `\n\n## L2 content\n`.length +
+            footerReserve;
+          const pageBudget = Math.min(
+            NODE_READ_L2_MAX_CHARS,
+            Math.max(200, WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS - headerOverhead),
+          );
+          const start = Math.min(requestedOffset, totalChars);
+          pageContent = surrogateSafeSlice(fullContent, start, pageBudget);
+          const end = start + pageContent.length;
+          nextOffset = end < totalChars ? end : null;
+        } else {
+          pageContent = truncateForPruner(
+            fullContent,
+            WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
+          ).text;
+        }
+
+        // `D008` / `WOS-54`: reading a guardrail node covers it for this session, so an agent that
+        // pulls one `landmine` body directly never gets blocked again for that same guardrail.
+        const ledger =
+          deps.resolveLedger?.(workspacePath) ??
+          deps.ledger ??
+          getDefaultSessionGuardrailLedger();
+        ledger.recordInspectedNode(sessionKeyForContext(context), node.id);
+
+        return {
+          ...baseOutput,
+          content: pageContent,
+          ...(resolution === "L2" ? { nextOffset, totalChars } : {}),
         };
       } finally {
         runtime.close();

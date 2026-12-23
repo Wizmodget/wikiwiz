@@ -485,9 +485,9 @@ describe("wikiwiz doctor (D015)", () => {
     assert.equal(harness.capability.hasNativeHostLlm, false);
 
     assert.equal(report.mcpHandshake.ok, true);
-    assert.equal(report.mcpHandshake.tools.length >= 7, true, JSON.stringify(report.mcpHandshake));
+    assert.equal(report.mcpHandshake.tools.length >= 6, true, JSON.stringify(report.mcpHandshake));
     assert.equal(report.mcpHandshake.instructionsNeutral, false);
-    // Pillar 5 passes exactly when the 7 canonical tools are advertised.
+    // Pillar 5 passes exactly when the 6 canonical model-facing tools are advertised.
     assert.equal(report.pillars.find((pillar) => pillar.id === 5)?.status, "pass");
     assert.equal(report.probes.preToolUse.allow, true);
     assert.equal(report.probes.preToolUse.deny, true);

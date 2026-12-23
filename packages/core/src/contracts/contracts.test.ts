@@ -7,6 +7,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  AMBIENT_SIGNAL_META_KEY_PREFIX,
+  AMBIENT_SIGNAL_PROMOTION_THRESHOLD,
   ALWAYS_INBOX_HARD_FLOOR_REASONS,
   APPROVAL_CATEGORIES,
   APPROVAL_CATEGORY_ACTIONS,
@@ -14,8 +16,40 @@ import {
   APPROVAL_PRESET_CATEGORY_DEFAULTS,
   AUTO_SAVE_OPERATIONAL_MAX_LINE_DELETION_RATIO,
   BACKUP_SCOPES,
+  CODE_OVER_DOC_FRICTION_THRESHOLD,
   COMBINED_SCHEMA_SQL,
   CORE_LAW_NODE_TYPES,
+  DISTILLATION_BATCH_MAX_CHARS,
+  LANDMINE_FRICTION_META_KEY_PREFIX,
+  MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE,
+  RECENT_CHANGES_SWEEP_RUN_ID_INDEX_SQL,
+  RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL,
+  SEARCH_AUTHORITY_MULTIPLIERS,
+  SEARCH_FIELD_WEIGHTS,
+  SEARCH_INBOUND_HUB_BONUS_CAP,
+  SEMANTIC_CONTRADICTION_SEVERITIES,
+  SWEEP_JOURNAL_MAX_ENTRIES,
+  SWEEP_JOURNAL_META_KEY_PREFIX,
+  SWEEP_LEASE_DEFAULT_TTL_MS,
+  SWEEP_LEASE_META_KEY_PREFIX,
+  SYMBOL_STALENESS_CHANGE_KINDS,
+  SYMBOL_STALENESS_MATCH_KINDS,
+  TOOL_TRANSITION_EXCERPT_MAX_CHARS,
+  TOOL_TRANSITION_OUTCOMES,
+  TRIPWIRE_GUARDRAIL_NODE_TYPES,
+  UNTRUSTED_TRANSCRIPT_PRODUCERS,
+  VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD,
+  VAULT_ENTROPY_FINDING_KINDS,
+  VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD,
+  formatAmbientSignalMetaKey,
+  formatLandmineFrictionMetaKey,
+  formatSweepJournalMetaKey,
+  formatSweepLeaseMetaKey,
+  isToolTransitionOutcome,
+  isTripwireGuardrailNodeType,
+  isUntrustedTranscriptProducer,
+  requiresUntrustedTranscriptTripwireInbox,
   CUT1_COMPILER_GOLDEN_CASES,
   CUT1_FIXTURE_NODES,
   CUT1_PROPOSAL_SUBMISSION_FIXTURE,
@@ -1586,5 +1620,214 @@ test("Sprint 18 WOS-190 3-way proposal auto-rebase, additive patch, CAS review &
     });
   } finally {
     stagingDb.close();
+  }
+});
+
+test("Sprint 19 WOS-201 contracts: sweep_run_id DDL & migration, D019 Tripwire fence, search weights, transition receipts, sweeper meta & corpus audit seams", () => {
+  // 1. D019 untrusted-transcript Tripwire fence
+  assert.deepEqual(UNTRUSTED_TRANSCRIPT_PRODUCERS, [
+    "daily-harvester",
+    "host-session-distiller",
+    "wikiwiz-sweeper",
+  ]);
+  assert.deepEqual(TRIPWIRE_GUARDRAIL_NODE_TYPES, ["landmine", "decision"]);
+  for (const producer of UNTRUSTED_TRANSCRIPT_PRODUCERS) {
+    assert.equal(isUntrustedTranscriptProducer(producer), true);
+  }
+  assert.equal(isUntrustedTranscriptProducer("human-editor"), false);
+  for (const nodeType of TRIPWIRE_GUARDRAIL_NODE_TYPES) {
+    assert.equal(isTripwireGuardrailNodeType(nodeType), true);
+  }
+  assert.equal(isTripwireGuardrailNodeType("playbook"), false);
+
+  assert.equal(
+    requiresUntrustedTranscriptTripwireInbox({
+      producerId: "wikiwiz-sweeper",
+      candidateNodeType: "landmine",
+      candidateEpistemicStatus: "active-truth",
+    }),
+    true,
+  );
+  assert.equal(
+    requiresUntrustedTranscriptTripwireInbox({
+      producerId: "daily-harvester",
+      candidateNodeType: "spec",
+      candidateEpistemicStatus: "ratified-decision",
+    }),
+    true,
+  );
+  assert.equal(
+    requiresUntrustedTranscriptTripwireInbox({
+      producerId: "host-session-distiller",
+      candidateNodeType: "playbook",
+      candidateEpistemicStatus: "active-truth",
+    }),
+    false,
+  );
+  assert.equal(
+    requiresUntrustedTranscriptTripwireInbox({
+      producerId: "wikiwiz_capture",
+      candidateNodeType: "landmine",
+      candidateEpistemicStatus: "active-truth",
+    }),
+    false,
+  );
+
+  // 2. Search ranking multipliers, field weights, hub cap & glossary synonym types
+  assert.ok(
+    SEARCH_AUTHORITY_MULTIPLIERS["ratified-decision"] > SEARCH_AUTHORITY_MULTIPLIERS["active-truth"],
+  );
+  assert.ok(
+    SEARCH_AUTHORITY_MULTIPLIERS["active-truth"] > SEARCH_AUTHORITY_MULTIPLIERS.exploratory,
+  );
+  assert.ok(SEARCH_AUTHORITY_MULTIPLIERS.exploratory > SEARCH_AUTHORITY_MULTIPLIERS.superseded);
+  assert.ok(SEARCH_FIELD_WEIGHTS.title > SEARCH_FIELD_WEIGHTS.bodyMarkdown);
+  assert.equal(SEARCH_INBOUND_HUB_BONUS_CAP, 0.25);
+  assert.equal(MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN, 3);
+
+  const glossaryEntry: import("./storage.js").GlossaryAliasEntry = {
+    canonicalTerm: "context compiler",
+    aliases: ["pack compiler", "four-stage compiler"],
+    sourceNodeId: "glossary-core-terms",
+  };
+  const synonymMap: import("./storage.js").GlossarySynonymMap = {
+    "pack compiler": ["context compiler"],
+  };
+  const ftsQuery: import("./storage.js").FtsSearchQuery = {
+    queryText: "pack compiler",
+    includeRetired: false,
+  };
+  assert.equal(glossaryEntry.aliases.length, 2);
+  assert.equal(synonymMap["pack compiler"]?.[0], "context compiler");
+  assert.equal(ftsQuery.includeRetired, false);
+
+  // 3. Distillation transition receipts & batch constants
+  assert.equal(DISTILLATION_BATCH_MAX_CHARS, 12_000);
+  assert.equal(MAX_TOOL_TRANSITION_RECEIPTS_PER_SLICE, 24);
+  assert.equal(TOOL_TRANSITION_EXCERPT_MAX_CHARS, 400);
+  assert.deepEqual(TOOL_TRANSITION_OUTCOMES, ["resolved", "mitigated"]);
+  assert.equal(isToolTransitionOutcome("resolved"), true);
+  assert.equal(isToolTransitionOutcome("mitigated"), true);
+  assert.equal(isToolTransitionOutcome("failed"), false);
+
+  const receipt: import("./metabolism.js").ToolTransitionReceipt = {
+    commandOrTool: "bash",
+    errorExcerpt: "ERR_SQLITE_ERROR: double-quoted string literal",
+    recoveryExcerpt: "Switched to single-quoted SQL string literal",
+    outcome: "resolved",
+    seq: 42,
+    targetPath: "packages/core/src/contracts/ddl.ts",
+    provenanceUri: "dsh://session/abc",
+  };
+  assert.equal(receipt.outcome, "resolved");
+
+  // 4. Sweeper continuity journal, ambient signals, lease & landmine friction meta keys
+  assert.equal(SWEEP_JOURNAL_META_KEY_PREFIX, "sweep_journal:");
+  assert.equal(SWEEP_JOURNAL_MAX_ENTRIES, 25);
+  assert.equal(formatSweepJournalMetaKey("wikiwiz"), "sweep_journal:wikiwiz");
+  assert.equal(AMBIENT_SIGNAL_META_KEY_PREFIX, "ambient_signal:");
+  assert.equal(AMBIENT_SIGNAL_PROMOTION_THRESHOLD, 2);
+  assert.equal(formatAmbientSignalMetaKey("wikiwiz", "sqlite-dqs"), "ambient_signal:wikiwiz:sqlite-dqs");
+  assert.equal(SWEEP_LEASE_META_KEY_PREFIX, "sweep_lease:");
+  assert.equal(SWEEP_LEASE_DEFAULT_TTL_MS, 10 * 60 * 1000);
+  assert.equal(formatSweepLeaseMetaKey("wikiwiz"), "sweep_lease:wikiwiz");
+  assert.equal(LANDMINE_FRICTION_META_KEY_PREFIX, "landmine_friction:");
+  assert.equal(CODE_OVER_DOC_FRICTION_THRESHOLD, 5);
+  assert.equal(
+    formatLandmineFrictionMetaKey("wikiwiz", "landmine-dqs"),
+    "landmine_friction:wikiwiz:landmine-dqs",
+  );
+
+  // 5. Symbol staleness, semantic contradictions & vault entropy audit shapes
+  assert.deepEqual(SYMBOL_STALENESS_MATCH_KINDS, ["file-path", "code-symbol"]);
+  assert.deepEqual(SYMBOL_STALENESS_CHANGE_KINDS, ["deleted", "renamed", "symbol-removed"]);
+  assert.deepEqual(SEMANTIC_CONTRADICTION_SEVERITIES, ["high", "medium"]);
+  assert.equal(VAULT_ENTROPY_MICRO_LANDMINE_CLUSTER_THRESHOLD, 4);
+  assert.equal(VAULT_ENTROPY_AMENDMENT_CHAIN_THRESHOLD, 3);
+  assert.deepEqual(VAULT_ENTROPY_FINDING_KINDS, [
+    "micro-landmine-cluster",
+    "amendment-chain",
+    "code-over-doc",
+  ]);
+
+  const entropyReport: import("./metabolism.js").VaultEntropyReport = {
+    generatedAt: "2026-12-23T05:00:00.000Z",
+    metrics: {
+      microLandmineClusters: 1,
+      amendmentChains: 1,
+      codeOverDocCandidates: 1,
+    },
+    findings: [
+      {
+        kind: "code-over-doc",
+        summary: "Landmine hit 6 times in recent sessions.",
+        suggestedAction: "Enforce via lint rule.",
+        nodeIds: ["landmine-dqs"],
+        scope: "path:packages/core/**",
+      },
+    ],
+    totalLiveNodes: 42,
+    landmineCount: 10,
+  };
+  assert.equal(entropyReport.findings.length, 1);
+
+  // 6. recent_changes.sweep_run_id DDL + index + legacy ALTER TABLE migration
+  assert.equal(
+    RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL,
+    "ALTER TABLE recent_changes ADD COLUMN sweep_run_id TEXT;",
+  );
+  assert.match(RECENT_CHANGES_SWEEP_RUN_ID_INDEX_SQL, /idx_recent_changes_sweep_run_id/);
+
+  const freshDb = new DatabaseSync(":memory:");
+  try {
+    freshDb.exec(getSidecarBootstrapSql("staging.sqlite"));
+    const cols = (
+      freshDb.prepare("PRAGMA table_info(recent_changes)").all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    assert.ok(cols.includes("sweep_run_id"), "fresh recent_changes must include sweep_run_id");
+    const indexes = (
+      freshDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'recent_changes'")
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    assert.ok(indexes.includes("idx_recent_changes_sweep_run_id"));
+  } finally {
+    freshDb.close();
+  }
+
+  // Legacy pre-Sprint-19 recent_changes table migrates cleanly via exported migration SQL
+  const legacyDb = new DatabaseSync(":memory:");
+  try {
+    legacyDb.exec(`
+      CREATE TABLE recent_changes (
+        change_id TEXT PRIMARY KEY NOT NULL,
+        node_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    legacyDb.exec(RECENT_CHANGES_SWEEP_RUN_ID_MIGRATION_SQL);
+    legacyDb.exec(RECENT_CHANGES_SWEEP_RUN_ID_INDEX_SQL);
+    legacyDb
+      .prepare(
+        "INSERT INTO recent_changes (change_id, node_id, relative_path, tier, summary, created_at, sweep_run_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "chg_sweep_1",
+        "note-1",
+        "wiki/notes/note-1.md",
+        "auto-saved",
+        "Sweeper archived promoted note",
+        "2026-12-23T05:00:00.000Z",
+        "sweep_run_001",
+      );
+    const row = legacyDb
+      .prepare("SELECT sweep_run_id FROM recent_changes WHERE change_id = ?")
+      .get("chg_sweep_1") as { sweep_run_id: string | null };
+    assert.equal(row.sweep_run_id, "sweep_run_001");
+  } finally {
+    legacyDb.close();
   }
 });

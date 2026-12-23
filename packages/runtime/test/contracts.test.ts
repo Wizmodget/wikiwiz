@@ -5,10 +5,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  APP_COPY_TEXT_MAX_CHARS,
+  APP_COPY_TEXT_METHOD,
   CANONICAL_WIKIWIZ_SKILL_MD,
+  CHANGES_UNDO_SWEEP_METHOD,
   CONTEXT_COMPILE_TOOL_PARAMETERS,
   DEFAULT_RATIFICATION_COMMIT_MODE,
   GRAPH_IMPACT_TOOL_PARAMETERS,
+  NODE_READ_L2_MAX_CHARS,
+  NODE_READ_TOOL_OUTPUT_SCHEMA,
   NODE_READ_TOOL_PARAMETERS,
   PRE_TOOL_USE_HARNESSES,
   PROPOSALS_GET_REVISION_METHOD,
@@ -17,13 +22,20 @@ import {
   STOP_HOOK_CONTINUATION_MAX_TOKENS,
   STOP_HOOK_MATERIALITY_TRIGGERS,
   UNCOMMITTED_WIKI_FILE_CATEGORIES,
+  UPDATE_APPLY_METHOD,
+  UPDATE_INSTALL_PROVENANCES,
   WIKIWIZ_BYOK_PROVIDERS,
   WIKIWIZ_CANONICAL_TOOL_NAMES,
   WIKIWIZ_CAPTURE_TOOL_OUTPUT_SCHEMA,
   WIKIWIZ_CAPTURE_TOOL_PARAMETERS,
+  WIKIWIZ_CHECK_INCLUDE_CONTEXT_TOKEN_BUDGET,
+  WIKIWIZ_CHECK_POSTURES,
+  WIKIWIZ_CHECK_RANKED_COMPACTION_MODES,
   WIKIWIZ_CHECK_RELATED_DOC_MATCH_REASONS,
   WIKIWIZ_CHECK_TOOL_OUTPUT_SCHEMA,
   WIKIWIZ_CHECK_TOOL_PARAMETERS,
+  WIKIWIZ_MODEL_FACING_TOOL_NAMES,
+  WIKIWIZ_RETIRED_MODEL_TOOL_NAMES,
   WIKIWIZ_RPC_METHODS,
   WIKIWIZ_SEARCH_TOOL_OUTPUT_SCHEMA,
   WIKIWIZ_SEARCH_TOOL_PARAMETERS,
@@ -49,8 +61,12 @@ import {
   isPreToolUseHarness,
   isRatificationCommitMode,
   isStopHookMaterialityTrigger,
+  isUpdateInstallProvenance,
   isWikiWizByokProvider,
   isWikiWizCanonicalToolName,
+  isWikiWizCheckPosture,
+  isWikiWizModelFacingToolName,
+  isWikiWizRetiredModelToolName,
   isWikiWizRpcMethod,
   listAvailableStarterModels,
   measureToolPrunerBudget,
@@ -69,7 +85,14 @@ test("@wikiwiz/runtime contracts lock 20 RPC methods, 7 canonical tools, PreTool
   assert.equal(contractsSrc.includes("DSH_HOME"), false, "contracts.ts must not reference DSH_HOME");
 
   // 2. RPC method map & envelopes
-  assert.equal(WIKIWIZ_RPC_METHODS.length, 47);
+  assert.equal(WIKIWIZ_RPC_METHODS.length, 50);
+  assert.equal(CHANGES_UNDO_SWEEP_METHOD, "changes.undoSweep");
+  assert.equal(UPDATE_APPLY_METHOD, "update.apply");
+  assert.equal(APP_COPY_TEXT_METHOD, "app.copyText");
+  assert.equal(APP_COPY_TEXT_MAX_CHARS, 32_768);
+  assert.equal(isWikiWizRpcMethod("changes.undoSweep"), true);
+  assert.equal(isWikiWizRpcMethod("update.apply"), true);
+  assert.equal(isWikiWizRpcMethod("app.copyText"), true);
   assert.equal(PROPOSALS_GET_REVISION_METHOD, "proposals.getRevision");
   assert.equal(isWikiWizRpcMethod("proposals.getRevision"), true);
   assert.equal(isWikiWizRpcMethod("workspace.configurePlanning"), true);
@@ -103,15 +126,14 @@ test("@wikiwiz/runtime contracts lock 20 RPC methods, 7 canonical tools, PreTool
   assert.equal(errEnv.ok, false);
   assert.equal(errEnv.error.code, "NOT_FOUND");
 
-  // 3. 7 canonical tools & JSON Schema validation
+  // 3. 6 canonical model-facing tools & JSON Schema validation (WOS-203)
   assert.deepEqual(WIKIWIZ_CANONICAL_TOOL_NAMES, [
-    "context_compile",
+    "wikiwiz_search",
     "node_read",
     "graph_impact",
-    "proposals_submit",
-    "wikiwiz_search",
     "wikiwiz_check",
     "wikiwiz_capture",
+    "proposals_submit",
   ]);
   for (const toolName of WIKIWIZ_CANONICAL_TOOL_NAMES) {
     assert.equal(isWikiWizCanonicalToolName(toolName), true);
@@ -131,6 +153,7 @@ test("@wikiwiz/runtime contracts lock 20 RPC methods, 7 canonical tools, PreTool
     assertSupportedWikiWizJsonSchema(compiled);
   }
   for (const outSchema of [
+    NODE_READ_TOOL_OUTPUT_SCHEMA,
     WIKIWIZ_SEARCH_TOOL_OUTPUT_SCHEMA,
     WIKIWIZ_CHECK_TOOL_OUTPUT_SCHEMA,
     WIKIWIZ_CAPTURE_TOOL_OUTPUT_SCHEMA,
@@ -401,4 +424,60 @@ test("@wikiwiz/runtime exports Sprint 16 folder-picker, cache invalidation, back
   assert.equal(typeof createHostAgentCliAdapter, "function");
   assert.equal(typeof connectUnifiedBackupAndMatch, "function");
   assert.equal(typeof listAvailableStarterModels, "function");
+});
+
+test("Sprint 19 WOS-201 runtime contracts lock 6-tool surface, extended check/node_read/search schemas, undoSweep & auto-update seams", () => {
+  assert.deepEqual(WIKIWIZ_MODEL_FACING_TOOL_NAMES, [
+    "wikiwiz_search",
+    "node_read",
+    "graph_impact",
+    "wikiwiz_check",
+    "wikiwiz_capture",
+    "proposals_submit",
+  ]);
+  assert.deepEqual(WIKIWIZ_RETIRED_MODEL_TOOL_NAMES, ["context_compile"]);
+  for (const name of WIKIWIZ_MODEL_FACING_TOOL_NAMES) {
+    assert.equal(isWikiWizModelFacingToolName(name), true);
+  }
+  assert.equal(isWikiWizModelFacingToolName("context_compile"), false);
+  assert.equal(isWikiWizRetiredModelToolName("context_compile"), true);
+  assert.equal(isWikiWizRetiredModelToolName("wikiwiz_check"), false);
+
+  // Extended wikiwiz_check, node_read & wikiwiz_search schemas stay DSH-safe
+  assert.equal(WIKIWIZ_CHECK_INCLUDE_CONTEXT_TOKEN_BUDGET, 1800);
+  assert.deepEqual(WIKIWIZ_CHECK_POSTURES, ["builder", "external-claims"]);
+  assert.equal(isWikiWizCheckPosture("builder"), true);
+  assert.equal(isWikiWizCheckPosture("external-claims"), true);
+  assert.equal(isWikiWizCheckPosture("critic"), false);
+  assert.deepEqual(WIKIWIZ_CHECK_RANKED_COMPACTION_MODES, ["full", "tiered-tail", "ids-only"]);
+  assert.equal(NODE_READ_L2_MAX_CHARS, 7500);
+
+  const checkSchema = compileWikiWizParameterMap(WIKIWIZ_CHECK_TOOL_PARAMETERS);
+  assert.ok(checkSchema.properties?.include_context);
+  assert.ok(checkSchema.properties?.posture);
+  assertSupportedWikiWizJsonSchema(checkSchema);
+
+  const nodeReadSchema = compileWikiWizParameterMap(NODE_READ_TOOL_PARAMETERS);
+  assert.ok(nodeReadSchema.properties?.offset);
+  assertSupportedWikiWizJsonSchema(nodeReadSchema);
+  assertSupportedWikiWizJsonSchema(NODE_READ_TOOL_OUTPUT_SCHEMA);
+
+  const searchSchema = compileWikiWizParameterMap(WIKIWIZ_SEARCH_TOOL_PARAMETERS);
+  assert.ok(searchSchema.properties?.include_retired);
+  assertSupportedWikiWizJsonSchema(searchSchema);
+  assert.ok(WIKIWIZ_SEARCH_TOOL_OUTPUT_SCHEMA.properties?.tombstones);
+
+  // Auto-update provenance & RPC seams
+  assert.deepEqual(UPDATE_INSTALL_PROVENANCES, [
+    "npm-global",
+    "source-checkout",
+    "ephemeral-npx",
+    "vscode",
+    "dsh",
+    "unknown",
+  ]);
+  for (const prov of UPDATE_INSTALL_PROVENANCES) {
+    assert.equal(isUpdateInstallProvenance(prov), true);
+  }
+  assert.equal(isUpdateInstallProvenance("homebrew"), false);
 });

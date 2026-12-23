@@ -128,7 +128,7 @@ export function createJsonRpcError(
 
 export const WIKIWIZ_MCP_SERVER_NAME = "wikiwiz-mcp" as const;
 export const WIKIWIZ_MCP_SERVER_TITLE = "WikiWiz by Wizmodget" as const;
-export const WIKIWIZ_MCP_SERVER_VERSION = "1.0.1" as const;
+export const WIKIWIZ_MCP_SERVER_VERSION = "1.1.0" as const;
 
 export const MCP_CANONICAL_PROMPT_NAMES = [
   "wikiwiz-tripwire",
@@ -189,7 +189,7 @@ export const WIKIWIZ_MCP_APP_MAX_IN_FLIGHT_CALLS = 16 as const;
 export const MCP_UI_APPS_MODES = ["auto", "always", "never"] as const;
 export type McpUiAppsMode = (typeof MCP_UI_APPS_MODES)[number];
 
-/** Exhaustive read-only vs mutating classification of all 47 `WikiWizRpcMethod` endpoints. */
+/** Exhaustive read-only vs mutating classification of all 50 `WikiWizRpcMethod` endpoints. */
 export const WIKIWIZ_UI_RPC_ACCESS_BY_METHOD = {
   "workspace.status": "query",
   "nodes.list": "query",
@@ -222,6 +222,7 @@ export const WIKIWIZ_UI_RPC_ACCESS_BY_METHOD = {
   "storage.syncNow": "mutate",
   "changes.listRecent": "query",
   "changes.undo": "mutate",
+  "changes.undoSweep": "mutate",
   "changes.askNextTime": "mutate",
   "approvals.getSettings": "query",
   "approvals.updateSettings": "mutate",
@@ -238,6 +239,8 @@ export const WIKIWIZ_UI_RPC_ACCESS_BY_METHOD = {
   "ai.testConnection": "query",
   "ai.listHostModels": "query",
   "ai.handoffAction": "mutate",
+  "update.apply": "mutate",
+  "app.copyText": "mutate",
 } as const satisfies Readonly<Record<WikiWizRpcMethod, "query" | "mutate">>;
 
 /**

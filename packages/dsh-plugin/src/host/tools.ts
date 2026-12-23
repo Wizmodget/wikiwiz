@@ -1,8 +1,8 @@
 /**
  * Thin DSH `ctx.tools` registration shell over `@wikiwiz/runtime` (`D007`, `D013`, `WOS-89`).
  *
- * Delegates all seven canonical tool definitions (`context_compile`, `node_read`, `graph_impact`,
- * `proposals_submit`, `wikiwiz_search`, `wikiwiz_check`, `wikiwiz_capture`), JSON Schema compilation,
+ * Delegates all six canonical tool definitions (`wikiwiz_search`, `node_read`, `graph_impact`,
+ * `wikiwiz_check`, `wikiwiz_capture`, `proposals_submit`), JSON Schema compilation,
  * pruner-bounded Markdown rendering, and `SessionGuardrailLedger` coverage recording to
  * `@wikiwiz/runtime`, while supplying DSH's `WorkingDirectoryService.ensure(agent, signal)`
  * workspace resolution and `dsh-session:<id>` / `dsh-agent:<id>` caller provenance.
@@ -10,6 +10,7 @@
 
 import {
   HOST_TOOL_READ_MODE,
+  WIKIWIZ_MODEL_FACING_TOOL_NAMES,
   WikiWizHostError,
   assertGuardrailInspectionToolNames,
   assertNotAborted,
@@ -25,7 +26,7 @@ import type {
   WikiWizToolDefinition,
   WorkspaceRuntime,
 } from "@wikiwiz/runtime";
-import { WIKIWIZ_ALL_HOST_TOOL_NAMES, defineTool } from "../contracts/dsh-sdk.js";
+import { defineTool } from "../contracts/dsh-sdk.js";
 import type {
   DshDisposer,
   DshHostContext,
@@ -146,7 +147,7 @@ function toDshToolDefinition<TArgs, TValue>(
 }
 
 /**
- * Registers all seven canonical tools on `ctx.tools` and returns a reverse-order disposer.
+ * Registers all six canonical tools on `ctx.tools` and returns a reverse-order disposer.
  */
 export function registerWikiWizHostTools(
   ctx: DshHostContext,
@@ -182,7 +183,7 @@ export function registerWikiWizHostTools(
   );
 
   const registeredNames = definitions.map((definition) => definition.name).join(",");
-  const expectedNames = WIKIWIZ_ALL_HOST_TOOL_NAMES.join(",");
+  const expectedNames = WIKIWIZ_MODEL_FACING_TOOL_NAMES.join(",");
   if (registeredNames !== expectedNames) {
     throw internalError(
       `WikiWiz Host tool registration drift: registered [${registeredNames}] but the locked contract expects [${expectedNames}]`,

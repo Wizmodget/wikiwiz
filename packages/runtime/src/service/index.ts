@@ -77,6 +77,8 @@ import { approvalsGetSettings, approvalsUpdateSettings } from "./approvals.js";
 import { searchAskCited } from "./ask-cited.js";
 import { saveAtlasNode } from "./atlas.js";
 import { telemetryCatchUp } from "./catchup.js";
+import { appCopyText } from "./clipboard.js";
+import type { AppCopyTextServiceOptions, CustomCopyTextFn } from "./clipboard.js";
 import { compileContextRpc } from "./compile.js";
 import { graphImpact } from "./graph.js";
 import { homeBootstrap } from "./home.js";
@@ -101,7 +103,7 @@ import {
   readUnifiedAddressBook,
   storageSyncNowAsync,
 } from "./storage.js";
-import { appCheckUpdate, appUpdateSettings } from "./update.js";
+import { appApplyUpdate, appCheckUpdate, appUpdateSettings } from "./update.js";
 import type { UpdateCheckServiceOptions } from "./update.js";
 import {
   workspaceCommitWiki,
@@ -204,6 +206,8 @@ export interface CreateWikiWizHostServiceOptions {
   readonly backgroundCommitQueue?: QuietBackgroundCommitQueue;
   /** Optional callback invoked when `ai.updateGlobalSettings` changes `autoReviewFinishedChats`. */
   readonly onAutoReviewChanged?: (enabled: boolean) => void | Promise<void>;
+  /** Optional local OS clipboard override (`app.copyText`) for custom hosts or offline tests (`WOS-212`). */
+  readonly copyText?: AppCopyTextServiceOptions | CustomCopyTextFn;
 }
 
 export interface WikiWizHostServiceHandle {
@@ -375,6 +379,11 @@ export function createWikiWizHostService(
       : {}),
     ...(options.updateCheck ?? {}),
   };
+
+  const clipboardOptions: AppCopyTextServiceOptions =
+    typeof options.copyText === "function"
+      ? { copyText: options.copyText }
+      : (options.copyText ?? {});
 
   /**
    * Closes and reopens the cached runtime after `workspace.configureBoundary` rewrote
@@ -893,6 +902,10 @@ export function createWikiWizHostService(
     "app.checkUpdate": (params, context) =>
       appCheckUpdate(params, context.signal, updateCheckOptions),
     "app.updateSettings": (params) => appUpdateSettings(params, updateCheckOptions),
+    "app.copyText": (params, context) =>
+      appCopyText(params, context.signal, clipboardOptions),
+    "update.apply": (params, context) =>
+      appApplyUpdate(params, context.signal, updateCheckOptions),
     "approvals.getSettings": (params, context) =>
       approvalsGetSettings(runtimeFor(params), params, context.signal, approvalsOptions),
     "approvals.updateSettings": (params, context) =>

@@ -1,24 +1,29 @@
 /**
- * Privacy-respecting passive release update checker (`D014` §1a, `D016`, `WOS-112`).
+ * Privacy-respecting passive release update checker & provenance-aware self-updater
+ * (`D014` §1a, `D016`, `WOS-112`, `WOS-200`, `WOS-209`).
  *
  * Invariants:
  * - Zero custom servers, zero custom headers, zero machine/user/workspace identifiers, and zero
  *   installed-version query parameters: issues a plain unauthenticated `GET` to
  *   `UPDATE_CHECK_DEFAULT_REGISTRY_URL` (`https://registry.npmjs.org/wikiwiz/latest`).
  * - Semver comparison happens strictly locally on disk.
- * - Cached locally in `$WIKIWIZ_HOME/update-check.json` (`~/.wikiwiz/update-check.json`) for 24h
+ * - Cached locally in `$WIKIWIZ_HOME/update-check.json` (`~/.wikiwiz/update-check.json`) for 4h
  *   (`UPDATE_CHECK_TTL_MS`), with a short timeout (`<= 2500ms`) and strict fail-open behavior on
- *   offline/network/filesystem errors.
+ *   offline/network/filesystem errors (failed or timed-out checks are NEVER cached).
  * - Persists user opt-out (`updateCheckEnabled`, default `true`) in `$WIKIWIZ_HOME/preferences.json`
  *   and skips automatic checks whenever any `UPDATE_CHECK_OPT_OUT_ENV_VARS` variable is truthy.
- * - Supports explicit manual checks (`force: true`) that bypass the 24-hour cache.
+ * - Supports explicit manual checks (`force: true`) that bypass the 4-hour cache.
+ * - Self-update (`applySelfUpdate`) is strictly user-initiated, provenance-aware, never uses
+ *   shell interpolation or `sudo`, and fails cleanly with manual upgrade commands when unsupported.
  */
 
+import { execFile as nodeExecFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  UPDATE_APPLY_RPC_TIMEOUT_MS,
   UPDATE_CHECK_CACHE_FILENAME,
   UPDATE_CHECK_DEFAULT_REGISTRY_URL,
   UPDATE_CHECK_DEFAULT_RELEASE_URL,
@@ -29,7 +34,10 @@ import {
 import type {
   AppCheckUpdateResult,
   AppUpdateSettingsResult,
+  UpdateApplyParams,
+  UpdateApplyResult,
   UpdateCheckHostChannel,
+  UpdateInstallProvenance,
 } from "./contracts.js";
 import { resolveWikiWizHomeDir } from "./workspace-registry.js";
 
@@ -37,7 +45,7 @@ import { resolveWikiWizHomeDir } from "./workspace-registry.js";
 export const DEFAULT_UPDATE_CHECK_TIMEOUT_MS = 2500 as const;
 
 /** Fallback version if `package.json` cannot be read at runtime. */
-const FALLBACK_WIKIWIZ_VERSION = "1.0.1" as const;
+const FALLBACK_WIKIWIZ_VERSION = "1.1.0" as const;
 
 /** Schema version stored inside `$WIKIWIZ_HOME/update-check.json`. */
 const UPDATE_CHECK_CACHE_VERSION = 1 as const;
@@ -71,8 +79,79 @@ export interface UpdateCheckCommonOptions {
   readonly env?: NodeJS.ProcessEnv;
 }
 
+export interface InstallProvenanceInfo {
+  readonly installProvenance: UpdateInstallProvenance;
+  readonly canSelfUpdate: boolean;
+  readonly selfUpdateUnsupportedReason: string | null;
+  readonly manualUpgradeCommand: string | null;
+}
+
+export interface DetectInstallProvenanceOptions {
+  /** Host channel (`cli`, `antigravity`, `vscode`, `dsh`). */
+  readonly hostChannel?: UpdateCheckHostChannel;
+  /** Executing entrypoint path override (defaults to `process.argv[1]` / module path). */
+  readonly entryPath?: string;
+  /** VS Code `ExtensionContext.extensionMode` (`2` = Development). */
+  readonly extensionMode?: number;
+  /** Whether the VS Code host exposes `workbench.extensions.installExtension`. */
+  readonly vscodeCanInstallExtension?: boolean;
+  /** Environment dictionary override (defaults to `process.env`). */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Injectable `fs.accessSync` for deterministic offline tests. */
+  readonly accessSync?: (targetPath: string, mode?: number) => void;
+  /** Injectable `fs.existsSync` for deterministic offline tests. */
+  readonly existsSync?: (targetPath: string) => boolean;
+  /** Injectable `fs.realpathSync` for deterministic offline tests. */
+  readonly realpathSync?: (targetPath: string) => string;
+  /** Injectable resolver returning absolute path to `npm` or `null` if unavailable. */
+  readonly whichNpm?: () => string | null;
+}
+
+export type UpdateExecFile = (
+  file: string,
+  args: readonly string[],
+  options: {
+    readonly timeout: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly signal?: AbortSignal;
+  },
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
+export interface ApplySelfUpdateOptions extends UpdateCheckCommonOptions {
+  /** Host channel (`cli`, `antigravity`, `vscode`, `dsh`). */
+  readonly hostChannel?: UpdateCheckHostChannel;
+  /** Optional target version reported by the registry check. */
+  readonly targetVersion?: string;
+  /** Installed version override (defaults to local `package.json` version). */
+  readonly currentVersion?: string;
+  /** Pre-resolved provenance info override for deterministic tests. */
+  readonly provenance?: InstallProvenanceInfo;
+  readonly entryPath?: string;
+  readonly extensionMode?: number;
+  readonly vscodeCanInstallExtension?: boolean;
+  readonly accessSync?: (targetPath: string, mode?: number) => void;
+  readonly existsSync?: (targetPath: string) => boolean;
+  readonly realpathSync?: (targetPath: string) => string;
+  readonly whichNpm?: () => string | null;
+  /** Injectable subprocess runner (`node:child_process.execFile` without shell by default). */
+  readonly execFileImpl?: UpdateExecFile;
+  /** Optional caller abort signal. */
+  readonly signal?: AbortSignal;
+  /** Clock override returning epoch milliseconds (defaults to `Date.now`). */
+  readonly now?: () => number;
+  /** Optional host-specific self-update override (e.g. VS Code `installExtension`). */
+  readonly applyUpdate?: (
+    params: UpdateApplyParams,
+    signal?: AbortSignal,
+  ) => Promise<UpdateApplyResult>;
+  /** Optional best-effort callback to idempotently refresh already-installed harness configs. */
+  readonly refreshInstalledHarnesses?: (
+    installedVersion: string,
+  ) => Promise<readonly string[]> | readonly string[];
+}
+
 export interface CheckForUpdatesOptions extends UpdateCheckCommonOptions {
-  /** Bypass the 24-hour local cache and automatic opt-out when invoked manually. */
+  /** Bypass the 4-hour local cache and automatic opt-out when invoked manually. */
   readonly force?: boolean;
   /** Host channel used to tailor upgrade instructions (`cli`, `antigravity`, `vscode`, `dsh`). */
   readonly hostChannel?: UpdateCheckHostChannel;
@@ -92,6 +171,15 @@ export interface CheckForUpdatesOptions extends UpdateCheckCommonOptions {
   readonly fetchImpl?: UpdateCheckFetch;
   /** Optional caller abort signal. */
   readonly signal?: AbortSignal;
+  /** Pre-resolved provenance info override for deterministic tests. */
+  readonly provenance?: InstallProvenanceInfo;
+  readonly entryPath?: string;
+  readonly extensionMode?: number;
+  readonly vscodeCanInstallExtension?: boolean;
+  readonly accessSync?: (targetPath: string, mode?: number) => void;
+  readonly existsSync?: (targetPath: string) => boolean;
+  readonly realpathSync?: (targetPath: string) => string;
+  readonly whichNpm?: () => string | null;
 }
 
 export interface UpdateCheckUpgradeGuidance {
@@ -406,11 +494,481 @@ function writeUpdateCheckCacheSafe(
   }
 }
 
+function normalizePosixSlashes(rawPath: string): string {
+  return rawPath.replace(/\\/gu, "/");
+}
+
+function defaultWhichNpm(
+  env: NodeJS.ProcessEnv = process.env,
+  accessSyncFn: (targetPath: string, mode?: number) => void = fs.accessSync,
+  existsSyncFn: (targetPath: string) => boolean = fs.existsSync,
+): string | null {
+  const pathEnv = env["PATH"] ?? env["Path"] ?? "";
+  if (pathEnv.trim().length === 0) {
+    return null;
+  }
+  const candidates = process.platform === "win32" ? ["npm.cmd", "npm.exe", "npm"] : ["npm"];
+  const accessMode = process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    for (const candidate of candidates) {
+      const fullPath = path.join(trimmed, candidate);
+      try {
+        if (!existsSyncFn(fullPath)) {
+          continue;
+        }
+        accessSyncFn(fullPath, accessMode);
+        return fullPath;
+      } catch {
+        // Keep scanning PATH entries.
+      }
+    }
+  }
+  return null;
+}
+
+function findNodeModulesWikiWizDir(normalizedPath: string): string | null {
+  const match = /(.*\/node_modules\/wikiwiz)(?:\/|$)/iu.exec(normalizedPath);
+  if (match === null || match[1] === undefined) {
+    return null;
+  }
+  return match[1];
+}
+
+function hasSourceCheckoutAncestor(
+  startPath: string,
+  existsSyncFn: (targetPath: string) => boolean,
+): boolean {
+  let current = path.dirname(path.resolve(startPath));
+  while (true) {
+    try {
+      if (existsSyncFn(path.join(current, ".git"))) {
+        return true;
+      }
+      if (
+        existsSyncFn(path.join(current, "pnpm-workspace.yaml")) &&
+        existsSyncFn(path.join(current, "packages", "cli", "package.json"))
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore unreadable parent directories.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return false;
+}
+
 /**
- * Performs a privacy-respecting passive release update check (`D014` §1a, `D016`).
+ * Deterministically classifies how WikiWiz is installed and whether in-app one-click
+ * `update.apply` is safe without shell interpolation or privilege escalation (`WOS-200`, `WOS-209`).
+ */
+export function detectInstallProvenance(
+  options: DetectInstallProvenanceOptions = {},
+): InstallProvenanceInfo {
+  const hostChannel: UpdateCheckHostChannel = options.hostChannel ?? "cli";
+  if (hostChannel === "dsh") {
+    return {
+      installProvenance: "dsh",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Update in Plugin Manager.",
+      manualUpgradeCommand: null,
+    };
+  }
+  if (hostChannel === "vscode") {
+    if (options.extensionMode === 2) {
+      return {
+        installProvenance: "source-checkout",
+        canSelfUpdate: false,
+        selfUpdateUnsupportedReason: "Installed from local source.",
+        manualUpgradeCommand: null,
+      };
+    }
+    const canInstall = options.vscodeCanInstallExtension === true;
+    return {
+      installProvenance: "vscode",
+      canSelfUpdate: canInstall,
+      selfUpdateUnsupportedReason: canInstall ? null : "Open Extensions to update.",
+      manualUpgradeCommand: null,
+    };
+  }
+
+  const accessSyncFn = options.accessSync ?? fs.accessSync;
+  const existsSyncFn = options.existsSync ?? fs.existsSync;
+  const realpathSyncFn = options.realpathSync ?? fs.realpathSync;
+  const rawEntry =
+    typeof options.entryPath === "string" && options.entryPath.trim().length > 0
+      ? options.entryPath.trim()
+      : typeof process.argv[1] === "string" && process.argv[1].trim().length > 0
+        ? process.argv[1].trim()
+        : (() => {
+            try {
+              return fileURLToPath(import.meta.url);
+            } catch {
+              return "";
+            }
+          })();
+
+  if (rawEntry.length === 0) {
+    return {
+      installProvenance: "unknown",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    };
+  }
+
+  let resolvedRealPath = rawEntry;
+  try {
+    resolvedRealPath = realpathSyncFn(rawEntry);
+  } catch {
+    resolvedRealPath = rawEntry;
+  }
+
+  const rawPosix = normalizePosixSlashes(rawEntry);
+  const realPosix = normalizePosixSlashes(resolvedRealPath);
+
+  const isEphemeral = (p: string): boolean =>
+    p.includes("/_npx/") ||
+    p.includes("/pnpm/dlx/") ||
+    p.includes("/pnpm-dlx") ||
+    p.includes("/bunx-");
+  if (isEphemeral(rawPosix) || isEphemeral(realPosix)) {
+    return {
+      installProvenance: "ephemeral-npx",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    };
+  }
+
+  if (hasSourceCheckoutAncestor(resolvedRealPath, existsSyncFn)) {
+    return {
+      installProvenance: "source-checkout",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Installed from local source.",
+      manualUpgradeCommand: null,
+    };
+  }
+
+  const isPnpmGlobal =
+    realPosix.includes("/pnpm/global/") ||
+    realPosix.includes("/.pnpm-store/") ||
+    (realPosix.includes("/pnpm/") && realPosix.includes("/global/")) ||
+    rawPosix.includes("/pnpm/global/");
+  const isReadOnlyPackageManager =
+    realPosix.startsWith("/nix/store/") ||
+    realPosix.includes("/nix/store/") ||
+    realPosix.includes("/Cellar/") ||
+    isPnpmGlobal;
+  if (isReadOnlyPackageManager) {
+    return {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: null,
+      manualUpgradeCommand: isPnpmGlobal ? "pnpm add -g wikiwiz" : "npm install -g wikiwiz",
+    };
+  }
+
+  const pkgDir = findNodeModulesWikiWizDir(realPosix) ?? findNodeModulesWikiWizDir(rawPosix);
+  if (pkgDir !== null) {
+    let writable = false;
+    try {
+      accessSyncFn(pkgDir, fs.constants.W_OK);
+      accessSyncFn(path.dirname(pkgDir), fs.constants.W_OK);
+      writable = true;
+    } catch {
+      writable = false;
+    }
+    const npmBin =
+      options.whichNpm !== undefined
+        ? options.whichNpm()
+        : defaultWhichNpm(options.env, accessSyncFn, existsSyncFn);
+    if (writable && npmBin !== null && npmBin.trim().length > 0) {
+      return {
+        installProvenance: "npm-global",
+        canSelfUpdate: true,
+        selfUpdateUnsupportedReason: null,
+        manualUpgradeCommand: "npm install -g wikiwiz",
+      };
+    }
+    return {
+      installProvenance: "npm-global",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: writable
+        ? "npm is not available on PATH."
+        : "Permission denied for global install.",
+      manualUpgradeCommand: "npm install -g wikiwiz",
+    };
+  }
+
+  return {
+    installProvenance: "unknown",
+    canSelfUpdate: false,
+    selfUpdateUnsupportedReason: null,
+    manualUpgradeCommand: "npm install -g wikiwiz",
+  };
+}
+
+function defaultExecFile(
+  file: string,
+  args: readonly string[],
+  options: {
+    readonly timeout: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve, reject) => {
+    nodeExecFile(
+      file,
+      [...args],
+      {
+        timeout: options.timeout,
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error !== null) {
+          reject(error);
+          return;
+        }
+        resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      },
+    );
+  });
+}
+
+function readInstalledVersionFromDisk(
+  entryPath: string | undefined,
+  fallbackVersion: string,
+  existsSyncFn: (targetPath: string) => boolean = fs.existsSync,
+  realpathSyncFn: (targetPath: string) => string = fs.realpathSync,
+): string {
+  const rawEntry =
+    typeof entryPath === "string" && entryPath.trim().length > 0
+      ? entryPath.trim()
+      : typeof process.argv[1] === "string" && process.argv[1].trim().length > 0
+        ? process.argv[1].trim()
+        : "";
+  if (rawEntry.length > 0) {
+    let resolved = rawEntry;
+    try {
+      resolved = realpathSyncFn(rawEntry);
+    } catch {
+      resolved = rawEntry;
+    }
+    const pkgDir =
+      findNodeModulesWikiWizDir(normalizePosixSlashes(resolved)) ??
+      findNodeModulesWikiWizDir(normalizePosixSlashes(rawEntry));
+    if (pkgDir !== null) {
+      const pkgJsonPath = path.join(pkgDir, "package.json");
+      try {
+        if (existsSyncFn(pkgJsonPath)) {
+          const parsed: unknown = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+          if (isRecord(parsed) && typeof parsed["version"] === "string") {
+            const ver = parsed["version"].trim();
+            if (ver.length > 0) {
+              return ver;
+            }
+          }
+        }
+      } catch {
+        // Fall through to fallbackVersion.
+      }
+    }
+  }
+  return fallbackVersion;
+}
+
+function formatSelfUpdateFailure(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const err = error as {
+      readonly code?: unknown;
+      readonly killed?: unknown;
+      readonly signal?: unknown;
+      readonly message?: unknown;
+    };
+    const code = typeof err.code === "string" ? err.code : null;
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+      return "Permission denied for global install.";
+    }
+    if (code === "ETIMEDOUT" || err.killed === true) {
+      return "Update timed out before finishing.";
+    }
+    if (err.signal === "SIGTERM" || err.signal === "SIGINT") {
+      return "Update was cancelled before finishing.";
+    }
+    if (typeof err.message === "string" && err.message.trim().length > 0) {
+      const firstLine = err.message.trim().split(/\r?\n/u)[0] ?? "";
+      if (firstLine.length > 0) {
+        return firstLine.length > 160 ? `${firstLine.slice(0, 157)}...` : firstLine;
+      }
+    }
+  }
+  return "Global update failed.";
+}
+
+/**
+ * Executes a strictly user-initiated, provenance-aware self-update (`D016`, `WOS-200`, `WOS-209`).
+ *
+ * - Never spawns a subprocess for unsupported provenances (`dsh`, `source-checkout`,
+ *   `ephemeral-npx`, read-only `npm-global`, or `unknown`).
+ * - Never uses shell interpolation or `sudo`.
+ * - Updates `$WIKIWIZ_HOME/update-check.json` on success so stale banners do not reappear.
+ */
+export async function applySelfUpdate(
+  options: ApplySelfUpdateOptions = {},
+): Promise<UpdateApplyResult> {
+  const hostChannel: UpdateCheckHostChannel = options.hostChannel ?? "cli";
+  const previousVersion =
+    typeof options.currentVersion === "string" && options.currentVersion.trim().length > 0
+      ? options.currentVersion.trim()
+      : resolveCurrentWikiWizVersion();
+  const targetVersion =
+    typeof options.targetVersion === "string" && options.targetVersion.trim().length > 0
+      ? options.targetVersion.trim()
+      : undefined;
+
+  if (options.applyUpdate !== undefined) {
+    return options.applyUpdate(
+      {
+        hostChannel,
+        ...(targetVersion !== undefined ? { targetVersion } : {}),
+      },
+      options.signal,
+    );
+  }
+
+  const provenance =
+    options.provenance ??
+    detectInstallProvenance({
+      hostChannel,
+      ...(options.entryPath !== undefined ? { entryPath: options.entryPath } : {}),
+      ...(options.extensionMode !== undefined ? { extensionMode: options.extensionMode } : {}),
+      ...(options.vscodeCanInstallExtension !== undefined
+        ? { vscodeCanInstallExtension: options.vscodeCanInstallExtension }
+        : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.accessSync !== undefined ? { accessSync: options.accessSync } : {}),
+      ...(options.existsSync !== undefined ? { existsSync: options.existsSync } : {}),
+      ...(options.realpathSync !== undefined ? { realpathSync: options.realpathSync } : {}),
+      ...(options.whichNpm !== undefined ? { whichNpm: options.whichNpm } : {}),
+    });
+
+  if (!provenance.canSelfUpdate || provenance.installProvenance !== "npm-global") {
+    return {
+      applied: false,
+      previousVersion,
+      installedVersion: null,
+      installProvenance: provenance.installProvenance,
+      restartRequired: false,
+      canReloadHost: false,
+      restartHint: null,
+      manualFallbackCommand: provenance.manualUpgradeCommand,
+      error:
+        provenance.selfUpdateUnsupportedReason ??
+        "Automatic update is not supported for this installation.",
+    };
+  }
+
+  const accessSyncFn = options.accessSync ?? fs.accessSync;
+  const existsSyncFn = options.existsSync ?? fs.existsSync;
+  const npmBin =
+    options.whichNpm !== undefined
+      ? options.whichNpm()
+      : defaultWhichNpm(options.env, accessSyncFn, existsSyncFn);
+  if (npmBin === null || npmBin.trim().length === 0) {
+    return {
+      applied: false,
+      previousVersion,
+      installedVersion: null,
+      installProvenance: "npm-global",
+      restartRequired: false,
+      canReloadHost: false,
+      restartHint: null,
+      manualFallbackCommand: "npm install -g wikiwiz",
+      error: "npm is not available on PATH.",
+    };
+  }
+
+  const execFileImpl = options.execFileImpl ?? defaultExecFile;
+  try {
+    await execFileImpl(
+      npmBin,
+      ["install", "-g", "wikiwiz@latest", "--no-audit", "--no-fund"],
+      {
+        timeout: UPDATE_APPLY_RPC_TIMEOUT_MS,
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      },
+    );
+  } catch (error) {
+    return {
+      applied: false,
+      previousVersion,
+      installedVersion: null,
+      installProvenance: "npm-global",
+      restartRequired: false,
+      canReloadHost: false,
+      restartHint: null,
+      manualFallbackCommand: "npm install -g wikiwiz",
+      error: formatSelfUpdateFailure(error),
+    };
+  }
+
+  const installedVersion = readInstalledVersionFromDisk(
+    options.entryPath,
+    targetVersion ?? previousVersion,
+    existsSyncFn,
+    options.realpathSync,
+  );
+  const nowMs = (options.now ?? Date.now)();
+  writeUpdateCheckCacheSafe(
+    {
+      version: UPDATE_CHECK_CACHE_VERSION,
+      latestVersion: installedVersion,
+      checkedAtIso: new Date(nowMs).toISOString(),
+    },
+    options,
+  );
+
+  let refreshedHarnesses: readonly string[] = [];
+  if (options.refreshInstalledHarnesses !== undefined) {
+    try {
+      refreshedHarnesses = await options.refreshInstalledHarnesses(installedVersion);
+    } catch {
+      refreshedHarnesses = [];
+    }
+  }
+
+  return {
+    applied: true,
+    previousVersion,
+    installedVersion,
+    installProvenance: "npm-global",
+    restartRequired: true,
+    canReloadHost: false,
+    restartHint: "Restart editor to apply.",
+    manualFallbackCommand: null,
+    refreshedHarnesses,
+    error: null,
+  };
+}
+
+/**
+ * Performs a privacy-respecting passive release update check (`D014` §1a, `D016`, `WOS-200`, `WOS-209`).
  *
  * Never throws: network, timeout, JSON, and filesystem failures always degrade cleanly to
- * `status: "offline"` or `status: "error"`.
+ * `status: "offline"` or `status: "error"` and are NEVER written to `update-check.json`.
  */
 export async function checkForUpdates(
   options: CheckForUpdatesOptions = {},
@@ -435,23 +993,49 @@ export async function checkForUpdates(
       : DEFAULT_UPDATE_CHECK_TIMEOUT_MS;
   const nowMs = (options.now ?? Date.now)();
   const guidance = resolveUpgradeGuidance(hostChannel);
+  const provenance =
+    options.provenance ??
+    detectInstallProvenance({
+      hostChannel,
+      ...(options.entryPath !== undefined ? { entryPath: options.entryPath } : {}),
+      ...(options.extensionMode !== undefined ? { extensionMode: options.extensionMode } : {}),
+      ...(options.vscodeCanInstallExtension !== undefined
+        ? { vscodeCanInstallExtension: options.vscodeCanInstallExtension }
+        : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.accessSync !== undefined ? { accessSync: options.accessSync } : {}),
+      ...(options.existsSync !== undefined ? { existsSync: options.existsSync } : {}),
+      ...(options.realpathSync !== undefined ? { realpathSync: options.realpathSync } : {}),
+      ...(options.whichNpm !== undefined ? { whichNpm: options.whichNpm } : {}),
+    });
+
+  const baseFields = {
+    currentVersion,
+    updateCheckEnabled: true,
+    optOutEnvVar: null as string | null,
+    upgradeHint: guidance.upgradeHint,
+    upgradeCommand: guidance.upgradeCommand,
+    releaseUrl,
+    releaseNotesUrl: releaseUrl,
+    installProvenance: provenance.installProvenance,
+    canSelfUpdate: provenance.canSelfUpdate,
+    selfUpdateUnsupportedReason: provenance.selfUpdateUnsupportedReason,
+    manualUpgradeCommand: provenance.manualUpgradeCommand,
+  };
 
   const prefs = readUpdateCheckPreferences(options);
   const optOutEnvVar = detectUpdateCheckOptOutEnvVar(options.env);
+  baseFields.updateCheckEnabled = prefs.updateCheckEnabled;
+  baseFields.optOutEnvVar = optOutEnvVar;
 
   if (!force && (optOutEnvVar !== null || !prefs.updateCheckEnabled)) {
     return {
+      ...baseFields,
       status: "disabled",
-      currentVersion,
       latestVersion: null,
       updateAvailable: false,
       checkedAtIso: null,
       fromCache: false,
-      updateCheckEnabled: prefs.updateCheckEnabled,
-      optOutEnvVar,
-      upgradeHint: guidance.upgradeHint,
-      upgradeCommand: guidance.upgradeCommand,
-      releaseUrl,
     };
   }
 
@@ -463,17 +1047,12 @@ export async function checkForUpdates(
       if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlMs) {
         const updateAvailable = isNewerVersion(currentVersion, cached.latestVersion);
         return {
+          ...baseFields,
           status: updateAvailable ? "update-available" : "up-to-date",
-          currentVersion,
           latestVersion: cached.latestVersion,
           updateAvailable,
           checkedAtIso: cached.checkedAtIso,
           fromCache: true,
-          updateCheckEnabled: prefs.updateCheckEnabled,
-          optOutEnvVar,
-          upgradeHint: guidance.upgradeHint,
-          upgradeCommand: guidance.upgradeCommand,
-          releaseUrl,
         };
       }
     }
@@ -487,17 +1066,12 @@ export async function checkForUpdates(
 
   if (fetchImpl === undefined) {
     return {
+      ...baseFields,
       status: "offline",
-      currentVersion,
       latestVersion: null,
       updateAvailable: false,
       checkedAtIso: null,
       fromCache: false,
-      updateCheckEnabled: prefs.updateCheckEnabled,
-      optOutEnvVar,
-      upgradeHint: guidance.upgradeHint,
-      upgradeCommand: guidance.upgradeCommand,
-      releaseUrl,
     };
   }
 
@@ -530,17 +1104,12 @@ export async function checkForUpdates(
     });
     if (!response.ok) {
       return {
+        ...baseFields,
         status: "error",
-        currentVersion,
         latestVersion: null,
         updateAvailable: false,
         checkedAtIso: null,
         fromCache: false,
-        updateCheckEnabled: prefs.updateCheckEnabled,
-        optOutEnvVar,
-        upgradeHint: guidance.upgradeHint,
-        upgradeCommand: guidance.upgradeCommand,
-        releaseUrl,
       };
     }
 
@@ -549,17 +1118,12 @@ export async function checkForUpdates(
       body = await response.json();
     } catch {
       return {
+        ...baseFields,
         status: "error",
-        currentVersion,
         latestVersion: null,
         updateAvailable: false,
         checkedAtIso: null,
         fromCache: false,
-        updateCheckEnabled: prefs.updateCheckEnabled,
-        optOutEnvVar,
-        upgradeHint: guidance.upgradeHint,
-        upgradeCommand: guidance.upgradeCommand,
-        releaseUrl,
       };
     }
 
@@ -567,17 +1131,12 @@ export async function checkForUpdates(
       isRecord(body) && typeof body["version"] === "string" ? body["version"].trim() : "";
     if (latestVersion.length === 0 || parseSemver(latestVersion) === null) {
       return {
+        ...baseFields,
         status: "error",
-        currentVersion,
         latestVersion: null,
         updateAvailable: false,
         checkedAtIso: null,
         fromCache: false,
-        updateCheckEnabled: prefs.updateCheckEnabled,
-        optOutEnvVar,
-        upgradeHint: guidance.upgradeHint,
-        upgradeCommand: guidance.upgradeCommand,
-        releaseUrl,
       };
     }
 
@@ -593,31 +1152,21 @@ export async function checkForUpdates(
 
     const updateAvailable = isNewerVersion(currentVersion, latestVersion);
     return {
+      ...baseFields,
       status: updateAvailable ? "update-available" : "up-to-date",
-      currentVersion,
       latestVersion,
       updateAvailable,
       checkedAtIso,
       fromCache: false,
-      updateCheckEnabled: prefs.updateCheckEnabled,
-      optOutEnvVar,
-      upgradeHint: guidance.upgradeHint,
-      upgradeCommand: guidance.upgradeCommand,
-      releaseUrl,
     };
   } catch {
     return {
+      ...baseFields,
       status: "offline",
-      currentVersion,
       latestVersion: null,
       updateAvailable: false,
       checkedAtIso: null,
       fromCache: false,
-      updateCheckEnabled: prefs.updateCheckEnabled,
-      optOutEnvVar,
-      upgradeHint: guidance.upgradeHint,
-      upgradeCommand: guidance.upgradeCommand,
-      releaseUrl,
     };
   } finally {
     clearTimeout(timer);

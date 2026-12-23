@@ -1884,10 +1884,16 @@ export const INBOX_VIEW_CSS = `
 
 .ww-recent-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ww-recent-head-top {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
 }
 
 .ww-recent-head-copy {
@@ -1936,16 +1942,97 @@ export const INBOX_VIEW_CSS = `
 
 .ww-recent-row-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px 10px;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ww-recent-batch-title {
+  font-size: 14px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-label-primary);
+  min-width: 0;
+}
+
+.ww-recent-row.is-undone .ww-recent-batch-title {
+  color: var(--dsw-alias-label-secondary);
 }
 
 .ww-recent-meta {
   font-size: 12px;
   color: var(--dsw-alias-label-tertiary);
   white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ww-sweep-children {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--ww-soft-border, var(--dsw-alias-border-l3));
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.ww-sweep-child {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 10px 12px;
+  border-left: 1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l3));
+  margin-left: 3px;
+  min-width: 0;
+}
+
+.ww-sweep-child + .ww-sweep-child {
+  border-top: 1px solid var(--ww-soft-border, var(--dsw-alias-border-l3));
+}
+
+.ww-sweep-child-head {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ww-sweep-child-title {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 13px;
+  font-weight: var(--ww-weight-medium, 500);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  text-align: start;
+}
+
+.ww-sweep-child-title:hover {
+  color: var(--ww-accent);
+  text-decoration: underline;
+}
+
+.ww-sweep-child.is-undone .ww-sweep-child-title {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-sweep-child-summary {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary);
+  line-height: 1.45;
+}
+
+.ww-sweep-child-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .ww-recent-origin-text {

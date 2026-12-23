@@ -16,6 +16,7 @@ import {
   type ChangesListRecentParams,
   type ChangesListRecentResult,
   type ChangesUndoResult,
+  type ChangesUndoSweepResult,
   type NodeTitleIndex,
   type RecentChangeOrigin,
   type RecentChangeReceipt,
@@ -144,6 +145,63 @@ async function callUndoChange(
   return rpc.call("changes.undo" as never, params as never) as Promise<ChangesUndoResult>;
 }
 
+export type RecentChangesDisplayEntry =
+  | {
+      readonly kind: "single";
+      readonly receipt: RecentChangeReceipt;
+    }
+  | {
+      readonly kind: "sweep-batch";
+      readonly sweepRunId: string;
+      readonly receipts: readonly RecentChangeReceipt[];
+    };
+
+/**
+ * Groups receipts sharing a non-null `sweepRunId` ONLY when batch size >= 2 (`WOS-200`, `WOS-210`).
+ * Single-document sweeps render flat as standard rows. Preserves chronological display order.
+ */
+export function groupRecentChangesForDisplay(
+  items: readonly RecentChangeReceipt[],
+): readonly RecentChangesDisplayEntry[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const runId = typeof item.sweepRunId === "string" ? item.sweepRunId.trim() : "";
+    if (runId.length > 0) {
+      counts.set(runId, (counts.get(runId) ?? 0) + 1);
+    }
+  }
+  const batchesByRunId = new Map<string, RecentChangeReceipt[]>();
+  const entries: RecentChangesDisplayEntry[] = [];
+  for (const item of items) {
+    const runId = typeof item.sweepRunId === "string" ? item.sweepRunId.trim() : "";
+    if (runId.length > 0 && (counts.get(runId) ?? 0) >= 2) {
+      let bucket = batchesByRunId.get(runId);
+      if (!bucket) {
+        bucket = [];
+        batchesByRunId.set(runId, bucket);
+        entries.push({ kind: "sweep-batch", sweepRunId: runId, receipts: bucket });
+      }
+      bucket.push(item);
+    } else {
+      entries.push({ kind: "single", receipt: item });
+    }
+  }
+  return entries;
+}
+
+async function callUndoSweep(
+  rpc: WikiWizRpcClient,
+  params: { readonly workspacePath?: string; readonly sweepRunId: string },
+): Promise<ChangesUndoSweepResult> {
+  if (typeof rpc.undoSweep === "function") {
+    return rpc.undoSweep(params);
+  }
+  return rpc.call(
+    "changes.undoSweep" as never,
+    params as never,
+  ) as Promise<ChangesUndoSweepResult>;
+}
+
 async function callAskNextTime(
   rpc: WikiWizRpcClient,
   params: {
@@ -204,6 +262,11 @@ export function RecentChangesView({
     () => new Set<string>(),
   );
   const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [undoingSweepRunId, setUndoingSweepRunId] = useState<string | null>(null);
+  const [expandedSweepIds, setExpandedSweepIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  const [sweepErrors, setSweepErrors] = useState<Readonly<Record<string, string>>>({});
   const [askingCategoryKey, setAskingCategoryKey] = useState<string | null>(null);
   const [askedChangeIds, setAskedChangeIds] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
@@ -260,6 +323,87 @@ export function RecentChangesView({
   }, [initialChanges, rpc, scope.workspacePath]);
 
   const filteredItems = useMemo(() => filterRecentChanges(items, filter), [items, filter]);
+  const displayEntries = useMemo(
+    () => groupRecentChangesForDisplay(filteredItems),
+    [filteredItems],
+  );
+
+  const toggleSweepExpanded = useCallback((sweepRunId: string) => {
+    setExpandedSweepIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sweepRunId)) {
+        next.delete(sweepRunId);
+      } else {
+        next.add(sweepRunId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleUndoSweep = useCallback(
+    async (sweepRunId: string) => {
+      setUndoingSweepRunId(sweepRunId);
+      setSweepErrors((prev) => {
+        if (!(sweepRunId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sweepRunId];
+        return next;
+      });
+      try {
+        const res = await callUndoSweep(rpc, {
+          ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
+            ? { workspacePath: scope.workspacePath }
+            : {}),
+          sweepRunId,
+        });
+        if (!mountedRef.current) {
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const undoneIds = new Set(
+          res.outcomes.filter((o) => o.undone).map((o) => o.changeId),
+        );
+        if (undoneIds.size > 0) {
+          setItems((current) =>
+            current.map((entry) =>
+              undoneIds.has(entry.changeId)
+                ? { ...entry, undoneAt: entry.undoneAt ?? nowIso }
+                : entry,
+            ),
+          );
+        }
+        const failedOutcomes = res.outcomes.filter((o) => !o.undone && o.error);
+        if (res.failedCount > 0 || failedOutcomes.length > 0) {
+          const failedLabels = failedOutcomes
+            .map((o) => o.relativePath.split("/").pop() ?? o.relativePath)
+            .filter((s) => s.length > 0);
+          const filesLabel =
+            failedLabels.length > 0 ? failedLabels.join(", ") : `${res.failedCount} file(s)`;
+          setSweepErrors((prev) => ({
+            ...prev,
+            [sweepRunId]: tr("recentSweepPartialError", { files: filesLabel }),
+          }));
+        }
+        try {
+          await navigation?.refreshWorkspaceStatus();
+        } catch {
+          // Shell status refresh failure never masks successful restore.
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setSweepErrors((prev) => ({
+            ...prev,
+            [sweepRunId]: `${tr("recentUndoErrorPrefix")} ${describeError(error)}`,
+          }));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setUndoingSweepRunId(null);
+        }
+      }
+    },
+    [navigation, rpc, scope.workspacePath, tr],
+  );
 
   const toggleDiff = useCallback((changeId: string) => {
     setExpandedDiffIds((prev) => {
@@ -400,20 +544,20 @@ export function RecentChangesView({
       aria-label={tr("recentTitle")}
     >
       <header className="ww-recent-head">
-        <div className="ww-recent-head-copy">
+        <div className="ww-recent-head-top">
           <h2 className="ww-recent-title">{tr("recentTitle")}</h2>
-          <p className="ww-recent-subtitle">{tr("recentSubtitle")}</p>
+          {onOpenInbox ? (
+            <button
+              type="button"
+              className="ww-btn ww-btn-ghost"
+              data-action="back-to-inbox"
+              onClick={onOpenInbox}
+            >
+              {tr("recentBackToInbox")}
+            </button>
+          ) : null}
         </div>
-        {onOpenInbox ? (
-          <button
-            type="button"
-            className="ww-btn"
-            data-action="back-to-inbox"
-            onClick={onOpenInbox}
-          >
-            {tr("recentBackToInbox")}
-          </button>
-        ) : null}
+        <p className="ww-recent-subtitle">{tr("recentSubtitle")}</p>
       </header>
 
       <div className="ww-recent-filters" role="group" aria-label={tr("recentTitle")}>
@@ -447,7 +591,275 @@ export function RecentChangesView({
         </div>
       ) : (
         <ul className="ww-recent-list" data-recent-list="true">
-          {filteredItems.map((receipt) => {
+          {displayEntries.map((entry) => {
+            if (entry.kind === "sweep-batch") {
+              const { sweepRunId, receipts } = entry;
+              const total = receipts.length;
+              const activeCount = receipts.filter((r) => r.undoneAt === null).length;
+              const allUndone = activeCount === 0;
+              const partialUndone = activeCount > 0 && activeCount < total;
+              const isExpanded = expandedSweepIds.has(sweepRunId);
+              const isUndoingSweep = undoingSweepRunId === sweepRunId;
+              const sweepError = sweepErrors[sweepRunId] ?? null;
+              const dateLabel = formatCalmTimestamp(receipts[0]!.createdAt, locale);
+              const firstSummary = stripCaptureProvenanceFooter(receipts[0]!.summary);
+              const batchSummary =
+                firstSummary.length > 0 ? firstSummary : tr("recentSweepSummaryDefault");
+
+              return (
+                <li
+                  key={`sweep:${sweepRunId}`}
+                  className={allUndone ? "ww-recent-row is-undone" : "ww-recent-row"}
+                  data-sweep-batch={sweepRunId}
+                  data-recent-origin="auto-saved"
+                  data-recent-undone={allUndone ? "true" : undefined}
+                >
+                  <div className="ww-recent-row-head">
+                    <span className="ww-recent-batch-title">{tr("recentSweepTitle")}</span>
+                    <span className="ww-recent-meta">
+                      {allUndone ? (
+                        <>
+                          <span className="ww-recent-time">{dateLabel}</span>
+                          <span aria-hidden="true"> · </span>
+                          <span className="ww-recent-undone-badge" data-recent-undone-badge="true">
+                            {tr("recentUndoneBadge")}
+                          </span>
+                        </>
+                      ) : partialUndone ? (
+                        <>
+                          <span className="ww-recent-origin-text">
+                            {tr("recentSweepPartialActive", { active: activeCount, total })}
+                          </span>
+                          <span aria-hidden="true"> · </span>
+                          <span className="ww-recent-time">{dateLabel}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="ww-recent-origin-text">
+                            {tr("recentSweepDocCount", { count: total })}
+                          </span>
+                          <span aria-hidden="true"> · </span>
+                          <span className="ww-recent-time">{dateLabel}</span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  <p className="ww-recent-summary">{batchSummary}</p>
+
+                  {isExpanded ? (
+                    <div className="ww-sweep-children" data-sweep-children={sweepRunId}>
+                      {receipts.map((receipt) => {
+                        const childTitle =
+                          receipt.nodeTitle && receipt.nodeTitle.trim().length > 0
+                            ? stripInlineMarkdownSyntax(receipt.nodeTitle)
+                            : stripInlineMarkdownSyntax(
+                                resolveNodeTitle(receipt.nodeId, catalogIndex),
+                              );
+                        const isChildUndone = receipt.undoneAt !== null;
+                        const isChildUndoing = undoingId === receipt.changeId;
+                        const isChildDiffOpen = expandedDiffIds.has(receipt.changeId);
+                        const childRowError = rowErrors[receipt.changeId] ?? null;
+                        const childBeforeBody = parseFrontmatter(receipt.beforeMarkdown ?? "").body;
+                        const childAfterBody = parseFrontmatter(receipt.afterMarkdown ?? "").body;
+                        const childSummary = stripCaptureProvenanceFooter(receipt.summary);
+
+                        return (
+                          <div
+                            key={receipt.changeId}
+                            className={isChildUndone ? "ww-sweep-child is-undone" : "ww-sweep-child"}
+                            data-recent-change={receipt.changeId}
+                            data-recent-undone={isChildUndone ? "true" : undefined}
+                          >
+                            <div className="ww-sweep-child-head">
+                              <button
+                                type="button"
+                                className="ww-sweep-child-title"
+                                data-action="open-recent-doc"
+                                data-node-id={receipt.nodeId}
+                                onClick={() => handleOpenDoc(receipt.nodeId)}
+                              >
+                                {childTitle}
+                              </button>
+                              {isChildUndone ? (
+                                <span className="ww-recent-meta">
+                                  <span
+                                    className="ww-recent-undone-badge"
+                                    data-recent-undone-badge="true"
+                                  >
+                                    {tr("recentUndoneBadge")}
+                                  </span>
+                                </span>
+                              ) : null}
+                            </div>
+
+                            {childSummary.length > 0 ? (
+                              <p className="ww-sweep-child-summary">{childSummary}</p>
+                            ) : null}
+
+                            {isChildDiffOpen ? (
+                              <div
+                                className="ww-recent-diff-wrap"
+                                data-recent-diff={receipt.changeId}
+                              >
+                                <ProposalBeforeAfter
+                                  beforeMarkdown={childBeforeBody}
+                                  afterMarkdown={childAfterBody}
+                                  {...(catalogIndex !== undefined ? { catalogIndex } : {})}
+                                  t={tr}
+                                />
+                              </div>
+                            ) : null}
+
+                            <div className="ww-sweep-child-actions">
+                              <button
+                                type="button"
+                                className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                                data-action="toggle-recent-diff"
+                                data-change-id={receipt.changeId}
+                                aria-expanded={isChildDiffOpen}
+                                onClick={() => toggleDiff(receipt.changeId)}
+                              >
+                                {isChildDiffOpen
+                                  ? tr("recentHideDiffAction")
+                                  : tr("recentShowDiffAction")}
+                              </button>
+                              {!isChildUndone ? (
+                                <button
+                                  type="button"
+                                  className="ww-btn ww-inbox-card-btn"
+                                  data-action="undo-recent-change"
+                                  data-change-id={receipt.changeId}
+                                  disabled={isChildUndoing || isUndoingSweep}
+                                  onClick={() => {
+                                    void handleUndo(receipt);
+                                  }}
+                                >
+                                  {isChildUndoing ? tr("recentUndoing") : tr("recentUndoAction")}
+                                </button>
+                              ) : null}
+                            </div>
+
+                            {childRowError !== null ? (
+                              <p
+                                className="ww-inline-hunk-error"
+                                role="alert"
+                                data-recent-row-error="true"
+                              >
+                                {childRowError}
+                              </p>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {(() => {
+                    // Deduplicate "Ask next time" once per distinct undone auto-saved category
+                    // within a Sweeper batch card (`require-redundant-ui-and-copy-audit`).
+                    const seenAskCategories = new Set<string>();
+                    const batchAskReceipts: RecentChangeReceipt[] = [];
+                    for (const receipt of receipts) {
+                      if (
+                        receipt.category !== null &&
+                        receipt.undoneAt !== null &&
+                        (receipt.origin === "auto-saved" ||
+                          (receipt.origin == null && receipt.tier === "auto-saved")) &&
+                        !seenAskCategories.has(receipt.category)
+                      ) {
+                        seenAskCategories.add(receipt.category);
+                        batchAskReceipts.push(receipt);
+                      }
+                    }
+                    return batchAskReceipts.map((askReceipt) => {
+                      const categoryLabel = formatApprovalCategoryLabel(askReceipt.category!, tr);
+                      const isBatchAsking = askingCategoryKey === askReceipt.changeId;
+                      const isBatchAskSaved = askedChangeIds.has(askReceipt.changeId);
+                      return (
+                        <div
+                          key={`batch-ask-${askReceipt.category}`}
+                          className="ww-recent-ask-row"
+                          data-recent-ask-row={askReceipt.changeId}
+                        >
+                          {isBatchAskSaved ? (
+                            <span
+                              className="ww-recent-ask-saved"
+                              data-ask-next-time-saved="true"
+                              role="status"
+                            >
+                              {tr("recentAskNextTimeSaved", {
+                                category: categoryLabel,
+                              })}
+                            </span>
+                          ) : (
+                            <>
+                              <span className="ww-recent-ask-prompt">
+                                {tr("recentAskNextTimePrompt", {
+                                  category: categoryLabel,
+                                })}
+                              </span>
+                              <button
+                                type="button"
+                                className="ww-btn ww-inbox-card-btn"
+                                data-action="ask-next-time"
+                                data-change-id={askReceipt.changeId}
+                                data-approval-category={askReceipt.category ?? undefined}
+                                disabled={isBatchAsking}
+                                onClick={() => {
+                                  void handleAskNextTime(askReceipt);
+                                }}
+                              >
+                                {tr("recentAskNextTimeAction")}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      );
+                    });
+                  })()}
+
+                  <div className="ww-recent-footer">
+                    <button
+                      type="button"
+                      className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                      data-action="toggle-sweep-docs"
+                      data-sweep-run-id={sweepRunId}
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleSweepExpanded(sweepRunId)}
+                    >
+                      {isExpanded ? tr("recentSweepHideDocs") : tr("recentSweepViewDocs")}
+                    </button>
+                    {!allUndone ? (
+                      <button
+                        type="button"
+                        className="ww-btn ww-inbox-card-btn"
+                        data-action="undo-whole-sweep"
+                        data-sweep-run-id={sweepRunId}
+                        disabled={isUndoingSweep}
+                        onClick={() => {
+                          void handleUndoSweep(sweepRunId);
+                        }}
+                      >
+                        {isUndoingSweep ? tr("recentSweepUndoing") : tr("recentSweepUndoAction")}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {sweepError !== null ? (
+                    <p
+                      className="ww-inline-hunk-error"
+                      role="alert"
+                      data-sweep-error={sweepRunId}
+                    >
+                      {sweepError}
+                    </p>
+                  ) : null}
+                </li>
+              );
+            }
+
+            const receipt = entry.receipt;
             const title =
               receipt.nodeTitle && receipt.nodeTitle.trim().length > 0
                 ? stripInlineMarkdownSyntax(receipt.nodeTitle)

@@ -830,7 +830,7 @@ describe("full-fidelity 4,000-char chunked distillation (`D008` / `WOS-53`)", ()
     }
   });
 
-  it("never advances the watermark when a later batch fails, so the checkpoint retries in full", async () => {
+  it("advances the watermark chunk-atomically when a later batch fails, resuming from the unsettled chunk (`WOS-205`)", async () => {
     const failing = makeFakeLlm({
       responses: [
         distillationPayload([{ ...DECISION_ITEM, title: "Batch one ruling" }]),
@@ -844,10 +844,13 @@ describe("full-fidelity 4,000-char chunked distillation (`D008` / `WOS-53`)", ()
 
       const failed = await harness.distiller.distillSession(session);
       assert.equal(failed.reason, "no-llm");
-      assert.equal(failed.watermarkSeq, -1, "the watermark must stay untouched");
-      assert.deepEqual(failed.captured, []);
+      assert.ok(
+        failed.watermarkSeq > 0,
+        "chunk 1 must settle its watermark atomically before chunk 2 fails",
+      );
+      assert.equal(failed.captured.length, 1, "chunk 1 capture must persist");
 
-      // A fresh distiller re-reads every event instead of skipping the failed batch.
+      // A fresh distiller resumes strictly from the unsettled chunk without replaying chunk 1.
       const retryLlm = makeFakeLlm({
         responses: Array.from({ length: 6 }, (_, index) =>
           distillationPayload([{ ...DECISION_ITEM, title: `Retry ruling ${index + 1}` }]),
@@ -855,12 +858,13 @@ describe("full-fidelity 4,000-char chunked distillation (`D008` / `WOS-53`)", ()
       });
       const retried = await createDistiller(retryLlm).distillSession(session);
 
-      assert.ok(
-        retryLlm.prompts.length >= 2,
-        "the retry must re-read the whole checkpoint",
+      assert.equal(
+        retryLlm.prompts.length,
+        1,
+        "retry must resume only the unsettled chunk without re-reading chunk 1",
       );
       assert.equal(retried.reason, "captured");
-      assert.ok(retried.watermarkSeq > 0);
+      assert.ok(retried.watermarkSeq > failed.watermarkSeq);
     } finally {
       harness.cleanup();
     }

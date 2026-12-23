@@ -358,6 +358,73 @@ export const CORE_LAW_NODE_TYPES = [
 ] as const satisfies readonly NodeType[];
 
 /**
+ * Background transcript/harvester producers whose candidate guardrails originate from untrusted
+ * session transcripts rather than direct live human authoring (`D019` Sprint 19 Tripwire Fence,
+ * `WOS-201` / `WOS-206`).
+ *
+ * Proposals from these producers targeting `TRIPWIRE_GUARDRAIL_NODE_TYPES` or carrying
+ * `candidateEpistemicStatus === "ratified-decision"` MUST route to human Inbox (Tier 3) even under
+ * `balanced` or `hands-off` presets so indirect prompt injection inside a scraped transcript can
+ * never self-install an active `PreToolUse` / `wikiwiz_check` guardrail.
+ */
+export const UNTRUSTED_TRANSCRIPT_PRODUCERS = [
+  "daily-harvester",
+  "host-session-distiller",
+  "wikiwiz-sweeper",
+] as const;
+
+export type UntrustedTranscriptProducer = (typeof UNTRUSTED_TRANSCRIPT_PRODUCERS)[number];
+
+export function isUntrustedTranscriptProducer(
+  value: unknown,
+): value is UntrustedTranscriptProducer {
+  return (
+    typeof value === "string" &&
+    (UNTRUSTED_TRANSCRIPT_PRODUCERS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Node types whose activation changes live agent enforcement (`PreToolUse` / `wikiwiz_check`)
+ * and therefore require human Inbox sign-off whenever emitted by an untrusted transcript producer
+ * (`D019` Sprint 19 Tripwire Fence). Also applies whenever
+ * `candidateEpistemicStatus === "ratified-decision"` regardless of `candidateNodeType`.
+ */
+export const TRIPWIRE_GUARDRAIL_NODE_TYPES = [
+  "landmine",
+  "decision",
+] as const satisfies readonly NodeType[];
+
+export type TripwireGuardrailNodeType = (typeof TRIPWIRE_GUARDRAIL_NODE_TYPES)[number];
+
+export function isTripwireGuardrailNodeType(
+  value: unknown,
+): value is TripwireGuardrailNodeType {
+  return (
+    typeof value === "string" &&
+    (TRIPWIRE_GUARDRAIL_NODE_TYPES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Returns `true` when the `D019` Sprint 19 untrusted-transcript Tripwire Fence requires routing a
+ * proposal to human Inbox (Tier 3) regardless of approval preset (`strict` / `balanced` / `hands-off`).
+ */
+export function requiresUntrustedTranscriptTripwireInbox(input: {
+  readonly producerId: string;
+  readonly candidateNodeType: NodeType;
+  readonly candidateEpistemicStatus: EpistemicStatus;
+}): boolean {
+  if (!isUntrustedTranscriptProducer(input.producerId)) {
+    return false;
+  }
+  return (
+    isTripwireGuardrailNodeType(input.candidateNodeType) ||
+    input.candidateEpistemicStatus === "ratified-decision"
+  );
+}
+
+/**
  * Default per-category approval actions for each `ApprovalPreset` (`D019` §2).
  */
 export const APPROVAL_PRESET_CATEGORY_DEFAULTS: Readonly<

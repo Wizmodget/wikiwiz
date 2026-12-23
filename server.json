@@ -3,7 +3,7 @@
   "name": "com.wizmodget/wikiwiz",
   "title": "WikiWiz by Wizmodget",
   "description": "Local-first Git-backed organizational memory and pull-first AI guardrails. Zero cloud sync.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "websiteUrl": "https://wizmodget.com/wikiwiz",
   "repository": {
     "url": "https://github.com/Wizmodget/wikiwiz",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "wikiwiz",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "transport": {
         "type": "stdio"
       },

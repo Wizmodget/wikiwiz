@@ -16,11 +16,14 @@ import type {
   SessionTranscriptAdapter,
   TranscriptHarnessId,
 } from "../../contracts/index.js";
-import type { AdapterTurn, JsonRecord } from "./common.js";
+import type { AdapterTurn, JsonRecord, ToolExecutionEvent } from "./common.js";
 import {
   buildIncrementalSlice,
+  extractCommandFromToolArgs,
+  extractToolTransitionReceipts,
   trimExcerpt,
   extractTouchedPathsFromValues,
+  isEditToolName,
   isoOr,
   listDirectoryEntries,
   numericValue,
@@ -114,6 +117,7 @@ interface DecodedCodex {
   readonly turns: AdapterTurn[];
   readonly title: string | null;
   readonly toolErrorTexts: string[];
+  readonly toolExecutionEvents: ToolExecutionEvent[];
 }
 
 /** Decodes Codex rollout rows into canonical turns (`seq` = monotonic `ordinal`). */
@@ -123,6 +127,11 @@ export function decodeCodexRows(
 ): DecodedCodex {
   const turns: AdapterTurn[] = [];
   const toolErrorTexts: string[] = [];
+  const toolExecutionEvents: ToolExecutionEvent[] = [];
+  const callMetaById = new Map<
+    string,
+    { readonly toolName: string; readonly command?: string; readonly targetPath?: string }
+  >();
   let title: string | null = null;
   const fallbackIso = new Date(0).toISOString();
 
@@ -176,13 +185,23 @@ export function decodeCodexRows(
         payloadType === "local_shell_call"
       ) {
         const name = stringValue(payload["name"]) ?? payloadType;
+        const callId = stringValue(payload["call_id"]);
+        const command = extractCommandFromToolArgs(payload["action"] ?? payload["arguments"] ?? payload["input"]);
+        const touched = extractTouchedPathsFromValues([payload["input"], payload["action"], payload["arguments"]], workspaceRoot);
+        if (callId !== null) {
+          callMetaById.set(callId, {
+            toolName: name,
+            ...(command !== undefined ? { command } : {}),
+            ...(touched[0] !== undefined ? { targetPath: touched[0] } : {}),
+          });
+        }
         turns.push({
           seq,
           timestampIso,
           role: "assistant",
           text: "",
           toolCalls: [name],
-          touchedPaths: extractTouchedPathsFromValues([payload["input"], payload["action"]], workspaceRoot),
+          touchedPaths: touched,
         });
         continue;
       }
@@ -192,13 +211,26 @@ export function decodeCodexRows(
           typeof output === "string" ? output : typeof output === "object" && output !== null
             ? JSON.stringify(output)
             : "";
-        if (NONZERO_EXIT_PATTERN.test(outputText)) {
+        const failed = NONZERO_EXIT_PATTERN.test(outputText);
+        if (failed) {
           toolErrorTexts.push(trimExcerpt(outputText));
         }
+        const callId = stringValue(payload["call_id"]);
+        const callMeta = callId !== null ? callMetaById.get(callId) : undefined;
+        const toolName = callMeta?.toolName ?? payloadType;
+        toolExecutionEvents.push({
+          seq,
+          toolName,
+          ...(callMeta?.command !== undefined ? { command: callMeta.command } : {}),
+          ...(callMeta?.targetPath !== undefined ? { targetPath: callMeta.targetPath } : {}),
+          status: failed ? "fail" : "pass",
+          outputText,
+          ...(isEditToolName(toolName) ? { isEdit: true } : {}),
+        });
       }
     }
   }
-  return { turns, title, toolErrorTexts };
+  return { turns, title, toolErrorTexts, toolExecutionEvents };
 }
 
 /** Locked-contract adapter over `~/.codex/sessions/**` rollouts. */
@@ -304,6 +336,11 @@ export class CodexTranscriptAdapter implements SessionTranscriptAdapter {
     }
     const rows = await readJsonlFile(artifact.artifactPath);
     const decoded = decodeCodexRows(rows, artifact.workspaceRoot);
+    const toolTransitionReceipts = extractToolTransitionReceipts(decoded.toolExecutionEvents, {
+      harnessId: this.harnessId,
+      sessionId: artifact.sessionId,
+      afterSeq,
+    });
     return buildIncrementalSlice({
       harnessId: this.harnessId,
       sessionId: artifact.sessionId,
@@ -316,6 +353,7 @@ export class CodexTranscriptAdapter implements SessionTranscriptAdapter {
         const seq = numericValue(row["ordinal"]) ?? index;
         return seq > highest ? seq : highest;
       }, -1),
+      toolTransitionReceipts,
     });
   }
 }

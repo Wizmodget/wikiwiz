@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+This release makes WikiWiz simpler for coding agents to use, calmer to keep up to date, and safer in the background, bringing one-click updates, whole-sweep undo, inline secret scrubbing, and sharper search and Sweeper memory.
+
+### Added
+- **One-click updates across the UI and CLI:** When a new version is ready, global npm installs and VS Code Marketplace installs now show a one-click **Update** button in both the update bar and **Settings → Updates** (plus `wikiwiz update --apply` in the terminal). After updating in VS Code, click **Reload window** to apply right away; installs that cannot self-update (such as local checkouts, ephemeral `npx` runs, sideloaded extensions, or DeepSeek Harness plugins) automatically show the exact next step instead of a broken button.
+- **One-click Whole-Sweep Undo in Recent changes:** Multi-document Sweeper runs now group into a single expandable **Sweeper** entry in **Recent changes** with a **View docs** toggle and an **Undo Sweep** button that reverses the entire batch in one click while protecting files you edited afterward.
+- **Inline secret and credential scrubbing:** WikiWiz now scans captured notes, staged Inbox proposals, and distilled session findings offline and replaces detected API keys, access tokens, and private keys with `[REDACTED_SECRET]` before anything reaches disk.
+- **Smarter Sweeper memory and continuity:** The background Sweeper now remembers prior runs and dismissed topics so it stops re-proposing changes you already rejected, waits for repeat evidence on passive ambient observations while still surfacing explicit rulings and verified bugs right away, and uses a single-flight lock so overlapping runs never collide.
+- **Exact symbol staleness and Vault Entropy checks:** The Sweeper now flags specs and decisions that reference code symbols or files deleted or renamed in recent commits, checks overlapping drafts for implicit contradictions when Background AI is enabled, and `wikiwiz doctor` now reports Vault Entropy hints (clustered micro-landmines, long amendment chains, and repeated guardrail friction).
+- **Broader onboarding discovery:** New-project onboarding now automatically detects `.cursor/rules` files, `.github/copilot-instructions.md`, and your repository's highest-churn directories alongside existing project docs.
+
+### Improved
+- **A simpler 6-tool surface for coding agents:** Coding agents now connect to 6 focused knowledge tools (`wikiwiz_search`, `node_read`, `graph_impact`, `wikiwiz_check`, `wikiwiz_capture`, and `proposals_submit`), retiring the redundant standalone context-compile tool while keeping `wikiwiz compile` in the CLI and adding an optional `include_context` flag and `external-claims` posture directly inside `wikiwiz_check`.
+- **Full reading of long documents and crowded guardrails:** `node_read` now paginates long documents cleanly via `offset` (removing duplicated YAML headers and compacting large link lists) so long specs never truncate mid-sentence. `wikiwiz_check` ranks active constraints by relevance to your plan and compacts lower-priority tails so the highest-priority guardrails stay readable even in large vaults.
+- **Sharper search with retired-doc filtering and glossary synonyms:** `wikiwiz_search` now hides archived and superseded documents by default (showing a clear tombstone pointing to the active replacement instead, with `include_retired: true` when you want history), weights authoritative decisions and key hub docs higher, expands terms from your project's glossary without needing an LLM, and includes `##` section outlines in summary reads.
+- **Richer failure-to-fix capture from coding sessions:** Session distillation now extracts compact failure, fix, and recovery sequences across Antigravity, Claude Code, Codex, Cursor, and DeepSeek Harness transcripts, and advances progress chunk by chunk so an interrupted model call never drops earlier captures.
+- **Faster passive update discovery and honest Settings status:** Update checks now run passively every 4 hours (still with zero user IDs or workspace data) and refresh quietly when you return to the window. **Settings → Updates** now reports accurate offline, disabled, or failed states instead of defaulting to "Up to date," and the update banner fits cleanly on narrow sidebars without repeating the install command.
+- **Stronger Inbox guardrail protection:** Guardrails (`landmine` and `decision` drafts) extracted from unattended background transcripts now always route to your **Inbox** for review before taking effect, even under the Balanced approval preset.
+
+### Fixed
+- **Reliable clipboard copying in sandboxed editor panels:** Clicking **Copy** on upgrade commands, prompts, or links now falls back through native host clipboard bridges (VS Code, Antigravity, and DeepSeek Harness) and only shows **Copied** when text actually reached your clipboard.
+- **Smooth guardrail unlocking for separate-folder vaults:** Calling `wikiwiz_check` with a code repository or linked Git worktree path now resolves straight to its paired separate-folder vault so pre-edit checks unlock immediately without manual vault paths.
+- **Cleaner undone Sweeper batch cards:** Undoing a multi-document Sweeper run in **Recent changes** now displays **Ask next time** once per category on the batch card instead of repeating it on every restored file.
+
 ## [1.0.1] - 2026-12-21
 
 This release makes everyday editing, reviewing, and switching projects feel calmer and faster, while removing friction when multiple drafts or Git worktrees are active at once.
