@@ -1,5 +1,7 @@
 # `wikiwiz` — WikiWiz by Wizmodget
 
+**English** | [简体中文](https://github.com/Wizmodget/wikiwiz/blob/main/README.zh-CN.md)
+
 **Zero cloud sync. Zero telemetry. 100% Free locally (Paid Tier: None).**
 
 Local-first Git-backed organizational memory, stdio MCP server, `SEP-1865` MCP Apps UI, and pull-first lifecycle hooks for AI coding agents — shipped as a single zero-dependency [Node.js](https://nodejs.org/en/download) (`>= 22.16.0`, with built-in `node:sqlite` and FTS5) package.

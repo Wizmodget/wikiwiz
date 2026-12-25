@@ -1,5 +1,7 @@
 # `wikiwiz-dsh-plugin` — WikiWiz by Wizmodget
 
+**English** | [简体中文](https://github.com/Wizmodget/wikiwiz/blob/main/packages/dsh-plugin/README.zh-CN.md)
+
 **Zero cloud sync. Zero telemetry. 100% Free locally (Paid Tier: None).**
 
 Compiled Git-backed organizational context graph (`wiki/`), Turn-1 pull-first skills, and native left-sidebar WikiWiz workspace UI for **DeepSeek Harness (DSH)** (`>=0.2.2-rc.1 <1.0.0`, [Node.js](https://nodejs.org/en/download) `>= 22.16.0` with built-in `node:sqlite` and FTS5).

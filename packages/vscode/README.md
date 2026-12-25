@@ -1,5 +1,7 @@
 # WikiWiz by Wizmodget for Code-OSS editors
 
+**English** | [简体中文](https://github.com/Wizmodget/wikiwiz/blob/main/README.zh-CN.md)
+
 **Zero cloud sync. Zero telemetry. 100% Free locally (Paid Tier: None).**
 
 Shared organizational context graph, Inbox proposal review, and pull-first AI guardrails inside

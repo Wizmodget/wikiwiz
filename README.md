@@ -1,5 +1,7 @@
 # WikiWiz by Wizmodget
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Compiled, Git-backed organizational memory and pull-first AI guardrails for coding agents and editors.**
 
 **100% Free locally · Paid Tier: None · Zero accounts · Zero cloud sync · Zero telemetry.**
