@@ -19,4 +19,5 @@ export * from "./boundary-controls.js";
 export * from "./custom-dropdown.js";
 export * from "./settings-modal.js";
 export * from "./help-menu.js";
+export * from "./keyboard.js";
 export * from "./update-banner.js";

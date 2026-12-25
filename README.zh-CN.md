@@ -133,7 +133,7 @@ wikiwiz update [--check | --apply]                       # 检查新版本或执
 | --- | --- |
 | `packages/cli/` | 独立零依赖的 **`wikiwiz`** npm CLI（打包 core、runtime、UI、MCP 与 `mcp-app.js`） |
 | `packages/dsh-plugin/` | 面向 DeepSeek Harness 的独立零依赖 **`wikiwiz-dsh-plugin`** 插件包 |
-| `packages/vscode/` | 离线打包为 **`wikiwiz-vscode-1.1.0.vsix`** 的通用 Code-OSS 扩展 |
+| `packages/vscode/` | 离线打包为 **`wikiwiz-vscode-1.1.1.vsix`** 的通用 Code-OSS 扩展 |
 | `packages/core/` | 无界面图谱解析器、编译器、Git 对象读取器、SQLite 旁路索引、采集器与巡检引擎（`private`） |
 | `packages/runtime/` | 宿主无关的工作区运行时、RPC 服务、6 个按需拉取工具与跨宿主护栏（`private`） |
 | `packages/ui/` | DSH、VS Code Webview 与 `SEP-1865` MCP Apps 共用的可移植 `WikiWebShell` 界面（`private`） |

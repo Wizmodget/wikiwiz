@@ -10,12 +10,16 @@ import test from "node:test";
 
 import {
   FTS5_QUERY_TOKEN_LIMIT,
+  augmentCjkForFtsIndex,
   buildExpandedFts5MatchQuery,
   buildFts5MatchQuery,
   buildGlossarySynonymMap,
+  containsCjk,
   escapeFts5Query,
   extractGlossaryEntries,
+  formatFts5TokenClause,
   quoteFts5Token,
+  resolveFts5QueryTerms,
   tokenizeFts5Query,
 } from "./fts-query.js";
 
@@ -172,6 +176,180 @@ test("escaped expressions execute against a live porter unicode61 FTS5 index", a
       .prepare("SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ?")
       .all(hostile) as unknown as ReadonlyArray<{ node_id: string }>;
     assert.equal(hostileHits.length, 0);
+  } finally {
+    database.close();
+  }
+});
+
+test("WOS-213: CJK augmentation and tokenization handle unspaced Han, mixed scripts, and 1-char queries", async () => {
+  assert.equal(containsCjk("plain English 123"), false);
+  assert.equal(containsCjk("SQLite 连接池"), true);
+  assert.equal(containsCjk("日本語"), true);
+  assert.equal(containsCjk("한국어"), true);
+
+  // Pure non-CJK text is returned verbatim.
+  assert.equal(
+    augmentCjkForFtsIndex("Standardizes feed ad containers at 244pt."),
+    "Standardizes feed ad containers at 244pt.",
+  );
+
+  const sample = "数据库连接池配置与超时策略";
+  const augmented = augmentCjkForFtsIndex(sample);
+  assert.ok(augmented.startsWith(sample));
+  assert.ok(augmented.includes("连接"));
+  assert.ok(augmented.includes("接池"));
+  assert.ok(augmented.includes("超时"));
+  assert.ok(augmented.includes("策略"));
+  assert.ok(augmented.includes("池"));
+
+  // Mixed-script unspaced Latin+CJK tokens emit embedded Latin/numeric sub-runs too.
+  const mixed = "采用SQLite连接池管理";
+  const mixedAugmented = augmentCjkForFtsIndex(mixed);
+  assert.ok(mixedAugmented.includes("SQLite"));
+  assert.ok(mixedAugmented.includes("连接"));
+  assert.ok(mixedAugmented.includes("接池"));
+  assert.ok(mixedAugmented.includes("管理"));
+
+  assert.deepEqual(tokenizeFts5Query("连接池"), ["连接", "接池"]);
+  assert.deepEqual(tokenizeFts5Query("超时策略"), ["超时", "时策", "策略"]);
+  assert.deepEqual(tokenizeFts5Query("SQLite 连接池"), ["SQLite", "连接", "接池"]);
+  assert.deepEqual(tokenizeFts5Query("SQLite连接池"), ["SQLite", "连接", "接池"]);
+  assert.deepEqual(tokenizeFts5Query("池"), ["池"]);
+
+  // Live SQLite FTS5 porter unicode61 execution without any DDL changes.
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(":memory:");
+  try {
+    database.exec(
+      "CREATE VIRTUAL TABLE nodes_fts USING fts5(node_id UNINDEXED, title, scopes_text, invariants_text, l1_digest, body_markdown, tokenize = 'porter unicode61')",
+    );
+    database
+      .prepare(
+        "INSERT INTO nodes_fts (node_id, title, scopes_text, invariants_text, l1_digest, body_markdown) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "spec-db-pool",
+        augmentCjkForFtsIndex("SQLite 连接池"),
+        "domain:storage",
+        "",
+        augmentCjkForFtsIndex(sample),
+        augmentCjkForFtsIndex(sample),
+      );
+    database
+      .prepare(
+        "INSERT INTO nodes_fts (node_id, title, scopes_text, invariants_text, l1_digest, body_markdown) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "spec-mixed-unspaced",
+        augmentCjkForFtsIndex("混合索引说明"),
+        "domain:storage",
+        "",
+        augmentCjkForFtsIndex(mixed),
+        augmentCjkForFtsIndex(mixed),
+      );
+
+    for (const query of ["连接池", "超时策略", "SQLite 连接池", "SQLite连接池", "池"]) {
+      const match = escapeFts5Query(query);
+      assert.ok(match !== null, `expected MATCH for ${query}`);
+      const hits = database
+        .prepare("SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ?")
+        .all(match) as unknown as ReadonlyArray<{ node_id: string }>;
+      assert.ok(
+        hits.some((row) => row.node_id === "spec-db-pool"),
+        `expected spec-db-pool hit for CJK query: ${query}`,
+      );
+    }
+
+    // Unspaced `采用SQLite连接池管理` matches both `"SQLite"` and `"SQLite 连接池"`.
+    for (const query of ["SQLite", "SQLite 连接池"]) {
+      const match = escapeFts5Query(query);
+      assert.ok(match !== null);
+      const hits = database
+        .prepare("SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ?")
+        .all(match) as unknown as ReadonlyArray<{ node_id: string }>;
+      assert.ok(
+        hits.some((row) => row.node_id === "spec-mixed-unspaced"),
+        `expected spec-mixed-unspaced hit for mixed query: ${query}`,
+      );
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test("WOS-213: phrase-aware multi-word and hyphenated glossary alias expansion is longest-match-first and safe", async () => {
+  const glossaryNodes = [
+    {
+      id: "glossary-auth",
+      type: "glossary" as const,
+      status: "active-truth" as const,
+      title: "Glossary: Auth & Context",
+      body: [
+        "- **Authentication** (sign-in flow, login-flow, sign in flow): Verifying user identity.",
+        "- **Pull-First Context** (context check, wikiwiz_check): Read governing truth before acting.",
+        "- **DB pool** (连接池): Shared database connection pool.",
+      ].join("\n"),
+      rawMarkdown: "---\nid: glossary-auth\ntype: glossary\nstatus: active-truth\n---\n",
+    },
+  ];
+
+  const map = buildGlossarySynonymMap(glossaryNodes);
+  // Both exact hyphenated and space-normalized keys are indexed without wasting slots on self-aliases.
+  assert.ok(map["sign-in flow"]?.includes("Authentication"));
+  assert.ok(map["sign in flow"]?.includes("Authentication"));
+  assert.ok(map["login-flow"]?.includes("Authentication"));
+  assert.ok(map["login flow"]?.includes("Authentication"));
+  assert.equal(map["sign-in flow"]?.includes("sign in flow"), false);
+  assert.ok(map["pull-first context"]?.includes("context check"));
+  assert.ok(map["pull first context"]?.includes("context check"));
+
+  const terms = resolveFts5QueryTerms('Check "sign-in flow" & login-flow!!', map);
+  assert.deepEqual(
+    terms.map((t) => ({ term: t.term, synonymKey: t.synonymKey, isPhrase: t.isPhrase })),
+    [
+      { term: "Check", synonymKey: "check", isPhrase: false },
+      { term: "sign in flow", synonymKey: "sign in flow", isPhrase: true },
+      { term: "login flow", synonymKey: "login flow", isPhrase: true },
+    ],
+  );
+
+  const clause = formatFts5TokenClause("sign in flow", map, 3, "sign in flow");
+  assert.ok(clause.includes('"sign in flow"'));
+  assert.ok(clause.includes('"Authentication"'));
+  assert.ok(clause.startsWith("(") && clause.endsWith(")"));
+
+  // CJK glossary alias expands into a parenthesized bigram AND group inside the OR clause.
+  const cjkAliasClause = formatFts5TokenClause("DB pool", map, 3, "db pool");
+  assert.equal(cjkAliasClause, '("DB pool" OR ("连接" AND "接池"))');
+  const reverseCjkTerms = resolveFts5QueryTerms("连接池", map);
+  assert.deepEqual(reverseCjkTerms, [{ term: "连接池", synonymKey: "连接池", isPhrase: false }]);
+  const reverseCjkClause = formatFts5TokenClause("连接池", map, 3, "连接池");
+  assert.equal(reverseCjkClause, '(("连接" AND "接池") OR "DB pool")');
+
+  // Execute expanded expression against live FTS5 porter unicode61 with adversarial punctuation.
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(":memory:");
+  try {
+    database.exec(
+      "CREATE VIRTUAL TABLE nodes_fts USING fts5(node_id UNINDEXED, title, scopes_text, invariants_text, l1_digest, body_markdown, tokenize = 'porter unicode61')",
+    );
+    database
+      .prepare(
+        "INSERT INTO nodes_fts (node_id, title, scopes_text, invariants_text, l1_digest, body_markdown) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run("spec-auth", "Authentication service", "domain:auth", "", "Auth spec", "Token authentication.");
+
+    const adversarial = resolveFts5QueryTerms("('sign-in flow'\"*); -- DROP TABLE nodes;", map);
+    const phraseTerm = adversarial.find((t) => t.isPhrase);
+    assert.ok(phraseTerm !== undefined);
+    const matchExpr = formatFts5TokenClause(phraseTerm.term, map, 3, phraseTerm.synonymKey);
+    const hits = database
+      .prepare("SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ?")
+      .all(matchExpr) as unknown as ReadonlyArray<{ node_id: string }>;
+    assert.deepEqual(
+      hits.map((row) => row.node_id),
+      ["spec-auth"],
+    );
   } finally {
     database.close();
   }

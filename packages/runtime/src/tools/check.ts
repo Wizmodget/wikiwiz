@@ -65,7 +65,7 @@ import {
   getDefaultSessionGuardrailLedger,
   sessionKeyForContext,
 } from "../guardrail.js";
-import { scopesFromWorkspacePaths } from "../prompts.js";
+import { normalizeWorktreeRelativePath, scopesFromWorkspacePaths } from "../prompts.js";
 import { assertNotAborted, resolveToolWorkspacePath } from "../runtime.js";
 import { withWorkspaceTelemetry } from "../telemetry.js";
 import {
@@ -832,7 +832,13 @@ export function createWikiWizCheckTool(deps: HostToolDependencies) {
             `${WIKIWIZ_CHECK_TOOL_NAME}.scopes[${index}] must be a valid scope selector (path:, domain:, or surface:)`,
           );
         }
-        explicitScopes.push(entry);
+        if (entry.startsWith("path:")) {
+          const normalized = normalizeWorktreeRelativePath(entry.slice("path:".length));
+          const normalizedScope = `path:${normalized}`;
+          explicitScopes.push(isScopeSelector(normalizedScope) ? normalizedScope : entry);
+        } else {
+          explicitScopes.push(entry);
+        }
       }
       const planSummary = readRequiredString(
         record,

@@ -45,7 +45,7 @@ import { resolveWikiWizHomeDir } from "./workspace-registry.js";
 export const DEFAULT_UPDATE_CHECK_TIMEOUT_MS = 2500 as const;
 
 /** Fallback version if `package.json` cannot be read at runtime. */
-const FALLBACK_WIKIWIZ_VERSION = "1.1.0" as const;
+const FALLBACK_WIKIWIZ_VERSION = "1.1.1" as const;
 
 /** Schema version stored inside `$WIKIWIZ_HOME/update-check.json`. */
 const UPDATE_CHECK_CACHE_VERSION = 1 as const;

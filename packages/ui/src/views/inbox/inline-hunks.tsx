@@ -58,6 +58,7 @@ import {
   CertificationBadge,
   DeliveryBadge,
   formatNodeTypeLabel,
+  isImeComposingEvent,
   RichMarkdownArticle,
   toneClassName,
 } from "../../design-system/index.js";
@@ -463,6 +464,9 @@ export function InlineHunkDismissForm({
           value={reason}
           onChange={(event) => onReasonChange(event.currentTarget.value)}
           onKeyDown={(event) => {
+            if (isImeComposingEvent(event)) {
+              return;
+            }
             if (event.key === "Enter" && !empty && !submitting) {
               event.preventDefault?.();
               onConfirm();
@@ -1486,7 +1490,7 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement> | KeyboardEvent) => {
-      if ((event as KeyboardEvent).defaultPrevented) {
+      if ((event as KeyboardEvent).defaultPrevented || isImeComposingEvent(event)) {
         return;
       }
       if (isTextEntryTarget(event.target as EventTarget | null)) {

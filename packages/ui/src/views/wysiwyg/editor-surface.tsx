@@ -27,6 +27,7 @@ import {
 import {
   CustomDropdown,
   type CustomDropdownOption,
+  isImeComposingEvent,
 } from "../../design-system/index.js";
 import type { WikiWizTranslateFn } from "../../contracts.js";
 import type { NodeCatalogItem } from "../../contracts.js";
@@ -928,6 +929,9 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
   };
 
   const handleUnitKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>, key: string): void => {
+    if (isImeComposingEvent(event)) {
+      return;
+    }
     const modifier = event.metaKey || event.ctrlKey;
     if (modifier) {
       const lower = event.key.toLowerCase();
@@ -1192,6 +1196,9 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
       data-wysiwyg-rich={keyPrefix}
       onClick={onFocusBlock}
       onKeyDown={(event) => {
+        if (isImeComposingEvent(event)) {
+          return;
+        }
         if (event.key === "Enter" || event.key === " ") {
           onFocusBlock();
         }

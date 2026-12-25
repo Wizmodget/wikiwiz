@@ -133,7 +133,7 @@ wikiwiz update [--check | --apply]                       # Check for updates or 
 | --- | --- |
 | `packages/cli/` | Standalone zero-dependency **`wikiwiz`** npm CLI (bundles core, runtime, UI, MCP, and `mcp-app.js`) |
 | `packages/dsh-plugin/` | Standalone zero-dependency **`wikiwiz-dsh-plugin`** package for DeepSeek Harness |
-| `packages/vscode/` | Universal Code-OSS extension packaged offline into **`wikiwiz-vscode-1.1.0.vsix`** |
+| `packages/vscode/` | Universal Code-OSS extension packaged offline into **`wikiwiz-vscode-1.1.1.vsix`** |
 | `packages/core/` | Headless graph parser, compiler, Git object reader, SQLite sidecars, Harvester & Gardener (`private`) |
 | `packages/runtime/` | Host-neutral workspace runtime, RPC service, 6 pull-first tools, and cross-harness guardrails (`private`) |
 | `packages/ui/` | Portable `WikiWebShell` UI shared by DSH, VS Code webview, and `SEP-1865` MCP Apps (`private`) |

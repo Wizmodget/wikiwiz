@@ -55,9 +55,11 @@ import { computeVaultSnapshotDigest } from "../contracts/validation.js";
 import type { VaultSnapshot } from "../contracts/validation.js";
 import { createNodeDigestRecord } from "./digest.js";
 import {
-  buildExpandedFts5MatchQuery,
+  augmentCjkForFtsIndex,
   buildGlossarySynonymMap,
-  tokenizeFts5Query,
+  containsCjk,
+  formatFts5TokenClause,
+  resolveFts5QueryTerms,
 } from "./fts-query.js";
 import {
   openIndexSidecar,
@@ -70,6 +72,10 @@ import {
 const FTS_LIMIT_MAX = 100;
 /** Default `searchFts` result limit. */
 const FTS_LIMIT_DEFAULT = 10;
+/** `index_meta` key tracking the derived `nodes_fts` text projection version (`WOS-213`). */
+const FTS_PROJECTION_VERSION_META_KEY = "fts_projection_version";
+/** Current derived `nodes_fts` projection version (zero-DDL CJK bigram/unigram augmentation). */
+const FTS_PROJECTION_VERSION = "cjk-bigram-v1";
 
 const NODE_COLUMNS = [
   "id",
@@ -350,33 +356,82 @@ function buildSearchMatchPair(
   queryText: string,
   synonymMap: GlossarySynonymMap,
 ): { readonly andMatch: string; readonly orMatch: string | null } | null {
-  const rawTokens = tokenizeFts5Query(queryText);
-  if (rawTokens.length === 0) {
+  const rawTerms = resolveFts5QueryTerms(queryText, synonymMap);
+  if (rawTerms.length === 0) {
     return null;
   }
-  const contentTokens = rawTokens.filter(
-    (tok) => tok.length >= 2 && !FTS_FALLBACK_STOPWORDS.has(tok.toLowerCase()),
+  const contentTerms = rawTerms.filter(
+    (entry) =>
+      entry.isPhrase ||
+      containsCjk(entry.term) ||
+      (entry.term.length >= 2 && !FTS_FALLBACK_STOPWORDS.has(entry.term.toLowerCase())),
   );
-  const effectiveTokens = contentTokens.length > 0 ? contentTokens : rawTokens;
-  const andMatch = buildExpandedFts5MatchQuery(
-    effectiveTokens,
-    "AND",
-    synonymMap,
-    MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  const effectiveTerms = contentTerms.length > 0 ? contentTerms : rawTerms;
+  const clauses = effectiveTerms.map((entry) =>
+    formatFts5TokenClause(
+      entry.term,
+      synonymMap,
+      MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+      entry.synonymKey,
+    ),
   );
-  if (andMatch === null || andMatch.length === 0) {
+  if (clauses.length === 0) {
     return null;
   }
-  const orMatch = buildExpandedFts5MatchQuery(
-    effectiveTokens,
-    "OR",
-    synonymMap,
-    MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
-  );
+  const andMatch = clauses.join(" AND ");
+  const orMatch = clauses.join(" OR ");
   return {
     andMatch,
-    orMatch: orMatch !== null && orMatch.length > 0 && orMatch !== andMatch ? orMatch : null,
+    orMatch: orMatch.length > 0 && orMatch !== andMatch ? orMatch : null,
   };
+}
+
+/** Builds a clean prose snippet from canonical `nodes.body_markdown` for CJK documents so
+ * synthetic FTS5 unigram/bigram projection tokens never leak into `FtsSearchHit.snippet`. */
+function buildCleanCjkSnippet(bodyMarkdown: string, queryText: string): string | null {
+  const flattened = bodyMarkdown
+    .replace(/\r?\n/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (flattened.length === 0) {
+    return null;
+  }
+  const maxLen = 140;
+  if (flattened.length <= maxLen) {
+    return flattened;
+  }
+
+  const lowerBody = flattened.toLowerCase();
+  const candidates: string[] = [];
+  const trimmedQuery = queryText.trim();
+  if (trimmedQuery.length > 0) {
+    candidates.push(trimmedQuery.toLowerCase());
+  }
+  for (const match of trimmedQuery.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)) {
+    const term = match[0].toLowerCase();
+    if (term.length > 0 && term !== trimmedQuery.toLowerCase()) {
+      candidates.push(term);
+    }
+  }
+
+  let matchIndex = -1;
+  for (const candidate of candidates) {
+    const found = lowerBody.indexOf(candidate);
+    if (found >= 0) {
+      matchIndex = found;
+      break;
+    }
+  }
+
+  if (matchIndex < 0) {
+    return `${flattened.slice(0, maxLen).trimEnd()} …`;
+  }
+  const start = Math.max(0, matchIndex - 40);
+  const end = Math.min(flattened.length, start + maxLen);
+  const slice = flattened.slice(start, end).trim();
+  const prefix = start > 0 ? "… " : "";
+  const suffix = end < flattened.length ? " …" : "";
+  return `${prefix}${slice}${suffix}`;
 }
 
 /** Lightweight inbound-link hub multiplier bonus capped at `SEARCH_INBOUND_HUB_BONUS_CAP`. */
@@ -470,11 +525,14 @@ function executeFtsMatch(
   const nodeIds = rows.map((row) => asString(row.node_id));
   const idPlaceholders = placeholders(nodeIds.length);
   const statusRows = database
-    .prepare(`SELECT id, status FROM nodes WHERE id IN (${idPlaceholders})`)
+    .prepare(`SELECT id, status, body_markdown FROM nodes WHERE id IN (${idPlaceholders})`)
     .all(...nodeIds) as ReadonlyArray<SqlRow>;
   const statusById = new Map<string, EpistemicStatus>();
+  const bodyById = new Map<string, string>();
   for (const statusRow of statusRows) {
-    statusById.set(asString(statusRow.id), asString(statusRow.status) as EpistemicStatus);
+    const id = asString(statusRow.id);
+    statusById.set(id, asString(statusRow.status) as EpistemicStatus);
+    bodyById.set(id, asString(statusRow.body_markdown));
   }
 
   const inboundRows = database
@@ -495,7 +553,10 @@ function executeFtsMatch(
     const authorityMultiplier = SEARCH_AUTHORITY_MULTIPLIERS[status] ?? 1.0;
     const inboundBonus = computeInboundHubBonus(inboundCountById.get(nodeId) ?? 0);
     const lexicalScore = rawBm25 * authorityMultiplier * (1 + inboundBonus);
-    const snippet = asNullableString(row.snippet_text);
+    const canonicalBody = bodyById.get(nodeId) ?? "";
+    const snippet = containsCjk(canonicalBody)
+      ? buildCleanCjkSnippet(canonicalBody, query.queryText)
+      : asNullableString(row.snippet_text);
     return snippet !== null && snippet.length > 0
       ? { nodeId, lexicalScore, snippet }
       : { nodeId, lexicalScore };
@@ -564,6 +625,9 @@ function isIndexSnapshotCurrent(
   snapshotDigest: string,
 ): boolean {
   if (readIndexMetaValue(database, "snapshot_digest") !== snapshotDigest) {
+    return false;
+  }
+  if (readIndexMetaValue(database, FTS_PROJECTION_VERSION_META_KEY) !== FTS_PROJECTION_VERSION) {
     return false;
   }
   const storedNodeCount = readIndexMetaValue(database, "node_count");
@@ -805,11 +869,11 @@ function createIndexStoreWithClose(
 
             insertFts.run(
               node.id,
-              [node.title, node.navTitle, node.topic].filter(Boolean).join(" "),
-              node.scopes.join(" "),
+              augmentCjkForFtsIndex([node.title, node.navTitle, node.topic].filter(Boolean).join(" ")),
+              augmentCjkForFtsIndex(node.scopes.join(" ")),
               renderInvariantsText(node.invariants),
-              digest.l1Digest,
-              node.body,
+              augmentCjkForFtsIndex(digest.l1Digest),
+              augmentCjkForFtsIndex(node.body),
             );
           }
 
@@ -824,6 +888,7 @@ function createIndexStoreWithClose(
           // `D012` / `WOS-81`: the digest + node count are the skip gate for the next rebuild.
           upsertMeta.run("snapshot_digest", snapshotDigest);
           upsertMeta.run("node_count", String(snapshot.nodes.length));
+          upsertMeta.run(FTS_PROJECTION_VERSION_META_KEY, FTS_PROJECTION_VERSION);
 
           return {
             workspaceId: snapshot.manifest.workspace.id,

@@ -26,6 +26,7 @@ import type {
   WorkspaceUnregisterResult,
 } from "../contracts.js";
 import { containsDomNode } from "./custom-dropdown.js";
+import { isImeComposingEvent } from "./keyboard.js";
 import {
   boundaryText,
   describeBoundaryPill,
@@ -433,7 +434,16 @@ export function WorkspaceSwitcherControls({
         closeMenu();
       }
     };
-    const handleKeyDown = (event: { key?: unknown; preventDefault?: () => void }): void => {
+    const handleKeyDown = (event: {
+      key?: unknown;
+      isComposing?: boolean;
+      keyCode?: number;
+      nativeEvent?: { isComposing?: boolean; keyCode?: number } | null;
+      preventDefault?: () => void;
+    }): void => {
+      if (isImeComposingEvent(event)) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault?.();
         if (renamingPath !== null) {
@@ -488,7 +498,16 @@ export function WorkspaceSwitcherControls({
     onSelectWorkspace(workspacePath);
   };
 
-  const handleKeyDown = (event: { key?: unknown; preventDefault?: () => void }): void => {
+  const handleKeyDown = (event: {
+    key?: unknown;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number } | null;
+    preventDefault?: () => void;
+  }): void => {
+    if (isImeComposingEvent(event)) {
+      return;
+    }
     const key = typeof event.key === "string" ? event.key : "";
     if (renamingPath !== null || confirmRemovePath !== null) {
       if (key === "Escape") {
@@ -1018,6 +1037,9 @@ export function WorkspaceSwitcherControls({
                       setAddPath(event.currentTarget.value);
                     }}
                     onKeyDown={(event) => {
+                      if (isImeComposingEvent(event)) {
+                        return;
+                      }
                       if (event.key === "Enter") {
                         event.preventDefault?.();
                         void registerFolderPath(addPath, addName);
@@ -1115,6 +1137,9 @@ export function WorkspaceSwitcherControls({
                               setRenameValue(event.currentTarget.value);
                             }}
                             onKeyDown={(event) => {
+                              if (isImeComposingEvent(event)) {
+                                return;
+                              }
                               if (event.key === "Enter") {
                                 event.preventDefault?.();
                                 void handleRenameSubmit(workspace);

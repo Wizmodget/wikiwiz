@@ -38,8 +38,11 @@ import {
   resolveCanonicalProjectRoot,
   writeStorageBindings,
 } from "../src/vault.js";
-import { createWorkspaceSessionCoverageStore } from "../src/telemetry.js";
+import { createWorkspaceSessionCoverageStore, withWorkspaceTelemetry } from "../src/telemetry.js";
 import type { SessionGuardrailCoveragePatch, SessionGuardrailCoverageStore } from "../src/telemetry.js";
+import { normalizeWorktreeRelativePath, scopesFromWorkspacePaths } from "../src/prompts.js";
+import { openWorkspaceRuntime } from "../src/runtime.js";
+import { createWikiWizCheckTool } from "../src/tools/check.js";
 
 const MANIFEST_YAML = [
   "schema_version: 0.1.0",
@@ -515,5 +518,104 @@ describe("WOS-174: per-worktree / per-session commit-gate isolation", () => {
     assert.equal(fs.existsSync(path.join(codeRepo, ".wikiwiz")), false);
     assert.equal(fs.existsSync(path.join(wtA, ".wikiwiz")), false);
     assert.equal(fs.existsSync(path.join(wtB, ".wikiwiz")), false);
+  });
+});
+
+describe("WOS-214: .worktrees/ and .git/worktrees/ scope normalization", () => {
+  it("strips linked-worktree prefixes while preserving non-worktree dot-directories", () => {
+    assert.deepEqual(
+      scopesFromWorkspacePaths([".worktrees/wos-204/packages/core/src/storage/fts-query.ts"]),
+      [
+        "path:packages/core/src/storage/fts-query.ts",
+        "path:packages/core/**",
+      ],
+    );
+    assert.deepEqual(
+      scopesFromWorkspacePaths(["./.worktrees/feat-a/packages/runtime/src/prompts.ts"]),
+      [
+        "path:packages/runtime/src/prompts.ts",
+        "path:packages/runtime/**",
+      ],
+    );
+    assert.deepEqual(
+      scopesFromWorkspacePaths([".git/worktrees/my-wt/packages/core/src/a.ts"]),
+      [
+        "path:packages/core/src/a.ts",
+        "path:packages/core/**",
+      ],
+    );
+    assert.equal(
+      normalizeWorktreeRelativePath(".worktrees/wos-204/packages/core/src/a.ts"),
+      "packages/core/src/a.ts",
+    );
+    // Non-worktree dot-directories remain intact.
+    assert.deepEqual(scopesFromWorkspacePaths([".github/workflows/release.yml"]), [
+      "path:.github/workflows/release.yml",
+      "path:.github/workflows/**",
+    ]);
+    assert.deepEqual(scopesFromWorkspacePaths([".wikiwiz/config.yaml"]), [
+      "path:.wikiwiz/config.yaml",
+      "path:.wikiwiz/**",
+    ]);
+    assert.deepEqual(scopesFromWorkspacePaths([".cursor/rules/style.mdc"]), [
+      "path:.cursor/rules/style.mdc",
+      "path:.cursor/rules/**",
+    ]);
+  });
+
+  it("matches canonical guardrails in live wikiwiz_check and avoids spurious .worktrees/ context_misses", async (t) => {
+    const { primary } = seedRepoWithTwoWorktrees(t);
+    const ledger = new SessionGuardrailLedger();
+    const checkTool = createWikiWizCheckTool({
+      openRuntime: (wp) => openWorkspaceRuntime({ workspacePath: wp, mode: "worktree" }),
+      resolveLedger: () => ledger,
+    });
+    const ctx = {
+      workspacePath: primary,
+      sessionId: "wos214-check",
+      signal: new AbortController().signal,
+    };
+
+    const byPath = await checkTool.execute(
+      {
+        paths: [".worktrees/feat-x/src/a.ts"],
+        plan_summary: "Update src/a.ts inside linked worktree",
+        workspace_path: primary,
+      },
+      ctx,
+    );
+    assert.equal(byPath.value.status, "review-constraints");
+    assert.deepEqual(byPath.value.resolvedScopes, ["path:src/a.ts", "path:src/**"]);
+    assert.equal(
+      byPath.value.constraints.some((c) => c.nodeId === "landmine-wt-src-guard"),
+      true,
+    );
+    assert.equal(byPath.value.contextMissRecorded, undefined);
+
+    const byScope = await checkTool.execute(
+      {
+        scopes: ["path:.worktrees/feat-x/src/**", "path:.git/worktrees/feat-y/src/**"],
+        plan_summary: "Audit src/** via explicit worktree-prefixed scopes",
+        workspace_path: primary,
+      },
+      ctx,
+    );
+    assert.equal(byScope.value.status, "review-constraints");
+    assert.deepEqual(byScope.value.resolvedScopes, ["path:src/**"]);
+    assert.equal(
+      byScope.value.constraints.some((c) => c.nodeId === "landmine-wt-src-guard"),
+      true,
+    );
+    assert.equal(byScope.value.contextMissRecorded, undefined);
+
+    const recordedMisses = withWorkspaceTelemetry(primary, (handle) =>
+      handle.telemetryStore.listUnresolvedContextMisses(50),
+    );
+    assert.equal(
+      (recordedMisses ?? []).some((miss) =>
+        miss.requestedScopes.some((scope) => scope.includes(".worktrees/")),
+      ),
+      false,
+    );
   });
 });

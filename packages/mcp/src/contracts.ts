@@ -128,7 +128,7 @@ export function createJsonRpcError(
 
 export const WIKIWIZ_MCP_SERVER_NAME = "wikiwiz-mcp" as const;
 export const WIKIWIZ_MCP_SERVER_TITLE = "WikiWiz by Wizmodget" as const;
-export const WIKIWIZ_MCP_SERVER_VERSION = "1.1.0" as const;
+export const WIKIWIZ_MCP_SERVER_VERSION = "1.1.1" as const;
 
 export const MCP_CANONICAL_PROMPT_NAMES = [
   "wikiwiz-tripwire",

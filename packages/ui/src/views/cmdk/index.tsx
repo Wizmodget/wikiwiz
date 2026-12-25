@@ -40,6 +40,7 @@ import {
   useState,
 } from "react";
 import { copyTextToClipboard, type HostCopyTextFn } from "../../design-system/clipboard.js";
+import { isImeComposingEvent } from "../../design-system/keyboard.js";
 import {
   cleanDisplayTitle,
   describeCertification,
@@ -520,7 +521,7 @@ export function CmdkPalette({
       return undefined;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented) {
+      if (event.defaultPrevented || isImeComposingEvent(event)) {
         return;
       }
       const key = typeof event.key === "string" ? event.key : "";
@@ -933,6 +934,9 @@ export function CmdkPalette({
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (isImeComposingEvent(event)) {
+        return;
+      }
       const key = typeof event?.key === "string" ? event.key : "";
       if (key === "Escape") {
         event.preventDefault();

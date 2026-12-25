@@ -834,7 +834,7 @@ export async function runInstallCommand(
     const pluginJson = {
       name: "wikiwiz",
       displayName: "WikiWiz",
-      version: "1.1.0",
+      version: "1.1.1",
       description:
         "Shared organizational context graph, human Inbox proposal review, and pull-first AI guardrails.",
       logo: "assets/logo.svg",

@@ -1266,3 +1266,130 @@ test("Sprint 10 (`WOS-85`): a pre-D012 index.sqlite rebuilds instead of failing 
     repaired.close();
   }
 });
+
+test("WOS-213: CJK FTS5 search, multi-word glossary expansion, and v1.1.0 index projection refresh", () => {
+  const base = fixtureNode("D116-ad-block-sizing");
+  const makeNode = (overrides: Partial<WikiNode> & { id: string; title: string; body: string }): WikiNode => {
+    const rawMarkdown = `---\nid: ${overrides.id}\ntype: ${overrides.type ?? "note"}\nstatus: ${overrides.status ?? "active-truth"}\n---\n\n${overrides.body}`;
+    return {
+      ...base,
+      ...overrides,
+      type: overrides.type ?? "note",
+      status: overrides.status ?? "active-truth",
+      delivery: overrides.delivery,
+      scopes: overrides.scopes ?? ["domain:search-cjk"],
+      invariants: overrides.invariants ?? {},
+      links: overrides.links ?? {},
+      wikilinks: [],
+      rawMarkdown,
+      provenance: {
+        ...base.provenance,
+        relativePath: `wiki/notes/${overrides.id}.md`,
+        contentSha256: sha256Hex(rawMarkdown),
+      },
+    };
+  };
+
+  const cjkBody = "数据库连接池配置与超时策略，适用于 SQLite 并发读取场景。";
+  const cjkDoc = makeNode({
+    id: "spec-db-pool-cjk",
+    title: "SQLite 连接池配置",
+    type: "spec",
+    status: "active-truth",
+    body: cjkBody,
+  });
+  const mixedDoc = makeNode({
+    id: "spec-mixed-sqlite",
+    title: "混合脚本索引",
+    type: "spec",
+    status: "active-truth",
+    body: "采用SQLite连接池管理并发事务。",
+  });
+  const authDoc = makeNode({
+    id: "spec-auth-service",
+    title: "Authentication gateway",
+    type: "spec",
+    status: "active-truth",
+    body: "Handles token authentication and session verification.",
+  });
+  const englishPoolDoc = makeNode({
+    id: "spec-en-db-pool",
+    title: "DB pool sizing",
+    type: "spec",
+    status: "active-truth",
+    body: "Configures DB pool bounds for read replicas.",
+  });
+  const glossary = makeNode({
+    id: "glossary-auth-terms",
+    title: "Glossary: Auth",
+    type: "glossary",
+    status: "active-truth",
+    body: [
+      "- **Authentication** (sign-in flow, login-flow): Verifying user identity.",
+      "- **Pull-First Context** (context check): Read governing docs before editing.",
+      "- **DB pool** (连接池): Shared database connection pool.",
+    ].join("\n"),
+  });
+
+  const snapshot: VaultSnapshot = {
+    ...CUT1_FIXTURE_SNAPSHOT,
+    nodes: [...CUT1_FIXTURE_SNAPSHOT.nodes, cjkDoc, mixedDoc, authDoc, englishPoolDoc, glossary],
+  };
+
+  const store = openIndexStoreInMemory();
+  try {
+    const initial = store.rebuildFromSnapshot(snapshot);
+    assert.equal(initial.skippedUnchanged, false);
+    assert.equal(readIndexMeta(store).get("fts_projection_version"), "cjk-bigram-v1");
+
+    // Canonical `nodes` table content stays untouched.
+    assert.equal(store.getNode("spec-db-pool-cjk")?.body, cjkBody);
+
+    // Unspaced Chinese substring queries, mixed English+Chinese, and single-char CJK queries.
+    const poolHits = store.searchFts({ queryText: "连接池" });
+    assert.ok(poolHits.some((hit) => hit.nodeId === "spec-db-pool-cjk"));
+    // CJK glossary alias expands bidirectionally (`连接池` <-> `DB pool`).
+    assert.ok(poolHits.some((hit) => hit.nodeId === "spec-en-db-pool"));
+    // Clean prose snippet from canonical body (never synthetic bigram/unigram soup).
+    const cjkHit = poolHits.find((hit) => hit.nodeId === "spec-db-pool-cjk");
+    assert.ok(cjkHit?.snippet !== undefined);
+    assert.ok(cjkHit.snippet.includes("数据库连接池配置与超时策略"));
+    assert.equal(cjkHit.snippet.includes("数据 据库"), false);
+    assert.equal(cjkHit.snippet.includes("数 据 库"), false);
+
+    assert.deepEqual(searchIds(store, { queryText: "超时策略" }), ["spec-db-pool-cjk"]);
+    assert.ok(searchIds(store, { queryText: "SQLite 连接池" }).includes("spec-db-pool-cjk"));
+    assert.ok(searchIds(store, { queryText: "SQLite 连接池" }).includes("spec-mixed-sqlite"));
+    assert.ok(searchIds(store, { queryText: "SQLite" }).includes("spec-mixed-sqlite"));
+    assert.ok(searchIds(store, { queryText: "SQLite连接池" }).includes("spec-db-pool-cjk"));
+    const singleCharIds = searchIds(store, { queryText: "池" });
+    assert.ok(singleCharIds.includes("spec-db-pool-cjk"));
+    assert.ok(singleCharIds.includes("spec-mixed-sqlite"));
+
+    // English `DB pool` expands to CJK alias `连接池`.
+    assert.ok(searchIds(store, { queryText: "DB pool" }).includes("spec-db-pool-cjk"));
+
+    // Multi-word and hyphenated glossary aliases expand to canonical terms.
+    assert.ok(searchIds(store, { queryText: "sign-in flow" }).includes("spec-auth-service"));
+    assert.ok(searchIds(store, { queryText: "login-flow" }).includes("spec-auth-service"));
+    assert.ok(searchIds(store, { queryText: "sign in flow" }).includes("spec-auth-service"));
+
+    // Simulate a pre-existing v1.1.0 index sidecar: snapshot_digest and node_count match,
+    // but `fts_projection_version` is absent and `nodes_fts` has unaugmented raw CJK text.
+    store.database.prepare("DELETE FROM index_meta WHERE key = 'fts_projection_version'").run();
+    store.database
+      .prepare("UPDATE nodes_fts SET title = ?, l1_digest = ?, body_markdown = ? WHERE node_id = ?")
+      .run("SQLite 连接池配置", cjkBody, cjkBody, "spec-db-pool-cjk");
+    assert.deepEqual(searchIds(store, { queryText: "超时策略" }), []);
+
+    // Next rebuild automatically detects the stale projection, refreshes nodes_fts, and reuses digests.
+    const refreshed = store.rebuildFromSnapshot(snapshot);
+    assert.equal(refreshed.skippedUnchanged, false);
+    assert.equal(refreshed.reusedDigests, snapshot.nodes.length);
+    assert.equal(refreshed.computedDigests, 0);
+    assert.equal(readIndexMeta(store).get("fts_projection_version"), "cjk-bigram-v1");
+    assert.deepEqual(searchIds(store, { queryText: "超时策略" }), ["spec-db-pool-cjk"]);
+  } finally {
+    store.close();
+  }
+});

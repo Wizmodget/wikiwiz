@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-25
+
+This patch release makes WikiWiz work smoothly in Chinese, Japanese, and Korean repositories while fixing multi-word glossary lookup and linked Git worktree guardrails, without requiring any database reset or configuration changes.
+
+### Added
+- **Simplified Chinese README and language switchers:** Added `README.zh-CN.md` and `packages/dsh-plugin/README.zh-CN.md` with quick English and 简体中文 links at the top so Chinese-speaking teams can explore, install, and set up WikiWiz in Simplified Chinese.
+
+### Improved
+- **Language-matching AI writing and CJK Home word budgets:** Cited search answers, prose rewrites, Home summaries, onboarding starter docs, session distillation, and Inbox review briefs now write in the language of your question, project docs, or editor locale instead of forcing English, while keeping structured fields, file paths, and code identifiers intact. Home length budgets now measure Chinese, Japanese, and Korean text accurately instead of undercounting unspaced paragraphs.
+- **Multi-word and hyphenated glossary search expansion:** Searching for multi-word or hyphenated terms defined in your project glossary (such as `sign-in flow` or `login-flow`, including bilingual Chinese and English glossary aliases) now expands cleanly to the canonical term and finds matching documents automatically.
+
+### Fixed
+- **Full-text search for Chinese, Japanese, and Korean documents:** Searching unspaced Chinese, Japanese, or Korean documents (including substring queries, single-character lookups, and unspaced mixed terms like `SQLite连接池`) now returns accurate hits with clean prose snippets. Existing local search indexes refresh automatically on next use without deleting anything.
+- **Safe Pinyin and CJK IME typing across the editor and Command Palette:** Pressing `Enter` or keyboard shortcuts to confirm a Chinese, Japanese, or Korean input candidate inside the visual Markdown editor, document properties scopes, Command Palette, Home setup, Inbox review forms, or project switcher no longer splits paragraphs, triggers shortcuts, or submits forms early.
+- **Accurate guardrail checks for linked Git worktrees:** Checking file paths or scopes prefixed with `.worktrees/<name>/` now maps directly to canonical repository paths so project decisions and traps match reliably across parallel worktrees without losing coverage.
+
 ## [1.1.0] - 2026-12-23
 
 This release makes WikiWiz simpler for coding agents to use, calmer to keep up to date, and safer in the background, bringing one-click updates, whole-sweep undo, inline secret scrubbing, and sharper search and Sweeper memory.

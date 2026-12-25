@@ -33,6 +33,7 @@ import {
   describeCertification,
   describeDelivery,
   formatNodeTypeLabel,
+  isImeComposingEvent,
 } from "../../design-system/index.js";
 import type { WikiWizTranslateFn } from "../../contracts.js";
 import type { NodeCatalogItem } from "../../contracts.js";
@@ -392,6 +393,9 @@ export function WysiwygPropertiesBar({
               readOnly={readOnly}
               onChange={(event) => setScopeDraft(event.currentTarget.value)}
               onKeyDown={(event) => {
+                if (isImeComposingEvent(event)) {
+                  return;
+                }
                 if (event.key === "Enter") {
                   event.preventDefault?.();
                   addScope(scopeDraft);

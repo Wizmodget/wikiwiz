@@ -44,6 +44,8 @@ describe("Sprint 3 Host Prompt Templates, Output Parsers & Auto-Context Spec (`W
       sources: SAMPLE_SOURCES,
     });
     assert.equal(prompt.purpose, "wikiwiz-ask-cited");
+    assert.doesNotMatch(prompt.system, /plain[- ]english/iu);
+    assert.match(prompt.system, /same language/iu);
     assert.match(prompt.user, /\[1\] D001: Hybrid Split-Plane Storage/);
     assert.match(prompt.user, /\[2\] D003: Tiered Epistemic Autonomy/);
 
@@ -171,6 +173,13 @@ describe("Sprint 3 Host Prompt Templates, Output Parsers & Auto-Context Spec (`W
       "path:packages/core/src/parser/node.ts",
       "path:packages/core/**",
     ]);
+    assert.deepEqual(
+      scopesFromWorkspacePaths([".worktrees/wos-214/packages/core/src/parser/node.ts"]),
+      [
+        "path:packages/core/src/parser/node.ts",
+        "path:packages/core/**",
+      ],
+    );
 
     // Oversized 15,000-token input must still clamp strictly <= 3,200 UTF-8 tokens
     const bigEntries: CompiledNodeEntry[] = Array.from({ length: 18 }, (_, i) => ({

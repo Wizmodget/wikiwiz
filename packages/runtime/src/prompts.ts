@@ -3,9 +3,9 @@
  *
  * Pre-authored upstream on `[Frontier]` so `WOS-34` (`[Economy]`) wires `ctx.llm.stream(...)`,
  * `agent/pre-step`, and `tools/result` transport with zero prompt-authoring or regex guesswork:
- * 1. `search.askCited`: 2–4 sentence direct plain-English answer grounded strictly in `[1]`..`[N]`.
+ * 1. `search.askCited`: 2–4 sentence direct answer matching the question's language, grounded strictly in `[1]`..`[N]`.
  * 2. `prose.simplify`: New-Hire-clarity rewrite preserving backtick identifiers and `[[wikilinks]]`.
- * 3. `Harvester` candidate filter: `Economy`-tier noise rejection & plain-English summary refinement.
+ * 3. `Harvester` candidate filter: `Economy`-tier noise rejection & clear summary refinement.
  * 4. `<system-reminder>` Turn-1 + `@path` / touched-file Context Pack (`<= 3,200` UTF-8 tokens).
  *
  * Browser-bundle invariant: 100% pure TypeScript with zero `node:*` imports.
@@ -102,6 +102,8 @@ export interface BuildAskCitedPromptInput {
   readonly query: string;
   readonly sources: readonly AskCitedPromptSource[];
   readonly maxSentences?: number;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export interface ParsedAskCitedOutput {
@@ -113,7 +115,7 @@ export interface ParsedAskCitedOutput {
 export const ASK_CITED_SYSTEM_PROMPT = [
   "You are WikiWiz Cited Search, answering questions for engineers and product teammates strictly from verified workspace documents.",
   "Rules:",
-  "1. Answer the question directly in 2 to 4 clear, plain-English sentences.",
+  "1. Answer the question directly in 2 to 4 clear, natural sentences in the same language as the user's question (unless a preferred response language is specified); keep JSON keys, node IDs, file paths, and code identifiers in English.",
   "2. Use ONLY facts stated in the numbered sources [1]..[N]. If the sources do not support a claim, state clearly what is documented and stop; never guess or invent details.",
   "3. Every sentence MUST cite at least one supporting source number in `citations` (1-based integers).",
   "4. Write for a smart new teammate on Day 1: keep exact code identifiers, paths, and settings in backticks, avoid pompous jargon, and never chain em dashes.",
@@ -123,6 +125,7 @@ export const ASK_CITED_SYSTEM_PROMPT = [
 
 export function buildAskCitedPrompt(input: BuildAskCitedPromptInput): BuiltLlmPrompt {
   const maxSentences = Math.min(4, Math.max(2, Math.trunc(input.maxSentences ?? 4)));
+  const localeHint = input.locale?.trim();
   const sourceBlocks = input.sources.map((src) => {
     const label = src.navTitle ?? src.title;
     const deliveryMeta = src.delivery ? ` | delivery: ${src.delivery}` : "";
@@ -136,6 +139,7 @@ export function buildAskCitedPrompt(input: BuildAskCitedPromptInput): BuiltLlmPr
   const user = [
     `Question: ${input.query.trim()}`,
     `Target length: 2 to ${maxSentences} sentences.`,
+    ...(localeHint ? [`Response language: ${localeHint}.`] : []),
     "",
     "Sources:",
     ...sourceBlocks,
@@ -333,13 +337,15 @@ export interface BuildProseSimplifyPromptInput {
   readonly passage: string;
   readonly nodeTitle?: string;
   readonly nodeType?: NodeType;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export const PROSE_SIMPLIFY_SYSTEM_PROMPT = [
   "You are an editorial clarity assistant enforcing WikiWiz's New-Hire Test (`playbook-human-writing-and-new-hire-clarity`).",
-  "Rewrite the supplied passage into clear, direct, plain English that a smart Day-1 engineer or product manager grasps immediately:",
+  "Rewrite the supplied passage into clear, direct, everyday prose in the same language as the original passage (unless a preferred response language is specified) that a smart Day-1 engineer or product manager grasps immediately:",
   "1. Replace pompous or academic phrasing (such as 'epistemic substrate', 'scheduled metabolism', 'progressive ontological formalization', or 'dual-ergonomics') with concrete everyday words.",
-  "2. Preserve EVERY backtick code identifier, file path, CLI flag, SQLite table/column name, number, and `[[node-id]]` wikilink 100% verbatim.",
+  "2. Preserve EVERY backtick code identifier, file path, CLI flag, SQLite table/column name, number, and `[[node-id]]` wikilink 100% verbatim in English.",
   "3. Keep important parenthetical facts and technical conditions intact; never strip real constraints.",
   "4. Eliminate em-dash (`—`) stuffing; use periods, commas, colons, or parentheses instead.",
   "5. Output ONLY the rewritten Markdown passage wrapped in `<simplified>...</simplified>` tags with zero commentary.",
@@ -349,7 +355,9 @@ export function buildProseSimplifyPrompt(input: BuildProseSimplifyPromptInput): 
   const contextLine = input.nodeTitle
     ? `Document context: ${input.nodeTitle.trim()}${input.nodeType ? ` (${input.nodeType})` : ""}\n\n`
     : "";
-  const user = `${contextLine}Original passage:\n${input.passage.trim()}\n\nReturn ONLY <simplified>...</simplified>.`;
+  const localeHint = input.locale?.trim();
+  const localeLine = localeHint ? `Response language: ${localeHint}.\n\n` : "";
+  const user = `${contextLine}${localeLine}Original passage:\n${input.passage.trim()}\n\nReturn ONLY <simplified>...</simplified>.`;
   const passageTokens = estimateUtf8Tokens(input.passage);
 
   return {
@@ -429,6 +437,8 @@ export interface BuildHarvesterFilterPromptInput {
   readonly candidates: readonly HarvesterCandidateDigest[];
   readonly existingNodeTitles?: readonly string[];
   readonly maxProposals?: number;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export interface HarvesterCandidateDecision {
@@ -444,7 +454,7 @@ export const HARVESTER_FILTER_SYSTEM_PROMPT = [
   "Evaluate deterministic candidate proposals harvested from recent sessions and Git commits:",
   "1. KEEP (`keep: true`) ONLY non-obvious, reusable traps (`landmine`), falsified dead ends (`killed-approach`), host/toolchain realities (`env-fact`), or verified `delivery: shipped` spec reconciliations.",
   "2. REJECT (`keep: false`) routine implementation changelogs, test-file assertions, JSDoc banner comments, CSS style reminders, or duplicates of existing workspace docs.",
-  "3. For kept candidates, provide a concise plain-English `plainTitle` (<= 64 chars, zero em dashes, no raw JSDoc `*` prefixes) and a 1-2 sentence `plainSummary`.",
+  "3. For kept candidates, provide a concise `plainTitle` (<= 64 chars, zero em dashes, no raw JSDoc `*` prefixes) and a 1-2 sentence `plainSummary` in the same language as the workspace's existing documents (unless a preferred response language is specified); keep JSON keys, node IDs, file paths, and code identifiers in English.",
   '4. Respond with ONLY valid JSON inside <harvester_decisions>...</harvester_decisions> matching: {"decisions":[{"candidateId":"...","keep":true,"plainTitle":"...","plainSummary":"...","reason":"..."}]}',
 ].join("\n");
 
@@ -452,6 +462,7 @@ export function buildHarvesterCandidateFilterPrompt(
   input: BuildHarvesterFilterPromptInput,
 ): BuiltLlmPrompt {
   const maxProposals = Math.min(7, Math.max(1, Math.trunc(input.maxProposals ?? 7)));
+  const localeHint = input.locale?.trim();
   const existingBlock =
     input.existingNodeTitles && input.existingNodeTitles.length > 0
       ? `Existing workspace documents (${input.existingNodeTitles.length}):\n- ${input.existingNodeTitles.slice(0, 40).join("\n- ")}\n\n`
@@ -464,6 +475,7 @@ export function buildHarvesterCandidateFilterPrompt(
 
   const user = [
     `Workspace: ${input.workspaceId} (keep at most ${maxProposals} high-signal candidates)`,
+    ...(localeHint ? [`Response language: ${localeHint}.`] : []),
     "",
     existingBlock + "Candidates:",
     ...candidateLines,
@@ -629,6 +641,26 @@ export function extractToolTouchedFilePath(
   return candidate.length > 0 ? candidate : null;
 }
 
+const WORKTREE_PREFIX_RE = /^(?:\.worktrees|\.git\/worktrees)\/[^/]+\//u;
+
+/**
+ * Strips leading `./`, `/`, and linked-worktree prefixes (`.worktrees/<name>/`,
+ * `.git/worktrees/<name>/`) so guardrail scopes always match canonical repository paths.
+ * Non-worktree dot-directories (e.g. `.github/`, `.wikiwiz/`, `.cursor/`) are preserved unchanged.
+ */
+export function normalizeWorktreeRelativePath(rawPath: string): string {
+  let normalized = rawPath
+    .replace(/\\/gu, "/")
+    .replace(/^\.\//u, "")
+    .replace(/^\/+/u, "")
+    .replace(/\/+$/u, "")
+    .trim();
+  while (WORKTREE_PREFIX_RE.test(normalized)) {
+    normalized = normalized.replace(WORKTREE_PREFIX_RE, "").replace(/^\.\//u, "");
+  }
+  return normalized;
+}
+
 /**
  * Maps workspace-relative file/directory paths into canonical `path:<pattern>` `ScopeSelector`s.
  */
@@ -636,12 +668,7 @@ export function scopesFromWorkspacePaths(relativePaths: readonly string[]): read
   const scopes: ScopeSelector[] = [];
   const seen = new Set<string>();
   for (const rawPath of relativePaths) {
-    const normalized = rawPath
-      .replace(/\\/gu, "/")
-      .replace(/^\.\//u, "")
-      .replace(/^\/+/u, "")
-      .replace(/\/+$/u, "")
-      .trim();
+    const normalized = normalizeWorktreeRelativePath(rawPath);
     if (normalized.length === 0 || normalized.startsWith("..")) {
       continue;
     }
@@ -1669,6 +1696,8 @@ export interface BuildSessionDistillationPromptInput {
   readonly totalChunks?: number;
   /** Optional prompt character budget (defaults to `12,000`, clamped `<= 12,000`). */
   readonly maxPromptChars?: number;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export interface ChunkSessionDistillationInput
@@ -1733,7 +1762,7 @@ export const SESSION_DISTILLATION_SYSTEM_PROMPT = [
   "1. Weight `Human turns` highest: capture explicit human steering, rejected UX/architecture patterns, product principles, and verified decisions.",
   "2. Ignore routine execution commands ('start WOS-44', 'continue', 'run tests'), status chatter, and facts already covered by `Existing node IDs`.",
   "3. If the turns contain only routine ticket execution with no new human decision, research insight, or reusable trap, return `{\"items\":[]}`.",
-  "4. Write every `title` (<= 64 chars) and `summary` (1 to 3 complete plain-English sentences) for a Day-1 teammate: keep exact code identifiers in backticks and use zero em dashes.",
+  "4. Write every `title` (<= 64 chars) and `summary` (1 to 3 complete sentences) in the same language as the session turns (unless a preferred response language is specified) for a Day-1 teammate: keep JSON keys, YAML enum values, node IDs, file paths, and code identifiers in English (in backticks) and use zero em dashes.",
   '5. Respond with ONLY valid JSON inside <session_distillation>...</session_distillation> matching: {"items":[{"kind":"decision-hint"|"design-research"|"landmine-trap"|"working-note","title":"...","summary":"...","scopes":["domain:design"],"targetNodeId":"optional-existing-id","candidateNodeType":"note"|"decision"|"principle"|"evidence"|"landmine"|"spec","rationale":"..."}]}',
 ].join("\n");
 
@@ -1791,8 +1820,10 @@ export function buildSessionDistillationPrompt(
       ? `Existing node IDs: ${input.existingNodeIds.slice(0, 40).join(", ").slice(0, 1200)}`
       : "";
 
+  const localeHint = input.locale?.trim();
   const headerLines = [
     `Workspace: ${input.workspaceId} (extract at most ${maxItems} high-signal items; allowed kinds: ${WIKIWIZ_CAPTURE_KINDS.join(", ")})`,
+    localeHint ? `Response language: ${localeHint}.` : "",
     titleLine,
     pathsLine,
     existingLine,
@@ -2144,14 +2175,16 @@ export interface BuildProposalPlainSummaryInput {
   readonly currentMarkdown?: string | null;
   /** Optional raw LLM output (`<proposal_summary>...</proposal_summary>`) when synthesized via `ctx.llm`. */
   readonly llmSummaryOverride?: string | null;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export const PROPOSAL_PLAIN_SUMMARY_SYSTEM_PROMPT = [
-  "You write concise 1 to 2 sentence plain-English change summaries for WikiWiz document reviews (`D007`).",
+  "You write concise 1 to 2 sentence change summaries for WikiWiz document reviews (`D007`).",
   "Rules:",
-  "1. State clearly what changed in the document and why in 1 or 2 everyday sentences (<= 240 characters total).",
+  "1. State clearly what changed in the document and why in 1 or 2 everyday sentences (<= 240 characters total) matching the language of the document being reviewed (unless a preferred response language is specified).",
   "2. Never emit raw Markdown headings (`##`), YAML fences (`---`), HTML diff tags (`<del>`, `<ins>`), or em dashes.",
-  "3. Keep exact code symbols or paths in backticks when helpful.",
+  "3. Keep exact code symbols, node IDs, and file paths in English inside backticks when helpful.",
   "4. Return ONLY the 1 to 2 sentence summary inside <proposal_summary>...</proposal_summary> tags.",
 ].join("\n");
 
@@ -2248,9 +2281,11 @@ export function buildProposalPlainSummaryPrompt(
     ? stripRenderedYamlFrontmatter(input.currentMarkdown).body.slice(0, 700)
     : "(new document)";
 
+  const localeHint = input.locale?.trim();
   const user = [
     `Operation: ${input.operation} (${input.candidateNodeType})`,
     `Document: ${label}`,
+    localeHint ? `Response language: ${localeHint}.` : "",
     input.rationale ? `Rationale: ${input.rationale.trim()}` : "",
     "",
     `Current excerpt:\n${currentExcerpt}`,
@@ -2439,8 +2474,15 @@ export function isEligibleHomeBootstrapNode(node: {
   }
 }
 
+const CJK_SCRIPT_CHAR_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
 /**
  * Counts human-readable prose words in a `wiki/home.md` document body (excluding YAML frontmatter).
+ *
+ * Latin/space-delimited words count 1:1. CJK script characters (Han, Hiragana, Katakana, Hangul)
+ * count as `Math.ceil(cjkCharCount / 2)` word-equivalents so unspaced ~700-char Chinese Home docs
+ * map cleanly onto the 350-word ~90-second budget without double-counting mixed prose.
  */
 export function countHomeMarkdownBodyWords(markdown: string): number {
   const withoutFm = markdown.trim().replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/u, "");
@@ -2456,13 +2498,17 @@ export function countHomeMarkdownBodyWords(markdown: string): number {
     .replace(/^\s*(?:[-*+]|\d+[.)])\s+/gmu, "")
     .replace(/[*_`~]/gu, " ");
 
-  let count = 0;
-  for (const token of cleaned.split(/\s+/u)) {
-    if (/[A-Za-z0-9\u00C0-\u024F\u4E00-\u9FFF]/u.test(token)) {
-      count += 1;
+  const cjkMatches = cleaned.match(CJK_SCRIPT_CHAR_RE);
+  const cjkCharCount = cjkMatches ? cjkMatches.length : 0;
+  const withoutCjk = cjkCharCount > 0 ? cleaned.replace(CJK_SCRIPT_CHAR_RE, " ") : cleaned;
+
+  let nonCjkWords = 0;
+  for (const token of withoutCjk.split(/\s+/u)) {
+    if (/[A-Za-z0-9\u00C0-\u024F]/u.test(token)) {
+      nonCjkWords += 1;
     }
   }
-  return count;
+  return nonCjkWords + Math.ceil(cjkCharCount / 2);
 }
 
 /**
@@ -2571,6 +2617,8 @@ export interface BuildHomeBootstrapPromptInput {
   readonly nodes: readonly HomeBootstrapSourceNode[];
   /** Maximum body word count (defaults to `350`, clamped `120..350` per `D009`). */
   readonly maxWords?: number;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export interface ParseHomeMarkdownOptions {
@@ -2583,7 +2631,7 @@ export interface ParseHomeMarkdownOptions {
 
 export const HOME_BOOTSTRAP_SYSTEM_PROMPT = [
   `You are the WikiWiz Home Story Author (\`D009\` & \`playbook-human-writing-and-new-hire-clarity\`), drafting canonical \`${HOME_RELATIVE_PATH}\` (\`id: ${HOME_NODE_ID}\`).`,
-  "Write a calm, plain-English project narrative that a smart Day-1 teammate can read in under 90 seconds:",
+  "Write a calm, clear project narrative in the same language as the project's existing documents (unless a preferred response language is specified) that a smart Day-1 teammate can read in under 90 seconds. Keep YAML frontmatter keys/enum values, node IDs, file paths, commands, and code identifiers in English:",
   `1. Keep the entire Markdown body strictly <= ${HOME_MAX_WORDS_BUDGET} words across a 1 to 2 sentence opening under \`# Home\` and these exact four \`##\` headings in order:`,
   `   - \`## ${HOME_STORY_SECTION_HEADINGS.history}\``,
   `   - \`## ${HOME_STORY_SECTION_HEADINGS["principles-and-values"]}\``,
@@ -2619,11 +2667,13 @@ export function buildHomeBootstrapPrompt(input: BuildHomeBootstrapPromptInput): 
         })
       : ["(No canonical documents yet — draft concise starter prose for each of the four sections.)"];
 
+  const localeHint = input.locale?.trim();
   const user = [
     `Project: ${projectLabel} (workspaceId: ${input.workspaceId})`,
     `Default owners: [${owners}]`,
     `Default scopes: [${scopes}]`,
     `Hard body word ceiling: <= ${maxWords} words (capabilities & directional bets only; zero sprint backlogs, ticket IDs, or active WIP).`,
+    ...(localeHint ? [`Response language: ${localeHint}.`] : []),
     "",
     `Canonical vault truth (${filteredNodes.length} node(s)):`,
     ...nodeLines,
@@ -2915,6 +2965,8 @@ export interface BuildHarvesterHomeStoryUpdatePromptInput {
   readonly updatedNodes?: readonly HarvesterHomeStoryNodeUpdate[];
   readonly validNodeIds?: readonly string[];
   readonly maxWords?: number;
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export interface ParseHarvesterHomeStoryUpdateOptions extends ParseHomeMarkdownOptions {
@@ -2933,8 +2985,8 @@ export const HARVESTER_HOME_STORY_UPDATE_SYSTEM_PROMPT = [
   "1. If the inputs are routine bugfixes, test suites, internal refactors, or details already covered by `Current wiki/home.md`, return `{\"shouldUpdate\":false,\"rationale\":\"No high-level story drift.\"}`.",
   `2. When a major capability shipped, a foundational decision ratified, or a strategic bet completed/shifted, coalesce all relevant updates into ONE clean \`proposedMarkdown\` for \`${HOME_RELATIVE_PATH}\` keeping the body strictly <= ${HOME_MAX_WORDS_BUDGET} words across the exact four \`##\` headings (\`History\`, \`Principles and values\`, \`Current state\`, \`Future direction\`).`,
   "3. Enforce the **Two-Horizon PM Seam (`D009`)**: translate completed work into durable capabilities (`Current state`), lasting turning points (`History`), or thesis-level directional bets (`Future direction`). NEVER emit sprint backlogs, ticket or project IDs (`WOS-*`, `P-WOS-*`, `LIN-*`), `linear://` URIs, `% complete` counters, `- [ ]` task checklists, `Todo` / `In Progress` states, `blockedBy`, or `write_scopes`.",
-  "4. Preserve existing YAML frontmatter and valid `[[node-id]]` wikilinks, use plain Day-1 English, and use zero em dashes (`—`).",
-  '5. Respond with ONLY valid JSON inside <home_story_update>...</home_story_update> matching: {"shouldUpdate":true|false,"rationale":"1-2 plain-English sentences.","proposedMarkdown":"---\\nid: home\\n..."}',
+  "4. Preserve existing YAML frontmatter and valid `[[node-id]]` wikilinks, write clear Day-1 prose in the same language as `Current wiki/home.md` (unless a preferred response language is specified), keep YAML frontmatter keys/enum values, node IDs, file paths, and code identifiers in English, and use zero em dashes (`—`).",
+  '5. Respond with ONLY valid JSON inside <home_story_update>...</home_story_update> matching: {"shouldUpdate":true|false,"rationale":"1-2 clear sentences matching the document language.","proposedMarkdown":"---\\nid: home\\n..."}',
 ].join("\n");
 
 export function buildHarvesterHomeStoryUpdatePrompt(
@@ -2967,10 +3019,12 @@ export function buildHarvesterHomeStoryUpdatePrompt(
       ? `Allowed [[wikilink]] node IDs: ${input.validNodeIds.filter((id) => id !== HOME_NODE_ID).slice(0, 48).join(", ")}`
       : "";
 
+  const localeHint = input.locale?.trim();
   const user = [
     `Project: ${projectLabel} (workspaceId: ${input.workspaceId})`,
     `Hard body word ceiling: <= ${maxWords} words across ## History, ## Principles and values, ## Current state, ## Future direction.`,
     "Two-Horizon PM rule: capabilities & directional bets ONLY; never sprint backlogs, ticket IDs, `% complete`, or active WIP.",
+    localeHint ? `Response language: ${localeHint}.` : "",
     validIdsLine,
     "",
     `Current ${HOME_RELATIVE_PATH}:`,
@@ -3131,18 +3185,19 @@ export function shouldEscalateCaptureToHumanInbox(input: CaptureMaterialityInput
 }
 
 const PROPOSAL_HUMAN_BRIEF_SYSTEM_PROMPT = [
-  "You write concise, plain-English 4-part review briefs for WikiWiz (`D010`) so a busy human owner can judge a proposed knowledge-base change in 10 seconds.",
+  "You write concise, clear 4-part review briefs for WikiWiz (`D010`) so a busy human owner can judge a proposed knowledge-base change in 10 seconds.",
   "Rules:",
-  "1. Write for a smart teammate in clear everyday English: never echo the document title mechanically ('Adds a new document...'), never truncate mid-sentence, never include raw YAML or `Captured live via wikiwiz_capture`, and use zero em dashes (`—`).",
+  "1. Write for a smart teammate in clear everyday prose matching the language of the document being reviewed (unless a preferred response language is specified); keep JSON keys, node IDs, file paths, and code identifiers in English. Never echo the document title mechanically ('Adds a new document...'), never truncate mid-sentence, never include raw YAML or `Captured live via wikiwiz_capture`, and use zero em dashes (`—`).",
   "2. Keep each of the 4 fields to 1-2 complete, self-contained sentences.",
   "3. `whyHumanNeeded` must state clearly and respectfully why the AI escalated this decision to the human instead of filing an autonomous scratch note.",
   '4. Respond with ONLY valid JSON inside <proposal_human_brief>...</proposal_human_brief> matching: {"context":"...","proposedChange":"...","whyItMatters":"...","whyHumanNeeded":"..."}',
 ].join("\n");
 
 export function buildProposalHumanBriefPrompt(
-  input: BuildProposalHumanBriefInput,
+  input: BuildProposalHumanBriefInput & { readonly locale?: string },
 ): BuiltLlmPrompt {
   const deterministic = buildDeterministicProposalHumanBrief(input);
+  const localeHint = input.locale?.trim();
   const cleanProposedBody = stripCaptureProvenanceFooter(input.proposedMarkdown)
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/u, "")
     .trim()
@@ -3161,6 +3216,7 @@ export function buildProposalHumanBriefPrompt(
     `Producer: ${input.producerId ?? "unknown"}`,
     `Scopes: ${(input.scopes ?? []).join(", ") || "(none)"}`,
     `Producer rationale: ${(input.rationale ?? "").trim() || "(none)"}`,
+    ...(localeHint ? [`Response language: ${localeHint}.`] : []),
     "",
     "Current body excerpt:",
     cleanCurrentBody,
@@ -3361,6 +3417,8 @@ export interface BuildProjectOnboardingPromptInput {
   readonly defaultScopes?: readonly ScopeSelector[];
   readonly sources: readonly OnboardingPromptSourceExcerpt[];
   readonly recentCommitSubjects?: readonly string[];
+  /** Optional preferred response language/locale hint (e.g. `"zh-CN"`, `"en"`). */
+  readonly locale?: string;
 }
 
 export interface OnboardingStarterNodeDraft {
@@ -3399,9 +3457,9 @@ export const PROJECT_ONBOARDING_SYSTEM_PROMPT = [
   `1. Produce ONE canonical \`${HOME_RELATIVE_PATH}\` (\`homeMarkdown\`, \`<= ${HOME_MAX_WORDS_BUDGET}\` words across \`# Home\` and exact \`##\` headings \`History\`, \`Principles and values\`, \`Current state\`, \`Future direction\`) PLUS ${ONBOARDING_MIN_STARTER_COMPANION_NODES} to ${ONBOARDING_MAX_STARTER_COMPANION_NODES} companion documents (\`companionNodes\`).`,
   `2. Every companion document \`type\` MUST be one of: ${ONBOARDING_ALLOWED_COMPANION_NODE_TYPES.map((t) => `"${t}"`).join(", ")}. Never convert every legacy file 1-for-1; distill only durable vision, architecture, workflows (\`playbook\`), and non-obvious traps (\`landmine\`).`,
   "3. Enforce the **Two-Horizon PM Seam (`D009`)**: NEVER emit sprint backlogs, issue/project ticket IDs (such as `WOS-12`, `ENG-42`, `LIN-9`), `linear://` or `jira://` URIs, `% complete` counters, `- [ ]` task checklists, `blockedBy`, or `write_scopes` anywhere in `homeMarkdown` or `companionNodes`.",
-  "4. Write for a smart Day-1 teammate in plain English: keep exact code paths and commands in backticks, keep `navTitle` <= 34 characters, use zero em dashes (`—`), and never include `Captured live via wikiwiz_capture`.",
+  "4. Write for a smart Day-1 teammate in clear everyday prose matching the language of the project's existing documentation (unless a preferred response language is specified): keep JSON keys, YAML frontmatter keys/enum values, node IDs, exact code paths, commands, and code identifiers in English (in backticks), keep `navTitle` <= 34 characters, use zero em dashes (`—`), and never include `Captured live via wikiwiz_capture`.",
   "5. In `homeMarkdown` and companion `body` prose, weave `[[id]]` wikilinks ONLY to `id`s defined in `companionNodes`.",
-  '6. Respond with ONLY valid JSON inside <project_onboarding>...</project_onboarding> matching: {"homeMarkdown":"---\\nid: home\\n...","companionNodes":[{"id":"vision-project","type":"vision"|"architecture"|"playbook"|"landmine","title":"...","navTitle":"<= 34 chars","topic":"...","scopes":["domain:architecture","path:src/**"],"rationale":"1-2 plain-English sentences explaining what this starter doc captures and why.","body":"## Overview\\n\\nPlain-English Markdown body without H1 or YAML frontmatter."}]}',
+  '6. Respond with ONLY valid JSON inside <project_onboarding>...</project_onboarding> matching: {"homeMarkdown":"---\\nid: home\\n...","companionNodes":[{"id":"vision-project","type":"vision"|"architecture"|"playbook"|"landmine","title":"...","navTitle":"<= 34 chars","topic":"...","scopes":["domain:architecture","path:src/**"],"rationale":"1-2 clear sentences explaining what this starter doc captures and why.","body":"## Overview\\n\\nClear Markdown body without H1 or YAML frontmatter."}]}',
 ].join("\n");
 
 function slugifyOnboardingId(raw: string, fallbackPrefix: string): string {
@@ -3523,12 +3581,14 @@ export function buildProjectOnboardingPrompt(
     .filter((subject) => subject.length > 0)
     .slice(0, ONBOARDING_MAX_RECENT_COMMITS);
 
+  const localeHint = input.locale?.trim();
   const headerLines = [
     `Project: ${projectLabel} (workspaceId: ${input.workspaceId})`,
     `Default owners: [${owners}]`,
     `Default scopes: [${defaultScopes}]`,
     `Target bundle: wiki/home.md (<= ${HOME_MAX_WORDS_BUDGET} words) + ${ONBOARDING_MIN_STARTER_COMPANION_NODES}..${ONBOARDING_MAX_STARTER_COMPANION_NODES} companion docs (${ONBOARDING_ALLOWED_COMPANION_NODE_TYPES.join(", ")}).`,
     "Two-Horizon rule: durable vision, architecture, workflows, and engineering guardrails ONLY; zero sprint backlogs, ticket IDs, or task checklists.",
+    ...(localeHint ? [`Response language: ${localeHint}.`] : []),
   ];
 
   const commitBlock =
@@ -3967,7 +4027,7 @@ export function buildDeterministicOnboardingStarterPack(
         "",
         "## Core Priorities",
         "",
-        `- Keep ${projectLabel}'s user-facing behavior and architecture documented in plain English.`,
+        `- Keep ${projectLabel}'s user-facing behavior and architecture documented in clear, everyday prose.`,
         `- Ground future decisions and specifications in verified repository truth (${commitSummarySentence.replace(/\.$/u, "")}).`,
       ].join("\n"),
     },

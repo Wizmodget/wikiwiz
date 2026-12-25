@@ -54,6 +54,7 @@ import {
   DeliveryBadge,
   extractHumanThesis,
   formatNodeTypeLabel,
+  isImeComposingEvent,
   resolveNodeTitle,
   RichMarkdownArticle,
   type PlanningDraft,
@@ -617,6 +618,9 @@ export function ZeroProjectWelcomeView({
                   setManualPath(event.currentTarget.value);
                 }}
                 onKeyDown={(event) => {
+                  if (isImeComposingEvent(event)) {
+                    return;
+                  }
                   if (event.key === "Enter") {
                     event.preventDefault?.();
                     void openFolderPath(manualPath);
@@ -1955,6 +1959,9 @@ export function HomeView({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
+      if (isImeComposingEvent(event)) {
+        return;
+      }
       if (event.key === "Escape") {
         clearPeekCloseTimer();
         setPeekState(null);

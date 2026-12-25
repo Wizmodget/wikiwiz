@@ -27,9 +27,141 @@ const MIN_GLOSSARY_TERM_LENGTH = 2;
 /** Maximum words in a parenthetical alias so prose descriptions are never mistaken for aliases. */
 const MAX_GLOSSARY_ALIAS_WORDS = 4;
 
+/** Matches any single Han / Hiragana / Katakana / Hangul code point (non-global for `.test`). */
+const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+/** Matches contiguous runs of CJK or non-CJK alphanumeric characters. */
+const CJK_SPLIT_PATTERN =
+  /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)|([^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)/gu;
+
 /**
- * Tokenizes raw query text into FTS5-safe alphanumeric terms in first-occurrence order.
+ * Returns `true` when `text` contains at least one CJK (Han / Hiragana / Katakana / Hangul)
+ * code point.
+ */
+export function containsCjk(text: string): boolean {
+  return CJK_CHAR_PATTERN.test(text);
+}
+
+/**
+ * Projects a contiguous CJK run into FTS5-indexable space-separated tokens: overlapping
+ * character bigrams plus unique unigrams (so both 1-character and multi-character queries match).
+ */
+function buildCjkIndexTerms(run: string): readonly string[] {
+  const chars = Array.from(run);
+  if (chars.length === 0) {
+    return [];
+  }
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const push = (term: string): void => {
+    if (!seen.has(term)) {
+      seen.add(term);
+      terms.push(term);
+    }
+  };
+  for (const ch of chars) {
+    push(ch);
+  }
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    push(`${chars[i]!}${chars[i + 1]!}`);
+  }
+  return terms;
+}
+
+/**
+ * Tokenizes a CJK run for querying: unigrams for 1-character runs, overlapping bigrams for runs
+ * of length >= 2. Keeps query precision high without requiring a native ICU/Jieba tokenizer.
+ */
+function tokenizeCjkQueryRun(run: string): readonly string[] {
+  const chars = Array.from(run);
+  if (chars.length <= 1) {
+    return chars;
+  }
+  const bigrams: string[] = [];
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    bigrams.push(`${chars[i]!}${chars[i + 1]!}`);
+  }
+  return bigrams;
+}
+
+/**
+ * Appends space-separated CJK character unigrams and bigrams for FTS5 indexing under the locked
+ * `porter unicode61` tokenizer without modifying canonical `nodes` table content.
+ * Non-CJK text is returned verbatim with zero overhead.
+ */
+export function augmentCjkForFtsIndex(text: string): string {
+  if (text.length === 0 || !containsCjk(text)) {
+    return text;
+  }
+  const extraTerms: string[] = [];
+  const seen = new Set<string>();
+  const pushExtra = (term: string): void => {
+    const key = term.toLowerCase();
+    if (term.length === 0 || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    extraTerms.push(term);
+  };
+  const normalized = text.normalize("NFKC");
+  for (const segmentMatch of normalized.matchAll(/[\p{L}\p{N}]+/gu)) {
+    const segment = segmentMatch[0];
+    if (!containsCjk(segment)) {
+      continue;
+    }
+    for (const part of segment.matchAll(CJK_SPLIT_PATTERN)) {
+      if (part[1] !== undefined) {
+        for (const term of buildCjkIndexTerms(part[1])) {
+          pushExtra(term);
+        }
+      } else if (part[2] !== undefined) {
+        // Mixed-script unspaced segment (e.g. `采用SQLite连接池管理`): emit adjacent Latin/numeric
+        // sub-runs so `porter unicode61` indexes `SQLite` / `FTS5` separately from the Han run.
+        pushExtra(part[2]);
+      }
+    }
+  }
+  if (extraTerms.length === 0) {
+    return text;
+  }
+  return `${text}\n${extraTerms.join(" ")}`;
+}
+
+/**
+ * Normalizes a glossary key by NFKC-normalizing, lowercasing, and collapsing whitespace,
+ * hyphens, and underscores to single spaces so `"sign-in flow"` and `"sign in flow"` match
+ * identically.
+ */
+function normalizeGlossaryKey(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s\-_]+/gu, " ")
+    .trim();
+}
+
+/**
+ * Expands an alphanumeric segment that may mix Latin and CJK scripts into query tokens.
+ */
+function expandSegmentTokens(segment: string): readonly string[] {
+  if (!containsCjk(segment)) {
+    return [segment];
+  }
+  const out: string[] = [];
+  for (const part of segment.matchAll(CJK_SPLIT_PATTERN)) {
+    if (part[1] !== undefined) {
+      out.push(...tokenizeCjkQueryRun(part[1]));
+    } else if (part[2] !== undefined) {
+      out.push(part[2]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Tokenizes raw query text into FTS5-safe terms in first-occurrence order.
  * Identical case-insensitive terms (e.g. `Storage`/`storage`) collapse to one.
+ * Contiguous CJK runs are segmented into overlapping bigrams (or a unigram for 1-char runs) so
+ * unspaced CJK queries match under `porter unicode61`.
  */
 export function tokenizeFts5Query(queryText: string): readonly string[] {
   if (queryText.length === 0) {
@@ -37,19 +169,160 @@ export function tokenizeFts5Query(queryText: string): readonly string[] {
   }
   const seen = new Set<string>();
   const tokens: string[] = [];
-  for (const match of queryText.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)) {
-    const token = match[0];
+  const push = (token: string): boolean => {
     const key = token.toLowerCase();
     if (seen.has(key)) {
-      continue;
+      return false;
     }
     seen.add(key);
     tokens.push(token);
-    if (tokens.length >= FTS5_QUERY_TOKEN_LIMIT) {
-      break;
+    return tokens.length >= FTS5_QUERY_TOKEN_LIMIT;
+  };
+  for (const match of queryText.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)) {
+    for (const token of expandSegmentTokens(match[0])) {
+      if (push(token)) {
+        return tokens;
+      }
     }
   }
   return tokens;
+}
+
+/**
+ * A query term emitted by phrase-aware glossary tokenization. `synonymKey` carries the
+ * normalized lookup key for multi-word/hyphenated glossary aliases.
+ */
+export interface Fts5QueryTerm {
+  readonly term: string;
+  readonly synonymKey: string;
+  readonly isPhrase: boolean;
+}
+
+/**
+ * Tokenizes raw query text while greedily matching normalized multi-word and hyphenated
+ * glossary keys (longest match first) before falling back to single/CJK tokens.
+ */
+export function resolveFts5QueryTerms(
+  queryText: string,
+  synonymMap?: GlossarySynonymMap,
+): readonly Fts5QueryTerm[] {
+  if (queryText.length === 0) {
+    return [];
+  }
+  const normalized = queryText.normalize("NFKC");
+  const rawWords: Array<{ readonly text: string; readonly lower: string }> = [];
+  for (const match of normalized.matchAll(/[\p{L}\p{N}]+/gu)) {
+    rawWords.push({ text: match[0], lower: match[0].toLowerCase() });
+  }
+  if (rawWords.length === 0) {
+    return [];
+  }
+
+  // Index multi-word normalized glossary keys (sorted longest word count, then longest string).
+  const multiWordKeys: Array<{ readonly key: string; readonly words: readonly string[] }> = [];
+  if (synonymMap !== undefined) {
+    const seenKeys = new Set<string>();
+    for (const rawKey of Object.keys(synonymMap)) {
+      const entries = synonymMap[rawKey];
+      if (entries === undefined || entries.length === 0) {
+        continue;
+      }
+      const normKey = normalizeGlossaryKey(rawKey);
+      if (seenKeys.has(normKey)) {
+        continue;
+      }
+      const keyWords = normKey.split(" ").filter((word) => word.length > 0);
+      if (keyWords.length >= 2) {
+        seenKeys.add(normKey);
+        multiWordKeys.push({ key: normKey, words: keyWords });
+      }
+    }
+    multiWordKeys.sort((left, right) => {
+      if (right.words.length !== left.words.length) {
+        return right.words.length - left.words.length;
+      }
+      if (right.key.length !== left.key.length) {
+        return right.key.length - left.key.length;
+      }
+      return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+    });
+  }
+
+  const terms: Fts5QueryTerm[] = [];
+  const seen = new Set<string>();
+  const pushTerm = (entry: Fts5QueryTerm): boolean => {
+    const dedupeKey = entry.synonymKey;
+    if (seen.has(dedupeKey)) {
+      return false;
+    }
+    seen.add(dedupeKey);
+    terms.push(entry);
+    return terms.length >= FTS5_QUERY_TOKEN_LIMIT;
+  };
+
+  let index = 0;
+  while (index < rawWords.length) {
+    let matchedPhrase: { readonly key: string; readonly words: readonly string[] } | null = null;
+    for (const candidate of multiWordKeys) {
+      if (index + candidate.words.length > rawWords.length) {
+        continue;
+      }
+      let allMatch = true;
+      for (let offset = 0; offset < candidate.words.length; offset += 1) {
+        if (rawWords[index + offset]!.lower !== candidate.words[offset]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        matchedPhrase = candidate;
+        break;
+      }
+    }
+
+    if (matchedPhrase !== null) {
+      const phraseText = rawWords
+        .slice(index, index + matchedPhrase.words.length)
+        .map((word) => word.text)
+        .join(" ");
+      if (pushTerm({ term: phraseText, synonymKey: matchedPhrase.key, isPhrase: true })) {
+        break;
+      }
+      index += matchedPhrase.words.length;
+      continue;
+    }
+
+    const currentWord = rawWords[index]!;
+    // If a raw unspaced CJK word is itself a glossary key (e.g. `连接池` -> `DB pool`),
+    // preserve it as a single term so `formatFts5TokenClause` can emit both its bigram AND
+    // clause and its glossary aliases.
+    if (
+      synonymMap !== undefined &&
+      containsCjk(currentWord.text) &&
+      (synonymMap[currentWord.lower] !== undefined ||
+        synonymMap[normalizeGlossaryKey(currentWord.text)] !== undefined)
+    ) {
+      if (
+        pushTerm({
+          term: currentWord.text,
+          synonymKey: normalizeGlossaryKey(currentWord.text),
+          isPhrase: false,
+        })
+      ) {
+        return terms;
+      }
+      index += 1;
+      continue;
+    }
+    for (const token of expandSegmentTokens(currentWord.text)) {
+      if (pushTerm({ term: token, synonymKey: token.toLowerCase(), isPhrase: false })) {
+        return terms;
+      }
+    }
+    index += 1;
+  }
+
+  return terms;
 }
 
 /** Quotes a single term as an FTS5 string literal (`"term"`, embedded quotes doubled). */
@@ -254,26 +527,36 @@ export function buildGlossarySynonymMap(
 
   const addEdge = (keyRaw: string, synonym: string): void => {
     const key = keyRaw.toLowerCase();
-    if (key.length < MIN_GLOSSARY_TERM_LENGTH || key === synonym.toLowerCase()) {
+    const normKey = normalizeGlossaryKey(keyRaw);
+    const normSyn = normalizeGlossaryKey(synonym);
+    if (key.length < MIN_GLOSSARY_TERM_LENGTH || normKey === normSyn) {
       return;
     }
-    let seen = bucketSeen.get(key);
-    let list = buckets.get(key);
-    if (seen === undefined || list === undefined) {
-      seen = new Set<string>();
-      list = [];
-      bucketSeen.set(key, seen);
-      buckets.set(key, list);
+    const pushToBucket = (bucketKey: string): void => {
+      if (bucketKey.length < MIN_GLOSSARY_TERM_LENGTH) {
+        return;
+      }
+      let seen = bucketSeen.get(bucketKey);
+      let list = buckets.get(bucketKey);
+      if (seen === undefined || list === undefined) {
+        seen = new Set<string>();
+        list = [];
+        bucketSeen.set(bucketKey, seen);
+        buckets.set(bucketKey, list);
+      }
+      if (list.length >= maxPerToken) {
+        return;
+      }
+      if (seen.has(normSyn)) {
+        return;
+      }
+      seen.add(normSyn);
+      list.push(synonym);
+    };
+    pushToBucket(key);
+    if (normKey !== key) {
+      pushToBucket(normKey);
     }
-    if (list.length >= maxPerToken) {
-      return;
-    }
-    const synKey = synonym.toLowerCase();
-    if (seen.has(synKey)) {
-      return;
-    }
-    seen.add(synKey);
-    list.push(synonym);
   };
 
   for (const entry of entries) {
@@ -297,43 +580,64 @@ export function buildGlossarySynonymMap(
 }
 
 /**
- * Formats one token clause for FTS5 MATCH, expanding up to `maxPerToken` glossary aliases
- * into a safely quoted parenthesized `OR` group when `synonymMap` has matches.
+ * Formats one literal term or phrase for FTS5 MATCH. When `text` contains CJK characters that
+ * segment into multiple bigrams (e.g. `连接池`), emits a parenthesized `AND` group
+ * `("连接" AND "接池")` so it matches bigram-indexed `nodes_fts` content.
+ */
+function formatFts5LiteralOrCjkGroup(text: string): string {
+  if (containsCjk(text)) {
+    const cjkTokens = tokenizeFts5Query(text);
+    if (cjkTokens.length > 1) {
+      return `(${cjkTokens.map((part) => quoteFts5Token(part)).join(" AND ")})`;
+    }
+    if (cjkTokens.length === 1) {
+      return quoteFts5Token(cjkTokens[0]!);
+    }
+  }
+  return quoteFts5Token(text);
+}
+
+/**
+ * Formats one token or phrase clause for FTS5 MATCH, expanding up to `maxPerToken` glossary
+ * aliases into a safely quoted parenthesized `OR` group when `synonymMap` has matches.
  */
 export function formatFts5TokenClause(
   token: string,
   synonymMap?: GlossarySynonymMap,
   maxPerToken: number = MAX_GLOSSARY_SYNONYM_EXPANSION_PER_TOKEN,
+  lookupKey?: string,
 ): string {
-  const quoted = quoteFts5Token(token);
+  const baseClause = formatFts5LiteralOrCjkGroup(token);
   if (synonymMap === undefined || maxPerToken <= 0) {
-    return quoted;
+    return baseClause;
   }
-  const rawAliases = synonymMap[token.toLowerCase()];
+  const exactKey = (lookupKey ?? token).toLowerCase();
+  const normKey = normalizeGlossaryKey(lookupKey ?? token);
+  const rawAliases = synonymMap[exactKey] ?? (normKey !== exactKey ? synonymMap[normKey] : undefined);
   if (rawAliases === undefined || rawAliases.length === 0) {
-    return quoted;
+    return baseClause;
   }
-  const seen = new Set<string>([token.toLowerCase()]);
+  const seen = new Set<string>([normalizeGlossaryKey(token)]);
   const expansions: string[] = [];
   for (const alias of rawAliases) {
     const cleaned = alias.trim();
     if (cleaned.length === 0) {
       continue;
     }
-    const key = cleaned.toLowerCase();
+    const key = normalizeGlossaryKey(cleaned);
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    expansions.push(quoteFts5Token(cleaned));
+    expansions.push(formatFts5LiteralOrCjkGroup(cleaned));
     if (expansions.length >= maxPerToken) {
       break;
     }
   }
   if (expansions.length === 0) {
-    return quoted;
+    return baseClause;
   }
-  return `(${quoted} OR ${expansions.join(" OR ")})`;
+  return `(${baseClause} OR ${expansions.join(" OR ")})`;
 }
 
 /**
