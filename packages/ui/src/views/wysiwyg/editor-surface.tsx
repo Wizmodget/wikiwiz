@@ -1172,6 +1172,7 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
     return (
       <textarea
         className={`ww-wy-input ${className}`}
+        dir="auto"
         data-wysiwyg-input={key}
         aria-label={label}
         rows={options?.rows ?? 1}
@@ -1191,6 +1192,7 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
   ): JSX.Element => (
     <div
       className="ww-wy-paragraph"
+      dir="auto"
       role="button"
       tabIndex={0}
       data-wysiwyg-rich={keyPrefix}
@@ -1381,9 +1383,10 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
       case "code-block":
         return (
           <div key={block.id} className={blockClass} data-wysiwyg-block={block.id} data-wysiwyg-kind="code-block">
-            <div className="ww-wy-code-block">
+            <div className="ww-wy-code-block" dir="ltr">
               <input
                 className="ww-wy-code-language"
+                dir="ltr"
                 data-wysiwyg-field="code-language"
                 aria-label={wysiwygText(t, "codeLanguageLabel")}
                 placeholder={wysiwygText(t, "codeLanguageLabel")}
@@ -1395,6 +1398,7 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
               />
               <textarea
                 className="ww-wy-code-textarea"
+                dir="ltr"
                 data-wysiwyg-input={unitKey("code", block.id)}
                 aria-label={wysiwygText(t, "formatCodeBlock")}
                 value={block.code}
@@ -1556,6 +1560,7 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
                             </div>
                             <textarea
                               className="ww-wy-cell-input"
+                              dir="auto"
                               data-wysiwyg-cell={`h-${column}`}
                               hidden={!isHeaderEditing}
                               aria-label={wysiwygText(t, "tableHeaderCell", { index: column + 1 })}
@@ -1617,6 +1622,7 @@ export function WysiwygBodyEditor(props: WysiwygBodyEditorProps): JSX.Element {
                             </div>
                             <textarea
                               className="ww-wy-cell-input"
+                              dir="auto"
                               data-wysiwyg-cell={`${rowIndex}-${column}`}
                               hidden={!isBodyEditing}
                               aria-label={wysiwygText(t, "tableCell", {
@@ -1852,6 +1858,7 @@ export function WysiwygEditor({
         <span className="ww-wy-source-hint">{wysiwygText(t, "modeSource")}</span>
         <textarea
           className="ww-wy-source-textarea"
+          dir="ltr"
           data-wysiwyg-field="raw-markdown"
           aria-label={wysiwygText(t, "modeSource")}
           value={rawMarkdown}

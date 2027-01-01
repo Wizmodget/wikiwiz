@@ -61,6 +61,7 @@ test("WOS-182: stdio worker enables supportsCodingAgentHandoff and dispatches/fa
     defaultWorkspacePath: workspaceDir,
     input,
     output,
+    env: {},
     enableHostBridge: true,
     hasHandoff: true,
     dispatchHandoff: async (params): Promise<AiHandoffActionResult | null> => {
@@ -121,4 +122,60 @@ test("WOS-182: stdio worker enables supportsCodingAgentHandoff and dispatches/fa
   assert.equal(fallbackResult.dispatched, false);
   assert.equal(fallbackResult.mode, "clipboard-fallback");
   assert.ok(fallbackResult.copyablePrompt && fallbackResult.copyablePrompt.includes("wikiwiz-onboard"));
+});
+
+test("VS Code worker falls back to hostAgentAdapter (e.g. Claude Code / Codex CLI) for Plane A when vscode.lm is absent", async (t) => {
+  const workspaceDir = makeTempDir(t, "vscode-cli-fallback-");
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const received: Array<Record<string, unknown>> = [];
+
+  output.on("data", (chunk: Buffer) => {
+    for (const line of chunk.toString("utf8").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      received.push(JSON.parse(trimmed) as Record<string, unknown>);
+    }
+  });
+
+  const session = startRpcWorkerSession({
+    defaultWorkspacePath: workspaceDir,
+    input,
+    output,
+    env: {},
+    enableHostBridge: true,
+    hasHandoff: true,
+    hostAgentAdapter: {
+      isAvailable: () => true,
+      resolveRoute: async () => ({ provider: "claude-cli", model: "claude-sonnet" }),
+      complete: async () => "ok",
+      listModels: async () => [
+        {
+          provider: "claude-cli",
+          providerName: "Claude CLI",
+          model: "claude-sonnet",
+          modelName: "Claude Sonnet",
+        },
+      ],
+    },
+  });
+  t.after(() => session.close());
+
+  const send = async (id: string, method: string, params: Record<string, unknown> = {}) => {
+    input.write(`${JSON.stringify({ id, method, params })}\n`);
+    for (let i = 0; i < 100; i += 1) {
+      const match = received.find((f) => f["id"] === id);
+      if (match) return match;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`Timed out waiting for response id=${id}`);
+  };
+
+  const settingsResp = await send("1", "ai.getGlobalSettings", { workspacePath: workspaceDir });
+  assert.equal(settingsResp["ok"], true);
+  const settings = settingsResp["result"] as {
+    capabilities?: { planeA?: string; hostAgentAvailable?: boolean };
+  };
+  assert.equal(settings.capabilities?.planeA, "host-agent");
+  assert.equal(settings.capabilities?.hostAgentAvailable, true);
 });

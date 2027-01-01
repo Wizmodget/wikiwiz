@@ -115,6 +115,8 @@ export interface WikiWizSessionDistillerOptions {
    */
   readonly aiSettings?: Pick<WikiWizAiSettingsStore, "isAutoCaptureEnabled"> &
     Partial<Pick<WikiWizAiSettingsStore, "resolveEffectiveSelection">>;
+  /** Optional callback fired after a `turn/end` checkpoint settles (`D023` §6 idle auto-sweep). */
+  readonly onTurnSettled?: (workspacePath: string) => void;
   /** Optional diagnostic sink; never throws. */
   readonly warn?: (message: string, error?: unknown) => void;
 }
@@ -556,7 +558,10 @@ export function createWikiWizSessionDistiller(
       .then(async () => {
         queued.delete(key);
         try {
-          await distill(session);
+          const result = await distill(session);
+          if (result.workspacePath.length > 0) {
+            options.onTurnSettled?.(result.workspacePath);
+          }
         } catch (error) {
           safeWarn(options, "WikiWiz session distillation failed.", error);
         }

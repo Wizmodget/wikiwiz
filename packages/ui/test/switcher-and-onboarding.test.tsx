@@ -21,6 +21,7 @@ import type {
 } from "../src/contracts.js";
 import { WorkspaceSwitcherControls } from "../src/design-system/index.js";
 import { createWikiWizRpcClient } from "../src/rpc-client.js";
+import { dedupeAvailableWorkspaces } from "../src/shell/WikiWebShell.js";
 import { createStandaloneRoot, flushPendingWork } from "../src/standalone/runtime.js";
 import { WikiWizSpine } from "../src/views/catchup/spine.js";
 import {
@@ -1238,4 +1239,140 @@ test("PrimerOnboardingView enforces explicit D018 storage cards on empty & exist
     win.restore();
     env.restore();
   }
+});
+
+test("WorkspaceSwitcherControls native folder picker omits auto-derived name so initialized vault names are preserved", async () => {
+  const env = installFakeGlobals();
+  const win = installFakeWindow();
+  try {
+    const container = env.document.createElement("div");
+    env.document.body.appendChild(container);
+    const root = createStandaloneRoot(asNode(container), asDocument(env.document));
+
+    const registerCalls: Array<{ readonly workspacePath: string; readonly name?: string }> = [];
+    const { client } = makeMockRpc(async (method, params) => {
+      if (method === "workspace.discoverOpenFolders") {
+        return {
+          folders: [
+            {
+              folderPath: "/Users/test/Wizmodget/wizmoco-corpus-view",
+              displayName: "Wizmoco Corpus View",
+              source: "vscode",
+              alreadyInitialized: true,
+              alreadyRegistered: false,
+            },
+          ],
+          supportsNativePicker: true,
+        };
+      }
+      if (method === "workspace.pickFolder") {
+        return {
+          cancelled: false,
+          folderPath: "/Users/test/Wizmodget/wizmoco-corpus-view",
+          displayName: "Wizmoco Corpus View",
+          supportsNativePicker: true,
+        };
+      }
+      if (method === "workspace.register") {
+        const p = params as { workspacePath: string; name?: string };
+        registerCalls.push(p);
+        return {
+          registered: true,
+          alreadyInitialized: true,
+          workspace: makeWorkspace({
+            workspaceId: "wizmoco-corpus",
+            workspacePath: p.workspacePath,
+            name: p.name ?? "WizmoCo-corpus-view",
+          }),
+          registryPath: "/Users/test/.wikiwiz/registry.json",
+        };
+      }
+      return {};
+    });
+
+    const active = makeWorkspace({
+      workspaceId: "wizmodget-studio",
+      workspacePath: "/Users/test/Wizmodget/wizmodget-studio",
+      name: "Wizmodget Studio",
+    });
+
+    root.render(
+      <WorkspaceSwitcherControls
+        rpc={client}
+        workspaces={[active]}
+        activeWorkspacePath={active.workspacePath}
+        supportsNativePicker={true}
+        onSelectWorkspace={() => {}}
+      />,
+    );
+    flushPendingWork();
+
+    // 1. Open switcher -> "+ Add project" -> "Choose another folder…" must omit `name`.
+    clickElement(container.querySelector('[data-wikiweb-workspace-select="true"]'));
+    await flushAsync();
+    clickElement(container.querySelector('[data-switcher-action="add-project"]'));
+    await flushAsync();
+    clickElement(container.querySelector('[data-switcher-action="choose-another-folder"]'));
+    await flushAsync();
+
+    assert.equal(registerCalls.length, 1);
+    assert.deepEqual(registerCalls[0], {
+      workspacePath: "/Users/test/Wizmodget/wizmoco-corpus-view",
+    });
+
+    // 2. Clicking an already-initialized discovered folder must also omit `name`.
+    clickElement(container.querySelector('[data-wikiweb-workspace-select="true"]'));
+    await flushAsync();
+    clickElement(container.querySelector('[data-switcher-action="add-project"]'));
+    await flushAsync();
+    clickElement(
+      container.querySelector(
+        '[data-open-folder-action="/Users/test/Wizmodget/wizmoco-corpus-view"]',
+      ),
+    );
+    await flushAsync();
+
+    assert.equal(registerCalls.length, 2);
+    assert.deepEqual(registerCalls[1], {
+      workspacePath: "/Users/test/Wizmodget/wizmoco-corpus-view",
+    });
+
+    root.unmount();
+  } finally {
+    win.restore();
+    env.restore();
+  }
+});
+
+test("dedupeAvailableWorkspaces keeps distinct non-worktree vaults with duplicate name or workspaceId while collapsing .worktrees", () => {
+  const wizmoco = makeWorkspace({
+    workspaceId: "wizmoco",
+    name: "WizmoCo",
+    workspacePath: "/Users/test/Wizmodget/WizmoCo",
+    commitSha: "aaa111",
+    nodeCount: 14,
+  });
+  const wizmocoCopySameId = makeWorkspace({
+    workspaceId: "wizmoco",
+    name: "WizmoCo",
+    workspacePath: "/Users/test/Wizmodget/wizmoco-corpus-view",
+    commitSha: "bbb222",
+    nodeCount: 9,
+  });
+  const wizmocoWorktree = makeWorkspace({
+    workspaceId: "wizmoco",
+    name: "WizmoCo",
+    workspacePath: "/Users/test/Wizmodget/WizmoCo/.worktrees/wos-99",
+    commitSha: "ccc333",
+    nodeCount: 14,
+  });
+
+  const deduped = dedupeAvailableWorkspaces(
+    [wizmocoWorktree, wizmoco, wizmocoCopySameId],
+    wizmoco,
+  );
+  assert.deepEqual(
+    deduped.map((ws) => ws.workspacePath),
+    [wizmoco.workspacePath, wizmocoCopySameId.workspacePath],
+  );
 });

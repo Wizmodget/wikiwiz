@@ -821,43 +821,46 @@ describe("Sprint 7 Final Sign-Off: End-to-End Shell + Host Runtime + Token-Gate 
         store.close();
       }
 
-      // 1. Verify zh locale (`收件箱`, `清扫器 · 手动`, D020 localized Inbox brief)
+      // 1. Verify zh locale (`收件箱`, `清扫器 · 自动`, D020 localized Inbox brief)
       const zhMounted = mountTestComponent(WikiWebShell, {
         rpcClient: host.rpcClient,
         useLocale: () => "zh" as never,
         t: (key) => String(zhMessages[key] ?? key),
         initialState: { workspacePath: fixture.root, spineTarget: { kind: "catchup" } },
       });
-      await waitFor(
-        zhMounted,
-        () => {
-          assert.ok(zhMounted.findByAttr("data-spine-target", "catchup"));
-          assert.ok(zhMounted.findByAttr("data-breadcrumb-title", "true"));
-          const inbox = zhMounted.findByAttr("data-wikiweb-view", "inbox");
-          assert.ok(inbox);
-          assert.ok(zhMounted.findByAttr("data-inbox-brief-v2", "true"));
-          assert.ok(zhMounted.findByAttr("data-spine-sweeper", "true"));
-        },
-        { description: "zh Inbox brief and sweeper footer to load" },
-      );
-      assert.match(
-        zhMounted.textContent(zhMounted.findByAttr("data-spine-target", "catchup")!),
-        /收件箱/,
-      );
-      assert.equal(
-        zhMounted.textContent(zhMounted.findByAttr("data-breadcrumb-title", "true")!),
-        "收件箱",
-      );
-      const zhInboxText = zhMounted.textContent(
-        zhMounted.findByAttr("data-wikiweb-view", "inbox")!,
-      );
-      assert.match(zhInboxText, /收件箱/);
-      assert.match(zhInboxText, /批准/);
-      assert.match(
-        zhMounted.textContent(zhMounted.findByAttr("data-spine-sweeper", "true")!),
-        /清扫器 · 手动/,
-      );
-      zhMounted.unmount();
+      try {
+        await waitFor(
+          zhMounted,
+          () => {
+            assert.ok(zhMounted.findByAttr("data-spine-target", "catchup"));
+            assert.ok(zhMounted.findByAttr("data-breadcrumb-title", "true"));
+            const inbox = zhMounted.findByAttr("data-wikiweb-view", "inbox");
+            assert.ok(inbox);
+            assert.ok(zhMounted.findByAttr("data-inbox-brief-v2", "true"));
+            assert.ok(zhMounted.findByAttr("data-spine-sweeper", "true"));
+          },
+          { description: "zh Inbox brief and sweeper footer to load" },
+        );
+        assert.match(
+          zhMounted.textContent(zhMounted.findByAttr("data-spine-target", "catchup")!),
+          /收件箱/,
+        );
+        assert.equal(
+          zhMounted.textContent(zhMounted.findByAttr("data-breadcrumb-title", "true")!),
+          "收件箱",
+        );
+        const zhInboxText = zhMounted.textContent(
+          zhMounted.findByAttr("data-wikiweb-view", "inbox")!,
+        );
+        assert.match(zhInboxText, /收件箱/);
+        assert.match(zhInboxText, /批准/);
+        assert.match(
+          zhMounted.textContent(zhMounted.findByAttr("data-spine-sweeper", "true")!),
+          /清扫器 · 自动/,
+        );
+      } finally {
+        zhMounted.unmount();
+      }
 
       // 2. Mount English shell: cold start lands on `Inbox` (1 unread proposal) with `Why we build` open & flattened
       const scrollCalls: Array<{ id: string; options: unknown }> = [];
@@ -1111,7 +1114,7 @@ describe("Sprint 7 Final Sign-Off: End-to-End Shell + Host Runtime + Token-Gate 
     }
   });
 
-  it("verifies Sweeper · Manual footer, AI model picker updates, and Auto-capture Off=0 ctx.llm calls / On=restored on turn/end", async () => {
+  it("verifies honest Sweeper · Auto/Manual footer, AI model picker updates, and Auto-capture Off=0 ctx.llm calls / On=restored on turn/end", async () => {
     const fixture = createSprint7Vault();
     const host = createLiveStyleHostHarness(fixture.root);
     try {
@@ -1128,11 +1131,12 @@ describe("Sprint 7 Final Sign-Off: End-to-End Shell + Host Runtime + Token-Gate 
         { description: "initial footer and clickable AI settings status row to load" },
       );
 
-      // 1. Verify spine footer shows `Sweeper · Manual` + `Run` (never repeating `Sweep` twice, never `6:00 am`)
-      //    and retires `SpineSettingsGear` + native `<select>` popover per `D023`.
+      // 1. Verify spine footer shows `Sweeper · Auto` + `Run` when DSH Layer A auto-sweep is active
+      //    (never repeating `Sweep` twice, never fake `6:00 am`) and retires `SpineSettingsGear` +
+      //    native `<select>` popover per `D023`.
       const footer = mounted.findByAttr("data-spine-sweeper", "true")!;
       const footerText = mounted.textContent(footer);
-      assert.match(footerText, /Sweeper · Manual/);
+      assert.match(footerText, /Sweeper · Auto/);
       assert.match(footerText, /Run/);
       assert.equal(
         (footerText.match(/Sweep/gu) ?? []).length,
@@ -1175,6 +1179,11 @@ describe("Sprint 7 Final Sign-Off: End-to-End Shell + Host Runtime + Token-Gate 
           readonly aiSettings?: { readonly autoCaptureEnabled?: unknown };
         };
         assert.equal(cfg.aiSettings?.autoCaptureEnabled, false);
+      }
+      {
+        const pausedCatchUp = await host.rpcClient.catchUp?.({ workspacePath: fixture.root });
+        assert.equal(pausedCatchUp?.sweeperSchedule?.localScheduleLabel, "Manual");
+        assert.equal(pausedCatchUp?.sweeperSchedule?.scheduled, false);
       }
 
       const session = makeMockSession(fixture.root);
@@ -1219,6 +1228,11 @@ describe("Sprint 7 Final Sign-Off: End-to-End Shell + Host Runtime + Token-Gate 
           readonly aiSettings?: { readonly autoCaptureEnabled?: unknown };
         };
         assert.equal(cfg.aiSettings?.autoCaptureEnabled, true);
+      }
+      {
+        const resumedCatchUp = await host.rpcClient.catchUp?.({ workspacePath: fixture.root });
+        assert.equal(resumedCatchUp?.sweeperSchedule?.localScheduleLabel, "Auto");
+        assert.equal(resumedCatchUp?.sweeperSchedule?.scheduled, true);
       }
 
       const turn2End = session.pushTurn(

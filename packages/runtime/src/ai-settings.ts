@@ -51,7 +51,8 @@ import {
   resolveBackgroundAiCapabilities,
   resolvePreferredModelSelection,
 } from "./llm.js";
-import { hasWikiWizManifest } from "./vault.js";
+import { hasWikiWizManifest, resolveVaultLocation } from "./vault.js";
+import type { ResolveStorageHomeOptions } from "./vault.js";
 import { resolveCanonicalWorkspaceRoot } from "./runtime.js";
 import {
   readTelemetryMetaValue,
@@ -60,15 +61,27 @@ import {
 } from "./telemetry.js";
 import { resolveWikiWizHomeDir } from "./workspace-registry.js";
 
-function canonicalizeSettingsWorkspaceKey(workspacePath: string): string {
+function canonicalizeSettingsWorkspaceKey(
+  workspacePath: string,
+  storageOptions?: ResolveStorageHomeOptions,
+): string {
   const raw = typeof workspacePath === "string" ? workspacePath.trim() : "";
   if (raw.length === 0) {
     return "";
   }
   if (hasWikiWizManifest(raw)) {
-    const canonical = resolveCanonicalWorkspaceRoot(raw);
+    const canonical = resolveCanonicalWorkspaceRoot(raw, storageOptions);
     if (canonical !== null) {
       return canonical;
+    }
+  } else {
+    try {
+      const location = resolveVaultLocation(raw, storageOptions);
+      if (location.mode === "managed-separate" && hasWikiWizManifest(location.vaultRoot)) {
+        return path.resolve(location.vaultRoot);
+      }
+    } catch {
+      // Best-effort binding lookup; keep canonical realpath fallback.
     }
   }
   try {
@@ -388,8 +401,15 @@ export function createWikiWizAiSettingsStore(
     return parsed !== null ? parsed.autoReviewFinishedChats : null;
   };
 
+  const storageHomeOptions = (): ResolveStorageHomeOptions | undefined =>
+    deps.homeDir !== undefined
+      ? { homeDir: deps.homeDir }
+      : deps.env !== undefined
+        ? { homeDir: resolveWikiWizHomeDir(deps.env) }
+        : undefined;
+
   const loadState = (workspacePath: string): WikiWizAiSettingsState => {
-    const key = canonicalizeSettingsWorkspaceKey(workspacePath);
+    const key = canonicalizeSettingsWorkspaceKey(workspacePath, storageHomeOptions());
     const globalAuto = readGlobalAutoReviewDefault();
     const applyGlobalAuto = (state: WikiWizAiSettingsState): WikiWizAiSettingsState =>
       globalAuto !== null && state.autoCaptureEnabled !== globalAuto
@@ -425,7 +445,7 @@ export function createWikiWizAiSettingsStore(
   const resolvePersistenceMode = (
     workspacePath: string,
   ): WikiWizAiSettingsPersistenceMode => {
-    const key = canonicalizeSettingsWorkspaceKey(workspacePath);
+    const key = canonicalizeSettingsWorkspaceKey(workspacePath, storageHomeOptions());
     const cached = modeCache.get(key);
     if (cached !== undefined && isWikiWizAiSettingsPersistenceMode(cached)) {
       return cached;
@@ -526,7 +546,7 @@ export function createWikiWizAiSettingsStore(
     workspacePath: string,
     params: AiSettingsUpdateParams,
   ): Promise<WikiWizAiSettings> => {
-    const key = canonicalizeSettingsWorkspaceKey(workspacePath);
+    const key = canonicalizeSettingsWorkspaceKey(workspacePath, storageHomeOptions());
     const previous = loadState(key);
     const hasAuto = typeof params.autoCaptureEnabled === "boolean";
     const hasModel = Object.prototype.hasOwnProperty.call(params, "backgroundModel");

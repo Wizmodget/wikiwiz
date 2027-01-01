@@ -513,6 +513,10 @@ const SHELL_CHROME_CSS = `
   overflow: auto;
 }
 
+.ww-shell[data-ww-compact="false"] .ww-viewport {
+  scrollbar-gutter: stable;
+}
+
 .ww-card {
   box-sizing: border-box;
   padding: 20px;

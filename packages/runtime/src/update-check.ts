@@ -19,6 +19,7 @@
 
 import { execFile as nodeExecFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -45,7 +46,7 @@ import { resolveWikiWizHomeDir } from "./workspace-registry.js";
 export const DEFAULT_UPDATE_CHECK_TIMEOUT_MS = 2500 as const;
 
 /** Fallback version if `package.json` cannot be read at runtime. */
-const FALLBACK_WIKIWIZ_VERSION = "1.1.1" as const;
+const FALLBACK_WIKIWIZ_VERSION = "1.2.0" as const;
 
 /** Schema version stored inside `$WIKIWIZ_HOME/update-check.json`. */
 const UPDATE_CHECK_CACHE_VERSION = 1 as const;
@@ -91,6 +92,8 @@ export interface DetectInstallProvenanceOptions {
   readonly hostChannel?: UpdateCheckHostChannel;
   /** Executing entrypoint path override (defaults to `process.argv[1]` / module path). */
   readonly entryPath?: string;
+  /** Node.js binary path override (defaults to `process.execPath`). */
+  readonly execPath?: string;
   /** VS Code `ExtensionContext.extensionMode` (`2` = Development). */
   readonly extensionMode?: number;
   /** Whether the VS Code host exposes `workbench.extensions.installExtension`. */
@@ -127,10 +130,12 @@ export interface ApplySelfUpdateOptions extends UpdateCheckCommonOptions {
   /** Pre-resolved provenance info override for deterministic tests. */
   readonly provenance?: InstallProvenanceInfo;
   readonly entryPath?: string;
+  readonly execPath?: string;
   readonly extensionMode?: number;
   readonly vscodeCanInstallExtension?: boolean;
   readonly accessSync?: (targetPath: string, mode?: number) => void;
   readonly existsSync?: (targetPath: string) => boolean;
+  readonly readFileSync?: (targetPath: string, encoding: BufferEncoding) => string;
   readonly realpathSync?: (targetPath: string) => string;
   readonly whichNpm?: () => string | null;
   /** Injectable subprocess runner (`node:child_process.execFile` without shell by default). */
@@ -174,6 +179,7 @@ export interface CheckForUpdatesOptions extends UpdateCheckCommonOptions {
   /** Pre-resolved provenance info override for deterministic tests. */
   readonly provenance?: InstallProvenanceInfo;
   readonly entryPath?: string;
+  readonly execPath?: string;
   readonly extensionMode?: number;
   readonly vscodeCanInstallExtension?: boolean;
   readonly accessSync?: (targetPath: string, mode?: number) => void;
@@ -498,24 +504,62 @@ function normalizePosixSlashes(rawPath: string): string {
   return rawPath.replace(/\\/gu, "/");
 }
 
+const HARNESS_REFRESH_TIMEOUT_MS = 30_000 as const;
+
+function resolvePrefixBinDir(pkgDir: string | null): string | null {
+  if (pkgDir === null) {
+    return null;
+  }
+  const nodeModulesDir = path.dirname(pkgDir);
+  const parent = path.dirname(nodeModulesDir);
+  if (path.basename(parent).toLowerCase() === "lib") {
+    return path.join(path.dirname(parent), "bin");
+  }
+  return parent;
+}
+
 function defaultWhichNpm(
   env: NodeJS.ProcessEnv = process.env,
   accessSyncFn: (targetPath: string, mode?: number) => void = fs.accessSync,
   existsSyncFn: (targetPath: string) => boolean = fs.existsSync,
+  options: { readonly execPath?: string; readonly pkgDir?: string | null } = {},
 ): string | null {
-  const pathEnv = env["PATH"] ?? env["Path"] ?? "";
-  if (pathEnv.trim().length === 0) {
-    return null;
-  }
   const candidates = process.platform === "win32" ? ["npm.cmd", "npm.exe", "npm"] : ["npm"];
   const accessMode = process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK;
-  for (const dir of pathEnv.split(path.delimiter)) {
-    const trimmed = dir.trim();
-    if (trimmed.length === 0) {
-      continue;
+  const searchDirs: string[] = [];
+  const seenDirs = new Set<string>();
+  const addSearchDir = (dir: string | null | undefined): void => {
+    if (typeof dir !== "string") {
+      return;
     }
+    const trimmed = dir.trim();
+    if (trimmed.length === 0 || seenDirs.has(trimmed)) {
+      return;
+    }
+    seenDirs.add(trimmed);
+    searchDirs.push(trimmed);
+  };
+
+  // Prefer the npm sibling to the global install prefix and the active Node binary so GUI hosts
+  // (e.g. Antigravity on macOS with minimal `/usr/bin:/bin` PATH) and nvm/fnm/volta users find the
+  // matching `npm` rather than failing or upgrading a different Node installation.
+  addSearchDir(resolvePrefixBinDir(options.pkgDir ?? null));
+  const execPath =
+    typeof options.execPath === "string" && options.execPath.trim().length > 0
+      ? options.execPath.trim()
+      : process.execPath;
+  if (execPath.length > 0) {
+    addSearchDir(path.dirname(execPath));
+  }
+
+  const pathEnv = env["PATH"] ?? env["Path"] ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    addSearchDir(dir);
+  }
+
+  for (const dir of searchDirs) {
     for (const candidate of candidates) {
-      const fullPath = path.join(trimmed, candidate);
+      const fullPath = path.join(dir, candidate);
       try {
         if (!existsSyncFn(fullPath)) {
           continue;
@@ -523,11 +567,282 @@ function defaultWhichNpm(
         accessSyncFn(fullPath, accessMode);
         return fullPath;
       } catch {
-        // Keep scanning PATH entries.
+        // Keep scanning candidate directories.
       }
     }
   }
   return null;
+}
+
+/**
+ * Ensures the child environment prepends the active `npm` and `node` bin directories onto `PATH`
+ * so `#!/usr/bin/env node` inside `npm` resolves the matching Node binary even under minimal GUI
+ * app environments (e.g. macOS Antigravity spawning MCP servers with `/usr/bin:/bin:/usr/sbin:/sbin`).
+ */
+export function buildExecEnvWithNodePath(
+  baseEnv: NodeJS.ProcessEnv | undefined,
+  npmBin: string,
+  execPath: string = process.execPath,
+): NodeJS.ProcessEnv {
+  const sourceEnv: NodeJS.ProcessEnv = baseEnv ?? process.env;
+  const pathKey =
+    "PATH" in sourceEnv
+      ? "PATH"
+      : "Path" in sourceEnv
+        ? "Path"
+        : "PATH";
+  const existing = (sourceEnv[pathKey] ?? "")
+    .split(path.delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const prioritized = [
+    path.dirname(npmBin),
+    ...(execPath.trim().length > 0 ? [path.dirname(execPath.trim())] : []),
+  ].filter((entry) => entry.length > 0);
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of [...prioritized, ...existing]) {
+    if (!seen.has(dir)) {
+      seen.add(dir);
+      merged.push(dir);
+    }
+  }
+  return {
+    ...sourceEnv,
+    [pathKey]: merged.join(path.delimiter),
+  };
+}
+
+function readEnvDirPath(env: NodeJS.ProcessEnv, key: string): string | null {
+  const raw = env[key];
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return null;
+  }
+  return path.resolve(raw.trim());
+}
+
+function resolveVsCodeUserConfigDir(
+  userHomeDir: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === "darwin") {
+    return path.join(userHomeDir, "Library", "Application Support", "Code", "User");
+  }
+  if (platform === "win32") {
+    const appData = readEnvDirPath(env, "APPDATA") ?? path.join(userHomeDir, "AppData", "Roaming");
+    return path.join(appData, "Code", "User");
+  }
+  return path.join(userHomeDir, ".config", "Code", "User");
+}
+
+function mcpConfigHasWikiwizServer(
+  mcpConfigPath: string,
+  readFileSyncFn: (targetPath: string, encoding: BufferEncoding) => string,
+): boolean {
+  try {
+    const raw = readFileSyncFn(mcpConfigPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return false;
+    }
+    const servers = (parsed as Readonly<Record<string, unknown>>)["mcpServers"];
+    if (typeof servers !== "object" || servers === null || Array.isArray(servers)) {
+      return false;
+    }
+    const serversRecord = servers as Readonly<Record<string, unknown>>;
+    for (const [key, entry] of Object.entries(serversRecord)) {
+      if (
+        key.toLowerCase() === "wikiwiz" &&
+        typeof entry === "object" &&
+        entry !== null &&
+        !Array.isArray(entry)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function resolveClaudeDesktopConfigDir(
+  userHomeDir: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string {
+  const override = readEnvDirPath(env, "CLAUDE_DESKTOP_CONFIG_DIR");
+  if (override !== null) {
+    return override;
+  }
+  if (platform === "darwin") {
+    return path.join(userHomeDir, "Library", "Application Support", "Claude");
+  }
+  if (platform === "win32") {
+    const appData =
+      readEnvDirPath(env, "APPDATA") ?? path.join(userHomeDir, "AppData", "Roaming");
+    return path.join(appData, "Claude");
+  }
+  return path.join(userHomeDir, ".config", "Claude");
+}
+
+function mcpConfigPointsToLocalSourceCheckout(
+  mcpConfigPath: string,
+  readFileSyncFn: (targetPath: string, encoding: BufferEncoding) => string,
+): boolean {
+  try {
+    const raw = readFileSyncFn(mcpConfigPath, "utf8");
+    const normalized = normalizePosixSlashes(raw);
+    return (
+      normalized.includes("/packages/cli/dist/") &&
+      !normalized.includes("/node_modules/wikiwiz/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detects which external harnesses currently have a WikiWiz integration installed (read-only,
+ * offline) so `applySelfUpdate` can refresh their `plugin.json`, skills, hooks, and Sweeper agent
+ * using the newly-installed CLI binary (`D016` §2).
+ *
+ * Skips any harness whose MCP config explicitly points to a local source checkout so global npm
+ * updates never overwrite a developer's local checkout wiring.
+ */
+export function detectInstalledHarnessTargets(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly existsSync?: (targetPath: string) => boolean;
+  readonly readFileSync?: (targetPath: string, encoding: BufferEncoding) => string;
+} = {}): readonly string[] {
+  const existsSyncFn = options.existsSync ?? fs.existsSync;
+  const readFileSyncFn = options.readFileSync ?? fs.readFileSync;
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+
+  const homeFromEnv =
+    (typeof env["HOME"] === "string" && env["HOME"].trim().length > 0 ? env["HOME"].trim() : null) ??
+    (typeof env["USERPROFILE"] === "string" && env["USERPROFILE"].trim().length > 0
+      ? env["USERPROFILE"].trim()
+      : null);
+  // If a caller supplied an explicit isolated `env` (e.g. `{}` in offline tests) with no HOME,
+  // never probe the host user's real home directory.
+  const userHomeDir = homeFromEnv ?? (options.env === undefined ? os.homedir() : null);
+  if (userHomeDir === null || userHomeDir.trim().length === 0) {
+    return [];
+  }
+
+  const antigravityConfigRoot =
+    readEnvDirPath(env, "ANTIGRAVITY_CONFIG_DIR") ?? path.join(userHomeDir, ".gemini", "config");
+  const antigravityPluginDir = path.join(antigravityConfigRoot, "plugins", "wikiwiz");
+  const cursorConfigRoot =
+    readEnvDirPath(env, "CURSOR_CONFIG_DIR") ?? path.join(userHomeDir, ".cursor");
+  const codexConfigRoot = readEnvDirPath(env, "CODEX_HOME") ?? path.join(userHomeDir, ".codex");
+  const copilotConfigRoot =
+    readEnvDirPath(env, "COPILOT_HOME") ?? path.join(userHomeDir, ".copilot");
+  const vscodeUserDir = resolveVsCodeUserConfigDir(userHomeDir, env, platform);
+  const claudeDesktopConfigPath = path.join(
+    resolveClaudeDesktopConfigDir(userHomeDir, env, platform),
+    "claude_desktop_config.json",
+  );
+  const clineMcpPath =
+    readEnvDirPath(env, "CLINE_MCP_SETTINGS_PATH") ??
+    path.join(userHomeDir, ".cline", "data", "settings", "cline_mcp_settings.json");
+
+  const checks: ReadonlyArray<{
+    readonly harness: string;
+    readonly sentinels: readonly string[];
+    readonly mcpConfigPath: string;
+    readonly requireMcpWikiwizEntry?: boolean;
+  }> = [
+    {
+      harness: "antigravity",
+      sentinels: [
+        path.join(antigravityPluginDir, "mcp_config.json"),
+        path.join(antigravityPluginDir, "plugin.json"),
+      ],
+      mcpConfigPath: path.join(antigravityPluginDir, "mcp_config.json"),
+    },
+    {
+      harness: "claude-code",
+      sentinels: [path.join(userHomeDir, ".claude", "skills", "wikiwiz", "SKILL.md")],
+      mcpConfigPath: path.join(userHomeDir, ".claude.json"),
+    },
+    {
+      harness: "claude-desktop",
+      sentinels: [claudeDesktopConfigPath],
+      mcpConfigPath: claudeDesktopConfigPath,
+      requireMcpWikiwizEntry: true,
+    },
+    {
+      harness: "cursor",
+      sentinels: [path.join(cursorConfigRoot, "skills", "wikiwiz", "SKILL.md")],
+      mcpConfigPath: path.join(cursorConfigRoot, "mcp.json"),
+    },
+    {
+      harness: "codex",
+      sentinels: [path.join(codexConfigRoot, "skills", "wikiwiz", "SKILL.md")],
+      mcpConfigPath: path.join(codexConfigRoot, "config.toml"),
+    },
+    {
+      harness: "grok-build",
+      sentinels: [path.join(userHomeDir, ".grok", "skills", "wikiwiz", "SKILL.md")],
+      mcpConfigPath: path.join(userHomeDir, ".grok", "config.toml"),
+    },
+    {
+      harness: "vscode",
+      sentinels: [
+        path.join(copilotConfigRoot, "skills", "wikiwiz", "SKILL.md"),
+        path.join(copilotConfigRoot, "hooks", "wikiwiz.json"),
+      ],
+      mcpConfigPath: path.join(vscodeUserDir, "mcp.json"),
+    },
+    {
+      harness: "kiro",
+      sentinels: [
+        path.join(userHomeDir, ".kiro", "steering", "wikiwiz.md"),
+        path.join(userHomeDir, ".kiro", "hooks", "wikiwiz.json"),
+      ],
+      mcpConfigPath: path.join(userHomeDir, ".kiro", "settings", "mcp.json"),
+    },
+    {
+      harness: "windsurf",
+      sentinels: [path.join(userHomeDir, ".codeium", "windsurf", "skills", "wikiwiz", "SKILL.md")],
+      mcpConfigPath: path.join(userHomeDir, ".codeium", "windsurf", "mcp_config.json"),
+    },
+    {
+      harness: "cline",
+      sentinels: [path.join(userHomeDir, ".cline", "rules", "wikiwiz.md")],
+      mcpConfigPath: clineMcpPath,
+    },
+  ];
+
+  const installed: string[] = [];
+  for (const check of checks) {
+    const present = check.sentinels.some((sentinel) => {
+      try {
+        return existsSyncFn(sentinel);
+      } catch {
+        return false;
+      }
+    });
+    if (!present) {
+      continue;
+    }
+    if (
+      check.requireMcpWikiwizEntry === true &&
+      !mcpConfigHasWikiwizServer(check.mcpConfigPath, readFileSyncFn)
+    ) {
+      continue;
+    }
+    if (mcpConfigPointsToLocalSourceCheckout(check.mcpConfigPath, readFileSyncFn)) {
+      continue;
+    }
+    installed.push(check.harness);
+  }
+  return installed;
 }
 
 function findNodeModulesWikiWizDir(normalizedPath: string): string | null {
@@ -649,15 +964,6 @@ export function detectInstallProvenance(
     };
   }
 
-  if (hasSourceCheckoutAncestor(resolvedRealPath, existsSyncFn)) {
-    return {
-      installProvenance: "source-checkout",
-      canSelfUpdate: false,
-      selfUpdateUnsupportedReason: "Installed from local source.",
-      manualUpgradeCommand: null,
-    };
-  }
-
   const isPnpmGlobal =
     realPosix.includes("/pnpm/global/") ||
     realPosix.includes("/.pnpm-store/") ||
@@ -677,7 +983,36 @@ export function detectInstallProvenance(
     };
   }
 
-  const pkgDir = findNodeModulesWikiWizDir(realPosix) ?? findNodeModulesWikiWizDir(rawPosix);
+  // Classify resolved `node_modules/wikiwiz` packages BEFORE walking ancestors for `.git`.
+  // Version managers like `nvm` (`~/.nvm/.git`) and `asdf` (`~/.asdf/.git`) are Git clones
+  // themselves; walking above `node_modules` would falsely mark every global install under `nvm`
+  // as a local source checkout. Symlinked dev checkouts (`npm link`) resolve OUTSIDE
+  // `node_modules/wikiwiz`, so `realPkgDir` is `null` and they still hit `hasSourceCheckoutAncestor`.
+  const realPkgDir = findNodeModulesWikiWizDir(realPosix);
+  const isSourceCheckout =
+    realPkgDir !== null
+      ? (() => {
+          try {
+            return (
+              existsSyncFn(path.join(realPkgDir, ".git")) ||
+              (existsSyncFn(path.join(realPkgDir, "pnpm-workspace.yaml")) &&
+                existsSyncFn(path.join(realPkgDir, "packages", "cli", "package.json")))
+            );
+          } catch {
+            return false;
+          }
+        })()
+      : hasSourceCheckoutAncestor(resolvedRealPath, existsSyncFn);
+  if (isSourceCheckout) {
+    return {
+      installProvenance: "source-checkout",
+      canSelfUpdate: false,
+      selfUpdateUnsupportedReason: "Installed from local source.",
+      manualUpgradeCommand: null,
+    };
+  }
+
+  const pkgDir = realPkgDir ?? findNodeModulesWikiWizDir(rawPosix);
   if (pkgDir !== null) {
     let writable = false;
     try {
@@ -690,7 +1025,10 @@ export function detectInstallProvenance(
     const npmBin =
       options.whichNpm !== undefined
         ? options.whichNpm()
-        : defaultWhichNpm(options.env, accessSyncFn, existsSyncFn);
+        : defaultWhichNpm(options.env, accessSyncFn, existsSyncFn, {
+            ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
+            pkgDir,
+          });
     if (writable && npmBin !== null && npmBin.trim().length > 0) {
       return {
         installProvenance: "npm-global",
@@ -853,6 +1191,7 @@ export async function applySelfUpdate(
     detectInstallProvenance({
       hostChannel,
       ...(options.entryPath !== undefined ? { entryPath: options.entryPath } : {}),
+      ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
       ...(options.extensionMode !== undefined ? { extensionMode: options.extensionMode } : {}),
       ...(options.vscodeCanInstallExtension !== undefined
         ? { vscodeCanInstallExtension: options.vscodeCanInstallExtension }
@@ -882,10 +1221,35 @@ export async function applySelfUpdate(
 
   const accessSyncFn = options.accessSync ?? fs.accessSync;
   const existsSyncFn = options.existsSync ?? fs.existsSync;
+  const realpathSyncFn = options.realpathSync ?? fs.realpathSync;
+  const rawEntry =
+    typeof options.entryPath === "string" && options.entryPath.trim().length > 0
+      ? options.entryPath.trim()
+      : typeof process.argv[1] === "string" && process.argv[1].trim().length > 0
+        ? process.argv[1].trim()
+        : "";
+  let resolvedEntry = rawEntry;
+  if (rawEntry.length > 0) {
+    try {
+      resolvedEntry = realpathSyncFn(rawEntry);
+    } catch {
+      resolvedEntry = rawEntry;
+    }
+  }
+  const pkgDir =
+    findNodeModulesWikiWizDir(normalizePosixSlashes(resolvedEntry)) ??
+    findNodeModulesWikiWizDir(normalizePosixSlashes(rawEntry));
+  const execPath =
+    typeof options.execPath === "string" && options.execPath.trim().length > 0
+      ? options.execPath.trim()
+      : process.execPath;
   const npmBin =
     options.whichNpm !== undefined
       ? options.whichNpm()
-      : defaultWhichNpm(options.env, accessSyncFn, existsSyncFn);
+      : defaultWhichNpm(options.env, accessSyncFn, existsSyncFn, {
+          execPath,
+          pkgDir,
+        });
   if (npmBin === null || npmBin.trim().length === 0) {
     return {
       applied: false,
@@ -900,6 +1264,7 @@ export async function applySelfUpdate(
     };
   }
 
+  const execEnv = buildExecEnvWithNodePath(options.env, npmBin, execPath);
   const execFileImpl = options.execFileImpl ?? defaultExecFile;
   try {
     await execFileImpl(
@@ -907,7 +1272,7 @@ export async function applySelfUpdate(
       ["install", "-g", "wikiwiz@latest", "--no-audit", "--no-fund"],
       {
         timeout: UPDATE_APPLY_RPC_TIMEOUT_MS,
-        ...(options.env !== undefined ? { env: options.env } : {}),
+        env: execEnv,
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
       },
     );
@@ -947,6 +1312,48 @@ export async function applySelfUpdate(
       refreshedHarnesses = await options.refreshInstalledHarnesses(installedVersion);
     } catch {
       refreshedHarnesses = [];
+    }
+  } else {
+    const installedTargets = detectInstalledHarnessTargets({
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      existsSync: existsSyncFn,
+      ...(options.readFileSync !== undefined ? { readFileSync: options.readFileSync } : {}),
+    });
+    if (installedTargets.length > 0) {
+      const cliCandidates = [
+        ...(pkgDir !== null ? [path.join(pkgDir, "dist", "index.js")] : []),
+        ...(resolvedEntry.length > 0 ? [resolvedEntry] : []),
+      ];
+      const updatedCliEntry =
+        cliCandidates.find((candidate) => {
+          try {
+            return existsSyncFn(candidate);
+          } catch {
+            return false;
+          }
+        }) ?? null;
+      if (updatedCliEntry !== null && execPath.length > 0) {
+        const refreshEnv: NodeJS.ProcessEnv =
+          typeof options.homeDir === "string" &&
+          options.homeDir.trim().length > 0 &&
+          !(typeof execEnv["WIKIWIZ_HOME"] === "string" && execEnv["WIKIWIZ_HOME"].trim().length > 0)
+            ? { ...execEnv, WIKIWIZ_HOME: path.resolve(options.homeDir.trim()) }
+            : execEnv;
+        const refreshed: string[] = [];
+        for (const harness of installedTargets) {
+          try {
+            await execFileImpl(execPath, [updatedCliEntry, "install", harness, "--json"], {
+              timeout: HARNESS_REFRESH_TIMEOUT_MS,
+              env: refreshEnv,
+              ...(options.signal !== undefined ? { signal: options.signal } : {}),
+            });
+            refreshed.push(harness);
+          } catch {
+            // Best-effort per harness: never fail an already-applied package upgrade.
+          }
+        }
+        refreshedHarnesses = refreshed;
+      }
     }
   }
 
@@ -998,6 +1405,7 @@ export async function checkForUpdates(
     detectInstallProvenance({
       hostChannel,
       ...(options.entryPath !== undefined ? { entryPath: options.entryPath } : {}),
+      ...(options.execPath !== undefined ? { execPath: options.execPath } : {}),
       ...(options.extensionMode !== undefined ? { extensionMode: options.extensionMode } : {}),
       ...(options.vscodeCanInstallExtension !== undefined
         ? { vscodeCanInstallExtension: options.vscodeCanInstallExtension }
@@ -1014,7 +1422,7 @@ export async function checkForUpdates(
     updateCheckEnabled: true,
     optOutEnvVar: null as string | null,
     upgradeHint: guidance.upgradeHint,
-    upgradeCommand: guidance.upgradeCommand,
+    upgradeCommand: provenance.manualUpgradeCommand ?? guidance.upgradeCommand,
     releaseUrl,
     releaseNotesUrl: releaseUrl,
     installProvenance: provenance.installProvenance,

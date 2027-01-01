@@ -7,12 +7,17 @@
  * - Groups overlapping pending drafts targeting the same document (`groupKey` / `targetNodeId`).
  */
 
-import { useState, type JSX } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 import type {
   InboxProposalItem,
   NodeTitleIndex,
   WikiWebNavigationActions,
 } from "../../contracts.js";
+import {
+  copyTextToClipboard,
+  type HostCopyTextFn,
+} from "../../design-system/clipboard.js";
+import { RichMarkdownArticle } from "../../design-system/index.js";
 import {
   groupInboxProposalItems,
   parseFrontmatter,
@@ -36,10 +41,37 @@ import {
   ProposalComparison,
   ProposalReasonPillBadge,
 } from "./readable.js";
-import { RichMarkdownArticle } from "../../design-system/index.js";
 
 /** Default page size requested from `proposals.list` (server clamps to its own ceiling). */
 export const INBOX_LIST_LIMIT = 100;
+
+export type InboxCombineMode = "ai" | "direct-chat" | "manual-prompt";
+
+export type InboxCombineOutcome =
+  | { readonly kind: "ai-combined"; readonly supersededCount: number }
+  | { readonly kind: "chat-started"; readonly draftCount: number; readonly projectName: string }
+  | {
+      readonly kind: "manual-prompt";
+      readonly copyablePrompt: string;
+      readonly draftCount: number;
+      readonly projectName: string;
+    }
+  | { readonly kind: "error"; readonly message: string };
+
+const COMBINE_COPY_RESET_MS = 1800;
+
+function isConflictingPendingItem(entry: InboxProposalItem): boolean {
+  if (entry.proposal.status !== "pending") {
+    return false;
+  }
+  const rs = (entry as { readonly rebaseStatus?: string }).rebaseStatus;
+  return (
+    entry.baseFreshness === "stale-base" ||
+    rs === "conflict" ||
+    rs === "missing-ancestor" ||
+    entry.briefV2?.reasonPill === "team-conflict"
+  );
+}
 
 export interface ProposalQueueCardProps {
   readonly item: InboxProposalItem;
@@ -51,12 +83,21 @@ export interface ProposalQueueCardProps {
   readonly submitting?: boolean;
   /** When `true` (grouped sub-row), hides the repeated document title. */
   readonly grouped?: boolean;
+  /** All pending conflicting items targeting the same document (bundled on combine). */
+  readonly siblingConflictingItems?: readonly InboxProposalItem[];
+  /** Controls mode-aware combine label (`✦ Combine with AI` vs `✦ Combine in chat`). */
+  readonly combineMode?: InboxCombineMode;
+  readonly copyText?: HostCopyTextFn;
+  readonly preferHostCopyFirst?: boolean;
   readonly onSelect: (proposalId: string) => void;
   readonly onApproveDirectly?: (item: InboxProposalItem) => void;
   readonly onQuickDismiss?: (item: InboxProposalItem) => void;
   readonly onKeepBoth?: (item: InboxProposalItem) => void;
   readonly onEditCombine?: (item: InboxProposalItem) => void;
-  readonly onDraftCombined?: (item: InboxProposalItem) => void;
+  readonly onDraftCombined?: (
+    item: InboxProposalItem,
+    siblingConflictingItems?: readonly InboxProposalItem[],
+  ) => void | InboxCombineOutcome | Promise<void | InboxCombineOutcome>;
 }
 
 function openProposalInDoc(
@@ -82,6 +123,10 @@ export function ProposalQueueCard({
   navigation,
   submitting = false,
   grouped = false,
+  siblingConflictingItems,
+  combineMode = "manual-prompt",
+  copyText,
+  preferHostCopyFirst = false,
   onSelect,
   onApproveDirectly,
   onQuickDismiss,
@@ -92,6 +137,90 @@ export function ProposalQueueCard({
   const [previewOpen, setPreviewOpen] = useState<boolean>(false);
   const [keepBothPreviewOpen, setKeepBothPreviewOpen] = useState<boolean>(false);
   const [readySectionsOpen, setReadySectionsOpen] = useState<boolean>(false);
+  const [combining, setCombining] = useState<boolean>(false);
+  const [combineOutcome, setCombineOutcome] = useState<InboxCombineOutcome | null>(null);
+  const [combinePromptOpen, setCombinePromptOpen] = useState<boolean>(false);
+  const [combineCopied, setCombineCopied] = useState<boolean>(false);
+  const combinePreRef = useRef<HTMLPreElement | null>(null);
+  const combineCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (combineCopyTimerRef.current !== null) {
+        clearTimeout(combineCopyTimerRef.current);
+        combineCopyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCombineClick = (): void => {
+    if (!onDraftCombined || combining) {
+      return;
+    }
+    setCombining(true);
+    setCombineOutcome(null);
+    setCombinePromptOpen(false);
+    setCombineCopied(false);
+    void (async () => {
+      try {
+        const result = await Promise.resolve(onDraftCombined(item, siblingConflictingItems));
+        if (!mountedRef.current) {
+          return;
+        }
+        if (result !== undefined && result !== null) {
+          if (result.kind === "ai-combined") {
+            setCombineOutcome(null);
+          } else {
+            setCombineOutcome(result);
+          }
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setCombineOutcome({
+            kind: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        if (mountedRef.current) {
+          setCombining(false);
+        }
+      }
+    })();
+  };
+
+  const handleCopyCombinePrompt = (): void => {
+    if (combineOutcome?.kind !== "manual-prompt") {
+      return;
+    }
+    void copyTextToClipboard(combineOutcome.copyablePrompt, {
+      hostCopyText: copyText,
+      preferHostFirst: preferHostCopyFirst,
+      fallbackSelectElement: combinePreRef.current,
+    }).then((copied) => {
+      if (!mountedRef.current || !copied) {
+        return;
+      }
+      setCombineCopied(true);
+      if (combineCopyTimerRef.current !== null) {
+        clearTimeout(combineCopyTimerRef.current);
+      }
+      combineCopyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) {
+          setCombineCopied(false);
+        }
+      }, COMBINE_COPY_RESET_MS);
+    });
+  };
+
+  const combineButtonLabel = combining
+    ? t("combineRunningLabel")
+    : combineMode === "ai"
+      ? t("combineWithAiAction")
+      : t("combineInChatAction");
 
   const { proposal } = item;
   const actionLabel = formatEditorialActionLabel(
@@ -176,6 +305,7 @@ export function ProposalQueueCard({
       data-inbox-proposal-undone={isUndone ? "true" : undefined}
     >
       <button
+        key="card-main"
         type="button"
         className={grouped ? "ww-inbox-card ww-inbox-card-grouped" : "ww-inbox-card"}
         aria-current={active ? "true" : undefined}
@@ -195,6 +325,22 @@ export function ProposalQueueCard({
             >
               {originDisplay}
             </span>
+            {Array.isArray(proposal.replacesProposalIds) &&
+            proposal.replacesProposalIds.length > 0 ? (
+              <>
+                <span className="ww-inbox-meta-sep" aria-hidden="true">·</span>
+                <span
+                  className="ww-inbox-replaces-meta"
+                  data-inbox-replaces-count={proposal.replacesProposalIds.length}
+                >
+                  {proposal.replacesProposalIds.length === 1
+                    ? t("combineReplacesEarlierOne")
+                    : t("combineReplacesEarlierMany", {
+                        count: proposal.replacesProposalIds.length,
+                      })}
+                </span>
+              </>
+            ) : null}
           </span>
           {proposal.status !== "pending" ? (
             <span className="ww-inbox-card-badges">
@@ -223,6 +369,7 @@ export function ProposalQueueCard({
 
       {isPending && isStale ? (
         <div
+          key="card-stale"
           className="ww-overlap-notice ww-inbox-stale-notice"
           role="note"
           data-inbox-stale-notice="true"
@@ -259,6 +406,7 @@ export function ProposalQueueCard({
 
       {isPending && isStale && keepBothPreviewOpen ? (
         <div
+          key="card-keepboth"
           className="ww-overlap-keepboth-preview"
           data-overlap-keepboth-preview={proposal.proposalId}
         >
@@ -306,6 +454,7 @@ export function ProposalQueueCard({
 
       {isPending ? (
         <div
+          key="card-actions"
           className={
             isStale ? "ww-inbox-card-actions ww-overlap-actions" : "ww-inbox-card-actions"
           }
@@ -346,10 +495,11 @@ export function ProposalQueueCard({
                     className="ww-btn ww-inbox-card-btn"
                     data-action="draft-combined-conflict"
                     data-proposal-id={proposal.proposalId}
-                    disabled={submitting}
-                    onClick={() => onDraftCombined(item)}
+                    data-combine-mode={combineMode}
+                    disabled={submitting || combining}
+                    onClick={handleCombineClick}
                   >
-                    {t("teamConflictDraftCombined")}
+                    {combineButtonLabel}
                   </button>
                 ) : null}
                 {navigation && !onEditCombine ? (
@@ -436,10 +586,11 @@ export function ProposalQueueCard({
                   className="ww-btn ww-inbox-card-btn"
                   data-action="draft-combined-conflict"
                   data-proposal-id={proposal.proposalId}
-                  disabled={submitting}
-                  onClick={() => onDraftCombined(item)}
+                  data-combine-mode={combineMode}
+                  disabled={submitting || combining}
+                  onClick={handleCombineClick}
                 >
-                  {t("teamConflictDraftCombined")}
+                  {combineButtonLabel}
                 </button>
               ) : null}
 
@@ -460,8 +611,122 @@ export function ProposalQueueCard({
         </div>
       ) : null}
 
+      {combineOutcome?.kind === "manual-prompt" ? (
+        <div
+          key="card-combine-manual"
+          className="ww-inbox-combine-tray"
+          role="region"
+          data-inbox-combine-tray={proposal.proposalId}
+        >
+          <div className="ww-inbox-combine-row">
+            <div className="ww-inbox-combine-copy-group">
+              <p className="ww-inbox-combine-title">
+                {combineOutcome.draftCount > 1
+                  ? t("combineTrayTitleMany", { count: combineOutcome.draftCount })
+                  : t("combineTrayTitleOne")}
+              </p>
+              <p className="ww-inbox-combine-body">
+                {t("combineTrayBody", { project: combineOutcome.projectName })}
+              </p>
+            </div>
+            <div className="ww-inbox-combine-actions">
+              <button
+                type="button"
+                className="ww-btn ww-btn-primary ww-inbox-card-btn"
+                data-action="copy-combine-prompt"
+                data-proposal-id={proposal.proposalId}
+                onClick={handleCopyCombinePrompt}
+              >
+                {combineCopied ? t("combineCopiedAction") : t("combineCopyPromptAction")}
+              </button>
+              <button
+                type="button"
+                className="ww-btn ww-inbox-card-btn"
+                data-action="toggle-combine-prompt"
+                aria-expanded={combinePromptOpen ? "true" : "false"}
+                onClick={() => setCombinePromptOpen((open) => !open)}
+              >
+                {combinePromptOpen
+                  ? t("combineHidePromptAction")
+                  : t("combineViewPromptAction")}
+              </button>
+              <button
+                type="button"
+                className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+                data-action="dismiss-combine-tray"
+                aria-label={t("combineDismissTrayAria")}
+                onClick={() => {
+                  setCombineOutcome(null);
+                  setCombinePromptOpen(false);
+                  setCombineCopied(false);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          {combinePromptOpen ? (
+            <pre
+              ref={combinePreRef}
+              className="ww-inbox-combine-pre"
+              data-inbox-combine-prompt={proposal.proposalId}
+            >
+              {combineOutcome.copyablePrompt}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
+
+      {combineOutcome?.kind === "chat-started" ? (
+        <div
+          key="card-combine-chat"
+          className="ww-inbox-combine-status"
+          role="status"
+          data-inbox-combine-status="chat-started"
+        >
+          <span>
+            {combineOutcome.draftCount > 1
+              ? t("combineChatStartedMany", {
+                  count: combineOutcome.draftCount,
+                  project: combineOutcome.projectName,
+                })
+              : t("combineChatStartedOne", { project: combineOutcome.projectName })}
+          </span>
+          <button
+            type="button"
+            className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+            data-action="dismiss-combine-status"
+            aria-label={t("combineDismissTrayAria")}
+            onClick={() => setCombineOutcome(null)}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
+      {combineOutcome?.kind === "error" ? (
+        <div
+          key="card-combine-error"
+          className="ww-inbox-combine-status"
+          role="alert"
+          data-inbox-combine-status="error"
+        >
+          <span>{combineOutcome.message}</span>
+          <button
+            type="button"
+            className="ww-btn ww-btn-ghost ww-inbox-card-btn"
+            data-action="dismiss-combine-status"
+            aria-label={t("combineDismissTrayAria")}
+            onClick={() => setCombineOutcome(null)}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
       {previewOpen ? (
         <div
+          key="card-diff-preview"
           className="ww-inbox-card-diff-preview"
           data-inbox-card-diff-preview={proposal.proposalId}
         >
@@ -495,13 +760,21 @@ export interface ProposalQueueProps {
   readonly t: InboxTranslateFn;
   readonly navigation?: WikiWebNavigationActions;
   readonly submitting?: boolean;
+  /** Per-proposal in-flight set so acting on one card never dims unrelated cards. */
+  readonly submittingProposalIds?: ReadonlySet<string>;
   readonly onSelect: (proposalId: string) => void;
   readonly onApproveDirectly?: (item: InboxProposalItem) => void;
   readonly onApproveGroupAll?: (group: InboxProposalGroup) => void;
   readonly onQuickDismiss?: (item: InboxProposalItem) => void;
   readonly onKeepBoth?: (item: InboxProposalItem) => void;
   readonly onEditCombine?: (item: InboxProposalItem) => void;
-  readonly onDraftCombined?: (item: InboxProposalItem) => void;
+  readonly onDraftCombined?: (
+    item: InboxProposalItem,
+    siblingConflictingItems?: readonly InboxProposalItem[],
+  ) => void | InboxCombineOutcome | Promise<void | InboxCombineOutcome>;
+  readonly combineMode?: InboxCombineMode;
+  readonly copyText?: HostCopyTextFn;
+  readonly preferHostCopyFirst?: boolean;
   readonly onOpenGroupInDoc?: (group: InboxProposalGroup) => void;
 }
 
@@ -516,6 +789,7 @@ export function ProposalQueue({
   t,
   navigation,
   submitting = false,
+  submittingProposalIds,
   onSelect,
   onApproveDirectly,
   onApproveGroupAll,
@@ -523,6 +797,9 @@ export function ProposalQueue({
   onKeepBoth,
   onEditCombine,
   onDraftCombined,
+  combineMode = "manual-prompt",
+  copyText,
+  preferHostCopyFirst = false,
   onOpenGroupInDoc,
 }: ProposalQueueProps): JSX.Element {
   if (error !== null) {
@@ -553,10 +830,12 @@ export function ProposalQueue({
 
   return (
     <>
-      <ul className="ww-inbox-cards" data-inbox-queue="true">
+      <ul key="inbox-cards" className="ww-inbox-cards" data-inbox-queue="true">
         {groups.map((group) => {
           if (group.items.length === 1) {
             const single = group.items[0]!;
+            const cardSubmitting =
+              submitting || Boolean(submittingProposalIds?.has(single.proposal.proposalId));
             return (
               <ProposalQueueCard
                 key={single.proposal.proposalId}
@@ -566,7 +845,10 @@ export function ProposalQueue({
                 locale={locale}
                 t={t}
                 {...(navigation !== undefined ? { navigation } : {})}
-                submitting={submitting}
+                submitting={cardSubmitting}
+                combineMode={combineMode}
+                {...(copyText !== undefined ? { copyText } : {})}
+                {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
                 onSelect={onSelect}
                 {...(onApproveDirectly !== undefined ? { onApproveDirectly } : {})}
                 {...(onQuickDismiss !== undefined ? { onQuickDismiss } : {})}
@@ -590,6 +872,9 @@ export function ProposalQueue({
               rs !== "missing-ancestor"
             );
           });
+          const groupSubmitting =
+            submitting ||
+            group.items.some((entry) => Boolean(submittingProposalIds?.has(entry.proposal.proposalId)));
 
           return (
             <li
@@ -614,7 +899,7 @@ export function ProposalQueue({
                       className="ww-btn ww-btn-primary ww-inbox-card-btn"
                       data-action="approve-group-all"
                       data-group-target={group.targetNodeId}
-                      disabled={submitting}
+                      disabled={groupSubmitting}
                       onClick={() => onApproveGroupAll(group)}
                     >
                       {t("actionApproveAll", { count: group.items.length })}
@@ -640,32 +925,45 @@ export function ProposalQueue({
                 </div>
               </div>
               <div className="ww-inbox-group-rows">
-                {group.items.map((item) => (
-                  <ProposalQueueCard
-                    key={item.proposal.proposalId}
-                    item={item}
-                    active={item.proposal.proposalId === activeProposalId}
-                    {...(catalogIndex !== undefined ? { catalogIndex } : {})}
-                    locale={locale}
-                    t={t}
-                    {...(navigation !== undefined ? { navigation } : {})}
-                    submitting={submitting}
-                    grouped={true}
-                    onSelect={onSelect}
-                    {...(onApproveDirectly !== undefined ? { onApproveDirectly } : {})}
-                    {...(onQuickDismiss !== undefined ? { onQuickDismiss } : {})}
-                    {...(onKeepBoth !== undefined ? { onKeepBoth } : {})}
-                    {...(onEditCombine !== undefined ? { onEditCombine } : {})}
-                    {...(onDraftCombined !== undefined ? { onDraftCombined } : {})}
-                  />
-                ))}
+                {(() => {
+                  const groupConflicting = group.items.filter(isConflictingPendingItem);
+                  return group.items.map((item) => {
+                    const rowSubmitting =
+                      submitting || Boolean(submittingProposalIds?.has(item.proposal.proposalId));
+                    return (
+                      <ProposalQueueCard
+                        key={item.proposal.proposalId}
+                        item={item}
+                        active={item.proposal.proposalId === activeProposalId}
+                        {...(catalogIndex !== undefined ? { catalogIndex } : {})}
+                        locale={locale}
+                        t={t}
+                        {...(navigation !== undefined ? { navigation } : {})}
+                        submitting={rowSubmitting}
+                        grouped={true}
+                        siblingConflictingItems={
+                          groupConflicting.length > 0 ? groupConflicting : [item]
+                        }
+                        combineMode={combineMode}
+                        {...(copyText !== undefined ? { copyText } : {})}
+                        {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
+                        onSelect={onSelect}
+                        {...(onApproveDirectly !== undefined ? { onApproveDirectly } : {})}
+                        {...(onQuickDismiss !== undefined ? { onQuickDismiss } : {})}
+                        {...(onKeepBoth !== undefined ? { onKeepBoth } : {})}
+                        {...(onEditCombine !== undefined ? { onEditCombine } : {})}
+                        {...(onDraftCombined !== undefined ? { onDraftCombined } : {})}
+                      />
+                    );
+                  });
+                })()}
               </div>
             </li>
           );
         })}
       </ul>
       {items.length >= INBOX_LIST_LIMIT ? (
-        <p className="ww-inbox-hint" data-inbox-queue-limited="true" aria-live="polite">
+        <p key="inbox-queue-limited" className="ww-inbox-hint" data-inbox-queue-limited="true" aria-live="polite">
           {t("queueLimitedHint", { count: INBOX_LIST_LIMIT })}
         </p>
       ) : null}

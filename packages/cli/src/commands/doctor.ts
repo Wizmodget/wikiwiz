@@ -55,6 +55,7 @@ import {
   readWorkspaceManifestIdentity,
   readWorkspaceRegistry,
   resolveCanonicalWorkspaceRoot,
+  resolveWikiWizHomeDir,
   resolveWorkspaceRegistryPath,
   DEFAULT_WIKIWIZ_HOME_DIRNAME,
 } from "@wikiwiz/runtime";
@@ -79,7 +80,15 @@ import type {
 
 import { parseDoctorArgs } from "../args.js";
 import type { DoctorArgs, DoctorHarnessOption } from "../args.js";
-import { CANONICAL_HOOK_EVENTS, resolveAllHarnessLayouts } from "../harness-targets.js";
+import {
+  ANTIGRAVITY_MCP_CONFIG_SERVER_KEY,
+  CANONICAL_HOOK_EVENTS,
+  CODEX_WIKIWIZ_MARKETPLACE_NAME,
+  CODEX_WIKIWIZ_PLUGIN_KEY,
+  WIKIWIZ_MCP_CONFIG_SERVER_KEY,
+  resolveAllHarnessLayouts,
+  resolveCodexPluginPaths,
+} from "../harness-targets.js";
 import { scanStopHookCanonicalDocs } from "../hook-docs.js";
 import type { CanonicalHookEvent, HarnessTargetLayout } from "../harness-targets.js";
 import { jsonDocument } from "../output.js";
@@ -202,7 +211,7 @@ no host binary, no user sidecar mutation).
 
 Options:
   --workspace <dir>     Workspace root to inspect (default: current directory / WIKIWIZ_WORKSPACE)
-  --harness <id|all>    all (default) | dsh | antigravity | claude-code | cursor | codex | grok-build | vscode | windsurf | kiro | cline
+  --harness <id|all>    all (default) | dsh | antigravity | claude-code | claude-desktop | cursor | codex | grok-build | vscode | windsurf | kiro | cline
   --json                Print exactly one DoctorReport JSON document
   -h, --help            Show this help
 
@@ -298,35 +307,136 @@ function hooksMapOf(document: Record<string, unknown>): Record<string, unknown> 
   return isRecord(hooks) ? hooks : {};
 }
 
-/** Reads a Codex `[mcp_servers.wikiwiz]` block out of TOML text (no TOML parser needed). */
-function readCodexMcpBlock(raw: string): {
+/** Reads a `[mcp_servers.WikiWiz]` / legacy `[mcp_servers.wikiwiz]` block out of TOML text (no TOML parser needed). */
+function readTomlMcpBlock(raw: string): {
   readonly present: boolean;
+  readonly header: string | null;
   readonly pinned: boolean;
   readonly command: string | null;
 } {
-  const index = raw.indexOf("[mcp_servers.wikiwiz]");
-  if (index === -1) {
-    return { present: false, pinned: false, command: null };
+  const match = /^\[mcp_servers\.(wikiwiz)\]/imu.exec(raw);
+  if (match === null) {
+    return { present: false, header: null, pinned: false, command: null };
   }
-  const rest = raw.slice(index);
+  const rest = raw.slice(match.index);
   const nextSection = rest.indexOf("\n[", 1);
   const block = nextSection === -1 ? rest : rest.slice(0, nextSection);
   const commandMatch = /^\s*command\s*=\s*"([^"]+)"/mu.exec(block);
   // `"--workspace"` as its own quoted array element, never `--workspace-registry`.
-  return { present: true, pinned: /"--workspace"/u.test(block), command: commandMatch?.[1] ?? null };
+  return {
+    present: true,
+    header: match[0],
+    pinned: /"--workspace"/u.test(block),
+    command: commandMatch?.[1] ?? null,
+  };
 }
 
-function inspectMcpConfig(
-  layout: HarnessTargetLayout,
-): { readonly configured: boolean; readonly pinned: boolean; readonly command: string | null } {
+/** Finds the WikiWiz entry in an `mcpServers` / `servers` map (`"WikiWiz"` or legacy `"wikiwiz"`). */
+function findWikiwizMcpServerEntry(
+  servers: Record<string, unknown>,
+): Record<string, unknown> | null {
+  for (const preferred of [WIKIWIZ_MCP_CONFIG_SERVER_KEY, ANTIGRAVITY_MCP_CONFIG_SERVER_KEY]) {
+    const candidate = servers[preferred];
+    if (isRecord(candidate)) {
+      return candidate;
+    }
+  }
+  for (const [key, value] of Object.entries(servers)) {
+    if (key.toLowerCase() === "wikiwiz" && isRecord(value)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+function hasCodexPluginEnabledInToml(raw: string): boolean {
+  const hasMarketplace = raw.includes(`[marketplaces.${CODEX_WIKIWIZ_MARKETPLACE_NAME}]`);
+  const pluginHeader = `[plugins."${CODEX_WIKIWIZ_PLUGIN_KEY}"]`;
+  const pluginIdx = raw.indexOf(pluginHeader);
+  if (!hasMarketplace || pluginIdx === -1) {
+    return false;
+  }
+  const rest = raw.slice(pluginIdx);
+  const nextSection = rest.indexOf("\n[", 1);
+  const block = nextSection === -1 ? rest : rest.slice(0, nextSection);
+  return /^\s*enabled\s*=\s*true\b/mu.test(block);
+}
+
+function findActiveCodexPluginMcpPath(configRoot: string): string | null {
+  const codexPaths = resolveCodexPluginPaths(configRoot);
+  try {
+    const versionDirs = fs
+      .readdirSync(codexPaths.pluginCacheRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort()
+      .reverse();
+    for (const versionDir of versionDirs) {
+      const candidate = path.join(codexPaths.pluginCacheRoot, versionDir, ".mcp.json");
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Cache directory missing.
+  }
+  return null;
+}
+
+function inspectMcpConfig(layout: HarnessTargetLayout): {
+  readonly configured: boolean;
+  readonly pinned: boolean;
+  readonly command: string | null;
+  readonly codexLegacyShadowing?: boolean;
+  readonly codexLegacyHeadlessOnly?: boolean;
+  readonly codexLegacyHeader?: string;
+} {
   let raw: string;
   try {
     raw = fs.readFileSync(layout.mcpConfigPath, "utf8");
   } catch {
     return { configured: false, pinned: false, command: null };
   }
+  if (layout.codexPluginBundle) {
+    const legacy = readTomlMcpBlock(raw);
+    const pluginEnabled = hasCodexPluginEnabledInToml(raw);
+    const activeMcpPath = pluginEnabled ? findActiveCodexPluginMcpPath(layout.configRoot) : null;
+    if (activeMcpPath !== null) {
+      const document = readJsonFile(activeMcpPath);
+      const servers = document !== null ? document["mcpServers"] : null;
+      const entry = isRecord(servers) ? findWikiwizMcpServerEntry(servers) : null;
+      if (entry !== null) {
+        const args = entry["args"];
+        const pinned = Array.isArray(args) && args.some((arg) => arg === "--workspace");
+        const rawCommand = entry["command"];
+        const command =
+          typeof rawCommand === "string" && rawCommand.trim().length > 0 ? rawCommand.trim() : null;
+        return {
+          configured: true,
+          pinned,
+          command,
+          ...(legacy.present
+            ? {
+                codexLegacyShadowing: true,
+                ...(legacy.header !== null ? { codexLegacyHeader: legacy.header } : {}),
+              }
+            : {}),
+        };
+      }
+    }
+    if (legacy.present) {
+      return {
+        configured: true,
+        pinned: legacy.pinned,
+        command: legacy.command,
+        codexLegacyHeadlessOnly: true,
+        ...(legacy.header !== null ? { codexLegacyHeader: legacy.header } : {}),
+      };
+    }
+    return { configured: false, pinned: false, command: null };
+  }
   if (layout.mcpConfigFormat === "toml") {
-    const block = readCodexMcpBlock(raw);
+    const block = readTomlMcpBlock(raw);
     return { configured: block.present, pinned: block.pinned, command: block.command };
   }
   const document = readJsonFile(layout.mcpConfigPath);
@@ -335,14 +445,15 @@ function inspectMcpConfig(
   }
   const serversKey = layout.mcpConfigFormat === "vscode-servers" ? "servers" : "mcpServers";
   const servers = document[serversKey];
-  if (!isRecord(servers) || !isRecord(servers["wikiwiz"])) {
+  const entry = isRecord(servers) ? findWikiwizMcpServerEntry(servers) : null;
+  if (entry === null) {
     return { configured: false, pinned: false, command: null };
   }
   // Match the exact `--workspace` argument: `--workspace-registry` is the neutral form and must not
   // be mistaken for a pin.
-  const args = servers["wikiwiz"]["args"];
+  const args = entry["args"];
   const pinned = Array.isArray(args) && args.some((arg) => arg === "--workspace");
-  const rawCommand = servers["wikiwiz"]["command"];
+  const rawCommand = entry["command"];
   const command = typeof rawCommand === "string" && rawCommand.trim().length > 0 ? rawCommand.trim() : null;
   return { configured: true, pinned, command };
 }
@@ -422,6 +533,8 @@ function uiSurfaceModeForHarness(harness: string): HarnessCapabilityMode {
     case "dsh":
       return "native-ui";
     case "antigravity":
+    case "codex":
+    case "claude-desktop":
       return "mcp-app-ui";
     case "vscode":
       return "vsix-ui";
@@ -462,9 +575,11 @@ function toCapabilityProfile(input: {
   const autoCaptureMode: HarnessCapabilityMode =
     hostSupportsStop && input.hooks.Stop
       ? "native-hook"
-      : input.skillPresent || input.mcpConfigured
+      : input.skillPresent
         ? "skill-fallback"
-        : "unsupported";
+        : input.mcpConfigured
+          ? "mcp-fallback"
+          : "unsupported";
 
   return {
     harness: input.harness as HarnessCaptureCapabilityProfile["harness"],
@@ -493,15 +608,21 @@ function resolveNativeBackgroundAiPlanes(
     case "vscode":
       return { planeA: "direct", planeB: "direct" };
     case "antigravity":
+    case "codex":
       return { planeA: "host-agent", planeB: "coding-agent-handoff" };
     case "claude-code":
-    case "codex":
       return { planeA: "host-agent", planeB: "rules-only" };
+    case "claude-desktop":
+      return {
+        planeA: isBinaryOnPath("claude", env) ? "host-agent" : "coding-agent-handoff",
+        planeB: "coding-agent-handoff",
+      };
     case "cursor":
       return {
         planeA: isBinaryOnPath("cursor-agent", env) ? "host-agent" : "coding-agent-handoff",
         planeB: "coding-agent-handoff",
       };
+    case "grok-build":
     case "windsurf":
     case "kiro":
     case "cline":
@@ -588,10 +709,17 @@ async function inspectHarness(
   transcriptCounts: Map<string, number>,
   fixes: string[],
 ): Promise<HarnessDoctorReport> {
+  const expectsHooks = layout.hooksConfigFormat !== "none";
+  const expectsSkill = layout.skillPath.length > 0;
   let present = false;
   let hooks: Record<CanonicalHookEvent, boolean>;
 
-  if (layout.hooksConfigFormat === "cline-scripts") {
+  if (!expectsHooks) {
+    present = false;
+    hooks = Object.fromEntries(
+      CANONICAL_HOOK_EVENTS.map((event) => [event, false]),
+    ) as Record<CanonicalHookEvent, boolean>;
+  } else if (layout.hooksConfigFormat === "cline-scripts") {
     const hooksDir = path.dirname(layout.hooksConfigPath);
     present = fs.existsSync(layout.hooksConfigPath);
     hooks = Object.fromEntries(
@@ -637,31 +765,44 @@ async function inspectHarness(
   }
 
   const mcp = inspectMcpConfig(layout);
-  const skill = inspectSkill(layout);
+  const skill = expectsSkill ? inspectSkill(layout) : { present: false, canonical: false, bytes: 0 };
   const companions = resolveHarnessCompanionPaths(layout);
   const sweeperAgentPresent =
     companions.sweeperAgentPath === undefined || fs.existsSync(companions.sweeperAgentPath);
   const handoffSkillsPresent = companions.handoffSkillPaths.every((p) => fs.existsSync(p));
 
-  if (!present) {
-    fixes.push(
-      `Run \`wikiwiz install ${layout.harness}\` — ${layout.hooksConfigPath} does not exist, so no lifecycle hook can fire.`,
-    );
-  } else {
-    for (const event of CANONICAL_HOOK_EVENTS) {
-      if ((layout.nativeEvents[event] ?? []).length === 0) {
-        continue;
-      }
-      if (!hooks[event]) {
-        fixes.push(
-          `Re-run \`wikiwiz install ${layout.harness}\` — ${event} is not wired in ${layout.hooksConfigPath}.`,
-        );
+  if (expectsHooks) {
+    if (!present) {
+      fixes.push(
+        `Run \`wikiwiz install ${layout.harness}\` — ${layout.hooksConfigPath} does not exist, so no lifecycle hook can fire.`,
+      );
+    } else {
+      for (const event of CANONICAL_HOOK_EVENTS) {
+        if ((layout.nativeEvents[event] ?? []).length === 0) {
+          continue;
+        }
+        if (!hooks[event]) {
+          fixes.push(
+            `Re-run \`wikiwiz install ${layout.harness}\` — ${event} is not wired in ${layout.hooksConfigPath}.`,
+          );
+        }
       }
     }
   }
   if (!mcp.configured) {
     fixes.push(
       `Re-run \`wikiwiz install ${layout.harness}\` — the wikiwiz MCP server is missing from ${layout.mcpConfigPath}.`,
+    );
+  }
+  if (mcp.codexLegacyShadowing) {
+    const legacyHeader = mcp.codexLegacyHeader ?? "[mcp_servers.wikiwiz]";
+    fixes.push(
+      `${layout.mcpConfigPath} still contains a legacy ${legacyHeader} block that shadows the ${CODEX_WIKIWIZ_PLUGIN_KEY} plugin UI in ChatGPT / Codex Desktop; remove ${legacyHeader} and re-run \`wikiwiz install codex\`.`,
+    );
+  } else if (mcp.codexLegacyHeadlessOnly) {
+    const legacyHeader = mcp.codexLegacyHeader ?? "[mcp_servers.wikiwiz]";
+    fixes.push(
+      `${layout.mcpConfigPath} uses the legacy headless ${legacyHeader} entry instead of the Full Experience ChatGPT / Codex plugin; run \`wikiwiz install codex\` to upgrade.`,
     );
   }
   if (mcp.pinned) {
@@ -675,19 +816,21 @@ async function inspectHarness(
       fixes.push(`${layout.mcpConfigPath}: ${nodeError}`);
     }
   }
-  if (!skill.present) {
-    fixes.push(
-      `Re-run \`wikiwiz install ${layout.harness}\` — the canonical skill is missing at ${layout.skillPath}.`,
-    );
-  } else if (!skill.canonical) {
-    fixes.push(
-      `Refresh ${layout.skillPath} from \`wikiwiz install ${layout.harness}\` — it no longer matches CANONICAL_WIKIWIZ_SKILL_MD.`,
-    );
-  }
-  if (skill.bytes >= WIKIWIZ_SKILL_MAX_CHARS) {
-    fixes.push(
-      `${layout.skillPath} is ${skill.bytes} characters; keep the canonical skill under ${WIKIWIZ_SKILL_MAX_CHARS}.`,
-    );
+  if (expectsSkill) {
+    if (!skill.present) {
+      fixes.push(
+        `Re-run \`wikiwiz install ${layout.harness}\` — the canonical skill is missing at ${layout.skillPath}.`,
+      );
+    } else if (!skill.canonical) {
+      fixes.push(
+        `Refresh ${layout.skillPath} from \`wikiwiz install ${layout.harness}\` — it no longer matches CANONICAL_WIKIWIZ_SKILL_MD.`,
+      );
+    }
+    if (skill.bytes >= WIKIWIZ_SKILL_MAX_CHARS) {
+      fixes.push(
+        `${layout.skillPath} is ${skill.bytes} characters; keep the canonical skill under ${WIKIWIZ_SKILL_MAX_CHARS}.`,
+      );
+    }
   }
 
   const supportTier = resolveHarnessSupportTier(layout.harness);
@@ -732,6 +875,30 @@ function pillar(
   return { id, name: CONFORMANCE_PILLARS[id - 1] ?? `Pillar ${id}`, status, detail };
 }
 
+/**
+ * Returns `true` when a harness has any WikiWiz wiring on disk (MCP entry, WikiWiz hook command,
+ * canonical/stale skill file, or an Antigravity/Codex plugin bundle).
+ */
+function isHarnessInstalled(
+  report: HarnessDoctorReport,
+  layout: HarnessTargetLayout,
+): boolean {
+  if (
+    report.mcpConfigured ||
+    report.skillPresent ||
+    Object.values(report.hooks).some(Boolean)
+  ) {
+    return true;
+  }
+  if (layout.codexPluginBundle && findActiveCodexPluginMcpPath(layout.configRoot) !== null) {
+    return true;
+  }
+  if (layout.harness === "antigravity" && fs.existsSync(layout.hooksConfigPath)) {
+    return true;
+  }
+  return false;
+}
+
 /** Executes `wikiwiz doctor` and returns its process exit code. */
 export async function runDoctorCommand(
   argv: readonly string[],
@@ -746,16 +913,20 @@ export async function runDoctorCommand(
 
   const env = dependencies.env ?? process.env;
   const homeDir = dependencies.homeDir ?? os.homedir();
-  const requested = args.workspaceRoot ?? io.cwd;
-  const workspacePath = resolveCanonicalWorkspaceRoot(requested);
-  const manifest = workspacePath !== null ? readWorkspaceManifestAt(workspacePath) : null;
-  const identity = workspacePath !== null ? readWorkspaceManifestIdentity(workspacePath) : null;
-
   const wikiwizHomeDir =
     typeof env["WIKIWIZ_HOME"] === "string" && env["WIKIWIZ_HOME"].trim().length > 0
       ? path.resolve(io.cwd, env["WIKIWIZ_HOME"].trim())
-      : path.join(homeDir, DEFAULT_WIKIWIZ_HOME_DIRNAME);
+      : dependencies.homeDir !== undefined
+        ? path.join(homeDir, DEFAULT_WIKIWIZ_HOME_DIRNAME)
+        : resolveWikiWizHomeDir(env);
   const registryPath = resolveWorkspaceRegistryPath(wikiwizHomeDir);
+  const requested = args.workspaceRoot ?? io.cwd;
+  const workspacePath = resolveCanonicalWorkspaceRoot(requested, {
+    homeDir: wikiwizHomeDir,
+    registryPath,
+  });
+  const manifest = workspacePath !== null ? readWorkspaceManifestAt(workspacePath) : null;
+  const identity = workspacePath !== null ? readWorkspaceManifestIdentity(workspacePath) : null;
   const registry = readWorkspaceRegistry(registryPath).registry;
 
   const fixes: string[] = [];
@@ -775,15 +946,31 @@ export async function runDoctorCommand(
   const inspectedLayouts: Array<{
     readonly layout: HarnessTargetLayout;
     readonly report: HarnessDoctorReport;
+    readonly installed: boolean;
+    readonly harnessFixes: readonly string[];
   }> = [];
   for (const layout of layouts) {
     if (args.harness !== "all" && args.harness !== layout.harness) {
       continue;
     }
-    inspectedLayouts.push({
-      layout,
-      report: await inspectHarness(layout, transcriptCounts, fixes),
-    });
+    const harnessFixes: string[] = [];
+    const report = await inspectHarness(layout, transcriptCounts, harnessFixes);
+    const installed = isHarnessInstalled(report, layout);
+    inspectedLayouts.push({ layout, report, installed, harnessFixes });
+  }
+  const installedLayouts = inspectedLayouts.filter((entry) => entry.installed);
+  const gradedLayouts =
+    args.harness === "all"
+      ? installedLayouts.filter((entry) => entry.report.supportTier !== "deprecated")
+      : inspectedLayouts;
+  if (args.harness === "all" && installedLayouts.length === 0) {
+    fixes.push(
+      "No WikiWiz harness installation detected — run `wikiwiz install <harness>` (e.g. `antigravity`, `claude-code`, `codex`, `cursor`, or `vscode`) to wire MCP and hooks.",
+    );
+  } else {
+    for (const entry of gradedLayouts) {
+      fixes.push(...entry.harnessFixes);
+    }
   }
   const harnesses: HarnessDoctorReport[] = inspectedLayouts.map((entry) => entry.report);
 
@@ -807,7 +994,9 @@ export async function runDoctorCommand(
         params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "doctor" } },
       });
       const initResult = (init as { result?: { instructions?: string } } | null)?.result;
-      instructionsNeutral = initResult?.instructions === undefined;
+      instructionsNeutral =
+        initResult?.instructions === undefined ||
+        !initResult.instructions.includes("WikiWiz tripwire map (");
       const listed = await server.dispatch({
         jsonrpc: "2.0",
         id: 2,
@@ -891,20 +1080,35 @@ export async function runDoctorCommand(
       : { allow: true, deny: true, detail: "not inside a WikiWiz vault: nothing to gate" };
   const stopProbe = probeStopDecisions();
 
-  const wiringOk = harnesses.every(
-    (harness) =>
-      harness.hooksConfigPresent &&
-      harness.mcpConfigured &&
-      !harness.mcpPinnedWorkspace &&
-      harness.skillPresent &&
-      harness.skillCanonical,
-  );
+  const gradedHarnesses = gradedLayouts.map((entry) => entry.report);
+  const noInstalledAtAll = args.harness === "all" && installedLayouts.length === 0;
+  const hookCapableCount = gradedLayouts.filter(
+    ({ layout }) => layout.hooksConfigFormat !== "none",
+  ).length;
+  const skillCapableCount = gradedLayouts.filter(
+    ({ layout }) => layout.skillPath.length > 0,
+  ).length;
+  const preToolCapableCount = gradedLayouts.filter(
+    ({ layout }) => (layout.nativeEvents.PreToolUse ?? []).length > 0,
+  ).length;
+
+  const wiringOk =
+    !noInstalledAtAll &&
+    gradedLayouts.every(({ layout, report: harness }) => {
+      const hooksReady = layout.hooksConfigFormat === "none" || harness.hooksConfigPresent;
+      const skillReady =
+        layout.skillPath.length === 0 || (harness.skillPresent && harness.skillCanonical);
+      return hooksReady && harness.mcpConfigured && !harness.mcpPinnedWorkspace && skillReady;
+    });
   const hooksOk =
-    harnesses.every((harness) => harness.hooks.PreToolUse) &&
+    gradedLayouts.every(
+      ({ layout, report: harness }) =>
+        (layout.nativeEvents.PreToolUse ?? []).length === 0 || harness.hooks.PreToolUse,
+    ) &&
     preToolUseProbe.allow &&
     preToolUseProbe.deny;
   const captureOk =
-    inspectedLayouts.every(({ layout, report: harness }) =>
+    gradedLayouts.every(({ layout, report: harness }) =>
       (["SessionStart", "PostToolUse", "Stop"] as const).every(
         (event) => (layout.nativeEvents[event] ?? []).length === 0 || harness.hooks[event],
       ),
@@ -914,15 +1118,27 @@ export async function runDoctorCommand(
   const pillars: DoctorPillar[] = [
     pillar(
       1,
-      wiringOk ? "pass" : harnesses.length === 0 ? "warn" : "fail",
-      harnesses.length === 0
-        ? `No harness matched --harness ${args.harness}.`
-        : `${harnesses.filter((harness) => harness.mcpConfigured).length}/${harnesses.length} harness MCP configs, ${harnesses.filter((harness) => harness.hooksConfigPresent).length}/${harnesses.length} hooks files, ${harnesses.filter((harness) => harness.skillCanonical).length}/${harnesses.length} canonical skills.`,
+      noInstalledAtAll
+        ? "fail"
+        : wiringOk
+          ? "pass"
+          : gradedHarnesses.length === 0
+            ? "warn"
+            : "fail",
+      noInstalledAtAll
+        ? "0 installed harnesses detected; run `wikiwiz install <harness>`."
+        : gradedHarnesses.length === 0
+          ? args.harness === "all"
+            ? `${installedLayouts.length} deprecated harness(es) detected; no active harnesses to grade.`
+            : `No harness matched --harness ${args.harness}.`
+          : `${gradedHarnesses.filter((harness) => harness.mcpConfigured).length}/${gradedHarnesses.length} installed harness MCP configs, ${gradedHarnesses.filter((harness) => harness.hooksConfigPresent).length}/${hookCapableCount} hooks files, ${gradedHarnesses.filter((harness) => harness.skillCanonical).length}/${skillCapableCount} canonical skills.`,
     ),
     pillar(
       2,
-      hooksOk ? "pass" : harnesses.length === 0 ? "warn" : "fail",
-      `${harnesses.filter((harness) => harness.hooks.PreToolUse).length}/${harnesses.length} harnesses wire PreToolUse.`,
+      hooksOk ? "pass" : gradedHarnesses.length === 0 ? "warn" : "fail",
+      noInstalledAtAll
+        ? "0 installed hook-capable harnesses to verify."
+        : `${gradedHarnesses.filter((harness) => harness.hooks.PreToolUse).length}/${preToolCapableCount} installed hook-capable harnesses wire PreToolUse.`,
     ),
     pillar(
       3,
@@ -946,16 +1162,18 @@ export async function runDoctorCommand(
     pillar(
       6,
       "warn",
-      "UI chrome (sidebar mount, compact pane, theme tokens) is only verifiable in the live host; run Scripts/smoke-harness.sh.",
+      "UI chrome (sidebar mount, compact pane, theme tokens) is verified inside your host app after restarting.",
     ),
     pillar(
       7,
-      captureOk ? "pass" : harnesses.length === 0 ? "warn" : "fail",
-      `${inspectedLayouts.filter(({ layout, report: harness }) =>
-        (["SessionStart", "PostToolUse", "Stop"] as const).every(
-          (event) => (layout.nativeEvents[event] ?? []).length === 0 || harness.hooks[event],
-        ),
-      ).length}/${harnesses.length} harnesses wire all supported capture lifecycle hooks.`,
+      captureOk ? "pass" : gradedHarnesses.length === 0 ? "warn" : "fail",
+      noInstalledAtAll
+        ? "0 installed harnesses to verify."
+        : `${gradedLayouts.filter(({ layout, report: harness }) =>
+            (["SessionStart", "PostToolUse", "Stop"] as const).every(
+              (event) => (layout.nativeEvents[event] ?? []).length === 0 || harness.hooks[event],
+            ),
+          ).length}/${gradedHarnesses.length} installed harnesses wire all supported capture lifecycle hooks.`,
     ),
   ];
 
@@ -1208,8 +1426,11 @@ function formatDoctorScopeLine(report: DoctorReport): string {
   if (checked.length === 1 && checked[0] === "claude-code") {
     return "  scope: offline check for Claude Code CLI config only — restart `claude` to load (does not cover Claude Desktop or claude.ai).";
   }
+  if (checked.length === 1 && checked[0] === "claude-desktop") {
+    return "  scope: offline check for Claude Desktop (Chat & Code) MCP config only — quit & reopen Claude Desktop (Cmd+Q on macOS) to load (does not cover claude.ai web).";
+  }
   if (checked.length === 1 && checked[0] === "codex") {
-    return "  scope: offline check for Codex (CLI & Desktop) config only — restart Codex to load (does not cover ChatGPT web or desktop).";
+    return "  scope: offline check for ChatGPT / Codex (Desktop & CLI) plugin and hooks — quit & reopen ChatGPT / Codex Desktop to load (does not cover chatgpt.com web).";
   }
   return "  scope: offline check of config files on disk and an in-process MCP probe — restart your target host to verify it loads WikiWiz.";
 }
@@ -1228,10 +1449,22 @@ function formatDoctorReport(report: DoctorReport): string {
     "Harnesses:",
     ...report.harnesses.map(
       (harness) =>
-        `  - ${harness.displayName} [${supportTierLabel(harness.supportTier)}]: mcp=${harness.mcpConfigured ? "ok" : "missing"}${harness.mcpPinnedWorkspace ? " (PINNED)" : ""}, hooks=${Object.entries(harness.hooks)
-          .filter(([, wired]) => wired)
-          .map(([event]) => event)
-          .join("+") || "none"}, skill=${harness.skillCanonical ? "canonical" : harness.skillPresent ? "stale" : "missing"}, sessions=${harness.transcriptSessions}`,
+        `  - ${harness.displayName} [${supportTierLabel(harness.supportTier)}]: mcp=${harness.mcpConfigured ? "ok" : "missing"}${harness.mcpPinnedWorkspace ? " (PINNED)" : ""}, hooks=${
+          harness.hooksConfigPath.length === 0
+            ? "n/a"
+            : Object.entries(harness.hooks)
+                .filter(([, wired]) => wired)
+                .map(([event]) => event)
+                .join("+") || "none"
+        }, skill=${
+          harness.skillPath.length === 0
+            ? "n/a"
+            : harness.skillCanonical
+              ? "canonical"
+              : harness.skillPresent
+                ? "stale"
+                : "missing"
+        }, sessions=${harness.transcriptSessions}`,
     ),
     "",
     "Capability Matrix:",

@@ -6,7 +6,7 @@
  * for full wire-contract compliance across `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
  */
 
-import type { WorkspacePickFolderHooks } from "@wikiwiz/runtime";
+import type { AutoSweepServiceOptions, WorkspacePickFolderHooks } from "@wikiwiz/runtime";
 import type {
   Sprint15RpcMethod,
   WikiWizCanonicalToolName,
@@ -128,7 +128,9 @@ export function createJsonRpcError(
 
 export const WIKIWIZ_MCP_SERVER_NAME = "wikiwiz-mcp" as const;
 export const WIKIWIZ_MCP_SERVER_TITLE = "WikiWiz by Wizmodget" as const;
-export const WIKIWIZ_MCP_SERVER_VERSION = "1.1.1" as const;
+export const WIKIWIZ_MCP_SERVER_DESCRIPTION =
+  "Local-first Git-backed organizational memory, Inbox proposal review, and pull-first AI guardrails." as const;
+export const WIKIWIZ_MCP_SERVER_VERSION = "1.2.0" as const;
 
 export const MCP_CANONICAL_PROMPT_NAMES = [
   "wikiwiz-tripwire",
@@ -136,6 +138,21 @@ export const MCP_CANONICAL_PROMPT_NAMES = [
 ] as const;
 
 export type McpCanonicalPromptName = (typeof MCP_CANONICAL_PROMPT_NAMES)[number];
+
+/** SEP-1865 UI-launcher MCP prompts advertised to MCP Apps hosts (e.g. Claude Desktop `+` menu). */
+export const MCP_UI_PROMPT_NAMES = [
+  "open-wikiwiz",
+  "review-inbox",
+] as const;
+
+export type McpUiPromptName = (typeof MCP_UI_PROMPT_NAMES)[number];
+
+export const MCP_ALL_PROMPT_NAMES = [
+  ...MCP_UI_PROMPT_NAMES,
+  ...MCP_CANONICAL_PROMPT_NAMES,
+] as const;
+
+export type McpPromptName = (typeof MCP_ALL_PROMPT_NAMES)[number];
 
 export const MCP_HOME_RESOURCE_URI = "wiki://home" as const;
 export const MCP_NODE_RESOURCE_URI_PREFIX = "wiki://node/" as const;
@@ -166,8 +183,55 @@ export const ANTIGRAVITY_UI_META_KEY = "com.google.antigravity/ui" as const;
 /** Google Antigravity 2.0 `ui/message` metadata key carrying `{ target: "new" | "current" }`. */
 export const ANTIGRAVITY_MESSAGE_META_KEY = "com.google.antigravity/message" as const;
 
+/** OpenAI MCP Extensions UI metadata key (`entrypoints`, `availableDisplayModes`, `preferredDisplayMode`). */
+export const OPENAI_UI_META_KEY = "openai/ui" as const;
+
+/** OpenAI MCP Extensions icon rendering hint (`"monochrome"` for sidebar/thread entrypoints). */
+export const OPENAI_ICON_STYLE_META_KEY = "openai/iconStyle" as const;
+
+/** OpenAI MCP Extensions `ui/message` metadata key carrying `{ target: "active" | "new", send?: boolean }`. */
+export const OPENAI_MESSAGE_META_KEY = "openai/message" as const;
+
+/** Compact 3-node WikiWiz mark rendered as SVG data URIs for MCP hosts (default + light + dark). */
+function buildMonochromeWikiWizSvg(stroke: string): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M5.6 5.6L14.6 9.2M5.6 5.6L7.5 14.6M7.5 14.6L14.6 9.2" stroke="${stroke}" stroke-width="1.75" stroke-linecap="round"/><circle cx="5.6" cy="5.6" r="2.4" fill="${stroke}"/><circle cx="14.6" cy="9.2" r="2.4" fill="${stroke}"/><circle cx="7.5" cy="14.6" r="2.4" fill="${stroke}"/></svg>`;
+}
+
+export interface McpIconDescriptor {
+  readonly src: string;
+  readonly mimeType?: string;
+  readonly sizes?: readonly string[];
+  readonly theme?: "light" | "dark";
+}
+
+export const WIKIWIZ_MCP_MONOCHROME_ICONS: readonly McpIconDescriptor[] = [
+  {
+    src: `data:image/svg+xml,${encodeURIComponent(buildMonochromeWikiWizSvg("#3B82F6"))}`,
+    mimeType: "image/svg+xml",
+    sizes: ["any"],
+  },
+  {
+    src: `data:image/svg+xml,${encodeURIComponent(buildMonochromeWikiWizSvg("#27272a"))}`,
+    mimeType: "image/svg+xml",
+    sizes: ["any"],
+    theme: "light",
+  },
+  {
+    src: `data:image/svg+xml,${encodeURIComponent(buildMonochromeWikiWizSvg("#f4f4f5"))}`,
+    mimeType: "image/svg+xml",
+    sizes: ["any"],
+    theme: "dark",
+  },
+] as const;
+
 /** Model- and user-facing MCP App launcher/navigation tool (all arguments optional). */
 export const WIKIWIZ_MCP_OPEN_TOOL_NAME = "wikiwiz_open" as const;
+
+/** Dedicated OpenAI global sidebar entrypoint (`visibility: ["app"]`, zero model token overhead). */
+export const WIKIWIZ_MCP_SIDEBAR_TOOL_NAME = "wikiwiz_sidebar" as const;
+
+/** Dedicated OpenAI thread side-panel entrypoint (`visibility: ["app"]`, zero model token overhead). */
+export const WIKIWIZ_MCP_PANEL_TOOL_NAME = "wikiwiz_panel" as const;
 
 /** App-only read-only RPC transport tool (`visibility: ["app"]`, `readOnlyHint: true`). */
 export const WIKIWIZ_MCP_UI_QUERY_TOOL_NAME = "wikiwiz_ui_query" as const;
@@ -189,7 +253,7 @@ export const WIKIWIZ_MCP_APP_MAX_IN_FLIGHT_CALLS = 16 as const;
 export const MCP_UI_APPS_MODES = ["auto", "always", "never"] as const;
 export type McpUiAppsMode = (typeof MCP_UI_APPS_MODES)[number];
 
-/** Exhaustive read-only vs mutating classification of all 50 `WikiWizRpcMethod` endpoints. */
+/** Exhaustive read-only vs mutating classification of all 52 `WikiWizRpcMethod` endpoints. */
 export const WIKIWIZ_UI_RPC_ACCESS_BY_METHOD = {
   "workspace.status": "query",
   "nodes.list": "query",
@@ -199,6 +263,8 @@ export const WIKIWIZ_UI_RPC_ACCESS_BY_METHOD = {
   "proposals.getRevision": "query",
   "proposals.submit": "mutate",
   "proposals.review": "mutate",
+  "proposals.draftCombined": "mutate",
+  "proposals.restoreSuperseded": "mutate",
   "graph.impact": "query",
   "context.compile": "query",
   "telemetry.catchUp": "query",
@@ -381,7 +447,9 @@ export function resolveMcpUiAppsEnabled(
 export interface McpImplementationInfo {
   readonly name: string;
   readonly title?: string;
+  readonly description?: string;
   readonly version: string;
+  readonly icons?: readonly McpIconDescriptor[];
 }
 
 export interface McpServerCapabilities {
@@ -427,6 +495,7 @@ export interface McpToolDescriptor {
   readonly inputSchema: WikiWizJsonSchemaNode;
   readonly outputSchema?: WikiWizJsonSchemaNode;
   readonly annotations?: McpToolAnnotations;
+  readonly icons?: readonly McpIconDescriptor[];
   readonly _meta?: Readonly<Record<string, unknown>>;
 }
 
@@ -521,6 +590,7 @@ export interface WikiWizMcpServerOptions {
   readonly sessionId?: string;
   readonly serverName?: string;
   readonly serverTitle?: string;
+  readonly serverDescription?: string;
   readonly serverVersion?: string;
   /** Optional custom `$WIKIWIZ_HOME/registry.json` override for isolated multi-workspace tests and global IDE servers. */
   readonly workspaceRegistryPath?: string;
@@ -542,6 +612,8 @@ export interface WikiWizMcpServerOptions {
   readonly uiApps?: McpUiAppsMode;
   /** Optional compiled `mcp-app.js` bundle override for offline tests or fast UI iteration. */
   readonly appBundleJs?: string | (() => string);
+  /** Optional Layer A host idle & on-open automatic Sweeper configuration (`D023` §6). */
+  readonly autoSweep?: AutoSweepServiceOptions;
   /** Diagnostic sink (MUST write strictly to `stderr` in stdio mode so `stdout` carries only JSON-RPC 2.0 frames). */
   readonly onLog?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
 }

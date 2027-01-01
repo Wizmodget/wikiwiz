@@ -34,6 +34,7 @@ import type {
   ProposalSubmission,
   ProvenanceRef,
   ProvenanceRefKind,
+  RecentChangesStore,
   ScopeSelector,
   VaultSnapshot,
   WikiNode,
@@ -53,6 +54,7 @@ import {
   assertCreateTargetIsFree,
   assertTargetNodeExists,
   classifyMutationGovernance,
+  computeEditDistanceChars,
   effectiveSaveMode,
   isNodePathForId,
   readVaultMarkdown,
@@ -241,6 +243,532 @@ export function parseCandidateNodeMarkdown(
     );
   }
   return parsed.node;
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Contract A & B: Automatic `supersede-node` flip & 1-hop downstream staleness cascade         */
+/* -------------------------------------------------------------------------------------------- */
+
+const GOVERNANCE_LINK_VERBS = [
+  "constrains",
+  "supersedes",
+  "contradicts",
+  "derives-from",
+  "addresses",
+] as const;
+
+const DOWNSTREAM_STALENESS_TYPES: ReadonlySet<string> = new Set([
+  "spec",
+  "architecture",
+  "playbook",
+]);
+
+const RETIRABLE_EXPLORATORY_TYPES: ReadonlySet<string> = new Set(["note", "evidence"]);
+
+function compareUtf16(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function sortedUniqueStrings(values: readonly string[]): readonly string[] {
+  return [...new Set(values)].sort(compareUtf16);
+}
+
+function canonicalizeJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalizeJson(entry)).join(",")}]`;
+  }
+  const record = value as Readonly<Record<string, unknown>>;
+  const keys = Object.keys(record).sort(compareUtf16);
+  const pairs = keys.map((key) => `${JSON.stringify(key)}:${canonicalizeJson(record[key])}`);
+  return `{${pairs.join(",")}}`;
+}
+
+function extractNormalizedHeadings(body: string): readonly string[] {
+  const headings: string[] = [];
+  for (const line of body.replace(/\r\n/gu, "\n").split("\n")) {
+    const match = /^#{1,6}\s+(.+)$/u.exec(line);
+    if (match !== null) {
+      headings.push(match[1]!.trim().replace(/\s+/gu, " ").toLowerCase());
+    }
+  }
+  return headings;
+}
+
+function normalizeProseBody(body: string): string {
+  return body
+    .replace(/\r\n/gu, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/u, ""))
+    .join("\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+}
+
+function countChangedNonEmptyLines(beforeBody: string, afterBody: string): number {
+  const beforeLines = beforeBody.length === 0 ? [] : beforeBody.split("\n");
+  const afterLines = afterBody.length === 0 ? [] : afterBody.split("\n");
+  let start = 0;
+  const minLen = Math.min(beforeLines.length, afterLines.length);
+  while (start < minLen && beforeLines[start] === afterLines[start]) {
+    start += 1;
+  }
+  let endBefore = beforeLines.length;
+  let endAfter = afterLines.length;
+  while (
+    endBefore > start &&
+    endAfter > start &&
+    beforeLines[endBefore - 1] === afterLines[endAfter - 1]
+  ) {
+    endBefore -= 1;
+    endAfter -= 1;
+  }
+  const remainingBefore = beforeLines
+    .slice(start, endBefore)
+    .filter((line) => line.trim().length > 0).length;
+  const remainingAfter = afterLines
+    .slice(start, endAfter)
+    .filter((line) => line.trim().length > 0).length;
+  return Math.max(remainingBefore, remainingAfter);
+}
+
+function trimCommonChars(left: string, right: string): readonly [string, string] {
+  let start = 0;
+  const minLen = Math.min(left.length, right.length);
+  while (start < minLen && left.charCodeAt(start) === right.charCodeAt(start)) {
+    start += 1;
+  }
+  let endLeft = left.length;
+  let endRight = right.length;
+  while (
+    endLeft > start &&
+    endRight > start &&
+    left.charCodeAt(endLeft - 1) === right.charCodeAt(endRight - 1)
+  ) {
+    endLeft -= 1;
+    endRight -= 1;
+  }
+  return [left.slice(start, endLeft), right.slice(start, endRight)];
+}
+
+/**
+ * Sets or inserts a scalar key inside YAML frontmatter without inventing non-schema fields.
+ * Returns `null` when frontmatter is missing or the resulting Markdown is unchanged.
+ */
+export function setFrontmatterScalar(
+  rawMarkdown: string,
+  key: string,
+  value: string,
+): string | null {
+  const opening = rawMarkdown.startsWith("---\n")
+    ? 4
+    : rawMarkdown.startsWith("---\r\n")
+      ? 5
+      : -1;
+  if (opening === -1) {
+    return null;
+  }
+  const closingMatch = /\r?\n---(?:\r?\n|$)/u.exec(rawMarkdown.slice(opening - 1));
+  if (closingMatch === null) {
+    return null;
+  }
+  const closeStart = opening - 1 + closingMatch.index;
+  const frontmatter = rawMarkdown.slice(0, closeStart);
+  const remainder = rawMarkdown.slice(closeStart);
+  const linePattern = new RegExp(`^${key}:[^\\r\\n]*$`, "mu");
+  const rendered = `${key}: ${value}`;
+  let updated: string;
+  if (linePattern.test(frontmatter)) {
+    updated = `${frontmatter.replace(linePattern, rendered)}${remainder}`;
+  } else if (key === "needs_review" && /^status:[^\r\n]*$/mu.test(frontmatter)) {
+    updated = `${frontmatter.replace(/^status:[^\r\n]*$/mu, (line) => `${line}\n${rendered}`)}${remainder}`;
+  } else {
+    const trimmedFrontmatter = frontmatter.replace(/\r?\n$/u, "");
+    updated = `${trimmedFrontmatter}\n${rendered}${remainder.startsWith("\n") ? "" : "\n"}${remainder}`;
+  }
+  return updated === rawMarkdown ? null : updated;
+}
+
+/**
+ * Deterministic zero-LLM materiality predicate (`WOS-219` Contract B §2).
+ * Returns `true` for status/type/invariant/scope/governance-link/heading changes or substantive
+ * body prose changes; returns `false` for pure whitespace, single-line typos, or cosmetic edits.
+ */
+export function isMaterialUpstreamChange(beforeNode: WikiNode, afterNode: WikiNode): boolean {
+  if (beforeNode.status !== afterNode.status || beforeNode.type !== afterNode.type) {
+    return true;
+  }
+  if (canonicalizeJson(beforeNode.invariants) !== canonicalizeJson(afterNode.invariants)) {
+    return true;
+  }
+  if (
+    canonicalizeJson(sortedUniqueStrings(beforeNode.scopes)) !==
+    canonicalizeJson(sortedUniqueStrings(afterNode.scopes))
+  ) {
+    return true;
+  }
+  for (const verb of GOVERNANCE_LINK_VERBS) {
+    const beforeLinks = sortedUniqueStrings(beforeNode.links[verb] ?? []);
+    const afterLinks = sortedUniqueStrings(afterNode.links[verb] ?? []);
+    if (canonicalizeJson(beforeLinks) !== canonicalizeJson(afterLinks)) {
+      return true;
+    }
+  }
+  if (
+    canonicalizeJson(extractNormalizedHeadings(beforeNode.body)) !==
+    canonicalizeJson(extractNormalizedHeadings(afterNode.body))
+  ) {
+    return true;
+  }
+
+  const normBefore = normalizeProseBody(beforeNode.body);
+  const normAfter = normalizeProseBody(afterNode.body);
+  if (normBefore === normAfter) {
+    return false;
+  }
+  if (countChangedNonEmptyLines(normBefore, normAfter) >= 2) {
+    return true;
+  }
+  if (normBefore.length === 0 || Math.abs(normBefore.length - normAfter.length) >= 20) {
+    return true;
+  }
+  const [trimmedBefore, trimmedAfter] = trimCommonChars(normBefore, normAfter);
+  if (trimmedBefore.length > 2000 || trimmedAfter.length > 2000) {
+    return true;
+  }
+  const dist = computeEditDistanceChars(trimmedBefore, trimmedAfter);
+  return dist >= 20 || dist / Math.max(1, normBefore.length) >= 0.05;
+}
+
+function isEligibleUpstream(
+  type: WikiNode["type"],
+  beforeStatus: WikiNode["status"],
+  afterStatus: WikiNode["status"],
+): boolean {
+  if (type === "decision") {
+    return beforeStatus === "ratified-decision" || afterStatus === "ratified-decision";
+  }
+  if (type === "vision" || type === "principle") {
+    return beforeStatus === "active-truth" || afterStatus === "active-truth";
+  }
+  return false;
+}
+
+function isLocalVaultNode(node: WikiNode): boolean {
+  return node.provenance.inherited !== true && resolveNodeOriginKind(node.provenance) === "local";
+}
+
+function collectSupersedeCandidateIds(input: {
+  readonly operation: string;
+  readonly replacementNode: WikiNode;
+  readonly supersedesNodeId?: string | null | undefined;
+}): readonly string[] {
+  const { operation, replacementNode, supersedesNodeId } = input;
+  if (
+    replacementNode.status === "superseded" ||
+    replacementNode.status === "archived"
+  ) {
+    return [];
+  }
+  const isCanonicalReplacement =
+    replacementNode.status === "ratified-decision" ||
+    replacementNode.status === "active-truth";
+  const hasSupersedesLinks = (replacementNode.links.supersedes?.length ?? 0) > 0;
+  if (
+    operation !== "supersede-node" &&
+    !(isCanonicalReplacement && hasSupersedesLinks)
+  ) {
+    return [];
+  }
+
+  const ids = new Set<string>();
+  const trimmedSupersedes = supersedesNodeId?.trim();
+  if (
+    trimmedSupersedes !== undefined &&
+    trimmedSupersedes.length > 0 &&
+    (operation === "supersede-node" || isCanonicalReplacement)
+  ) {
+    ids.add(trimmedSupersedes);
+  }
+  for (const linkedId of replacementNode.links.supersedes ?? []) {
+    const trimmed = linkedId.trim();
+    if (trimmed.length > 0) {
+      ids.add(trimmed);
+    }
+  }
+  return [...ids].sort(compareUtf16);
+}
+
+export interface ApplySupersedeAndCascadeInput {
+  readonly runtime: WorkspaceRuntime;
+  readonly snapshot: VaultSnapshot;
+  readonly operation: string;
+  readonly primaryWrittenNode: WikiNode;
+  readonly existingPrimaryNode: WikiNode | null;
+  readonly supersedesNodeId?: string | null | undefined;
+  readonly allowSupersedeFlip: boolean;
+  readonly tier: "inbox" | "auto-saved";
+  readonly supersedeCategory: "housekeeping" | null;
+  readonly supersedeOrigin: "inbox-approved" | "your-edit" | "from-chat" | "auto-saved";
+  readonly cascadeOrigin: "inbox-approved" | "auto-saved";
+  readonly proposalId: string | null;
+  readonly recentChangesStore?: RecentChangesStore | undefined;
+  readonly recentChangesOptions?: RecentChangesServiceOptions | undefined;
+}
+
+export interface ApplySupersedeAndCascadeResult {
+  readonly supersededNodeIds: readonly string[];
+  readonly flaggedStaleNodeIds: readonly string[];
+  readonly modifiedRelativePaths: readonly string[];
+}
+
+/**
+ * Applies Contract A (`status: superseded` flip on superseded targets) and Contract B
+ * (1-hop deterministic `needs_review: true` staleness cascade on dependent local
+ * `spec`/`architecture`/`playbook` nodes) with `D018`/`D019` durable Undo receipts persisted
+ * before each Markdown write.
+ */
+export function applySupersedeAndStalenessCascade(
+  input: ApplySupersedeAndCascadeInput,
+): ApplySupersedeAndCascadeResult {
+  const {
+    runtime,
+    snapshot,
+    operation,
+    primaryWrittenNode,
+    existingPrimaryNode,
+    supersedesNodeId,
+    allowSupersedeFlip,
+    tier,
+    supersedeCategory,
+    supersedeOrigin,
+    cascadeOrigin,
+    proposalId,
+    recentChangesStore,
+    recentChangesOptions,
+  } = input;
+
+  const supersededNodeIds: string[] = [];
+  const flaggedStaleNodeIds: string[] = [];
+  const modifiedRelativePaths: string[] = [];
+  const upstreamEvents: {
+    readonly beforeUpstream: WikiNode;
+    readonly afterUpstream: WikiNode;
+    readonly reason: "superseded" | "changed";
+  }[] = [];
+
+  // Contract A: automatic `status: superseded` flip on eligible local targets.
+  if (allowSupersedeFlip) {
+    const candidateIds = collectSupersedeCandidateIds({
+      operation,
+      replacementNode: primaryWrittenNode,
+      supersedesNodeId,
+    });
+    for (const oldId of candidateIds) {
+      if (oldId === primaryWrittenNode.id) {
+        continue;
+      }
+      const oldNode = findSnapshotNode(snapshot, oldId);
+      if (oldNode === null) {
+        continue;
+      }
+      if (!isLocalVaultNode(oldNode)) {
+        continue;
+      }
+      if (oldNode.status === "superseded" || oldNode.status === "archived") {
+        continue;
+      }
+      if (oldNode.status === "exploratory" && RETIRABLE_EXPLORATORY_TYPES.has(oldNode.type)) {
+        continue;
+      }
+      const supersededMarkdown = setFrontmatterScalar(oldNode.rawMarkdown, "status", "superseded");
+      if (supersededMarkdown === null) {
+        continue;
+      }
+      const oldTarget = resolveVaultWriteTarget(
+        runtime.workspacePath,
+        snapshot.manifest,
+        oldNode.provenance.relativePath,
+      );
+      const summary = `Marked "${oldNode.title}" as superseded by "${primaryWrittenNode.title}"`;
+      const receipt = recordVaultWriteAndQueueBackgroundSync({
+        workspacePath: runtime.workspacePath,
+        markdown: supersededMarkdown,
+        receipt: {
+          nodeId: oldNode.id,
+          targetRelativePath: oldTarget.relativePath,
+          tier,
+          category: supersedeCategory,
+          summary,
+          gitCommitSha: null,
+          origin: supersedeOrigin,
+          nodeTitle: oldNode.title,
+          userDirectedQuote: null,
+          transcriptVerified: null,
+          proposalId,
+        },
+        ...(recentChangesOptions !== undefined ? { options: recentChangesOptions } : {}),
+      });
+      if (
+        recentChangesStore !== undefined &&
+        recentChangesStore.getChange(receipt.changeId) === null
+      ) {
+        recentChangesStore.recordChange({
+          changeId: receipt.changeId,
+          nodeId: oldNode.id,
+          relativePath: oldTarget.relativePath,
+          tier,
+          category: supersedeCategory,
+          summary,
+          beforeMarkdown: oldNode.rawMarkdown,
+          afterMarkdown: supersededMarkdown,
+          gitCommitSha: null,
+          origin: supersedeOrigin,
+          nodeTitle: oldNode.title,
+          userDirectedQuote: null,
+          transcriptVerified: null,
+          proposalId,
+        });
+      }
+      supersededNodeIds.push(oldNode.id);
+      modifiedRelativePaths.push(oldTarget.relativePath);
+
+      if (isEligibleUpstream(oldNode.type, oldNode.status, "superseded")) {
+        upstreamEvents.push({
+          beforeUpstream: oldNode,
+          afterUpstream: oldNode,
+          reason: "superseded",
+        });
+      }
+    }
+  }
+
+  // Contract B Event 2: material edit of an existing local eligible upstream node.
+  if (
+    existingPrimaryNode !== null &&
+    isLocalVaultNode(existingPrimaryNode) &&
+    isEligibleUpstream(
+      existingPrimaryNode.type,
+      existingPrimaryNode.status,
+      primaryWrittenNode.status,
+    ) &&
+    isMaterialUpstreamChange(existingPrimaryNode, primaryWrittenNode)
+  ) {
+    upstreamEvents.push({
+      beforeUpstream: existingPrimaryNode,
+      afterUpstream: primaryWrittenNode,
+      reason: "changed",
+    });
+  }
+
+  // Contract B: 1-hop downstream `needs_review: true` cascade (non-recursive, local-only).
+  const flaggedSet = new Set<string>();
+  for (const event of upstreamEvents) {
+    const downstreamIds = new Set<string>();
+    const upstreamId = event.beforeUpstream.id;
+    for (const node of snapshot.nodes) {
+      if ((node.links["derives-from"] ?? []).includes(upstreamId)) {
+        downstreamIds.add(node.id);
+      }
+    }
+    for (const constrainedId of event.beforeUpstream.links.constrains ?? []) {
+      downstreamIds.add(constrainedId);
+    }
+    for (const constrainedId of event.afterUpstream.links.constrains ?? []) {
+      downstreamIds.add(constrainedId);
+    }
+
+    const sortedDownstreamIds = [...downstreamIds].sort(compareUtf16);
+    for (const downstreamId of sortedDownstreamIds) {
+      if (
+        downstreamId === upstreamId ||
+        downstreamId === primaryWrittenNode.id ||
+        flaggedSet.has(downstreamId)
+      ) {
+        continue;
+      }
+      const dNode = findSnapshotNode(snapshot, downstreamId);
+      if (dNode === null) {
+        continue;
+      }
+      if (!isLocalVaultNode(dNode)) {
+        continue;
+      }
+      if (!DOWNSTREAM_STALENESS_TYPES.has(dNode.type)) {
+        continue;
+      }
+      if (
+        dNode.status === "superseded" ||
+        dNode.status === "archived" ||
+        dNode.needsReview === true
+      ) {
+        continue;
+      }
+      const flaggedMarkdown = setFrontmatterScalar(dNode.rawMarkdown, "needs_review", "true");
+      if (flaggedMarkdown === null) {
+        continue;
+      }
+      const dTarget = resolveVaultWriteTarget(
+        runtime.workspacePath,
+        snapshot.manifest,
+        dNode.provenance.relativePath,
+      );
+      const summary =
+        event.reason === "superseded"
+          ? `Flagged "${dNode.title}" for review after upstream "${event.beforeUpstream.title}" was superseded`
+          : `Flagged "${dNode.title}" for review after upstream "${event.afterUpstream.title}" changed`;
+      const receipt = recordVaultWriteAndQueueBackgroundSync({
+        workspacePath: runtime.workspacePath,
+        markdown: flaggedMarkdown,
+        receipt: {
+          nodeId: dNode.id,
+          targetRelativePath: dTarget.relativePath,
+          tier,
+          category: "housekeeping",
+          summary,
+          gitCommitSha: null,
+          origin: cascadeOrigin,
+          nodeTitle: dNode.title,
+          userDirectedQuote: null,
+          transcriptVerified: null,
+          proposalId,
+        },
+        ...(recentChangesOptions !== undefined ? { options: recentChangesOptions } : {}),
+      });
+      if (
+        recentChangesStore !== undefined &&
+        recentChangesStore.getChange(receipt.changeId) === null
+      ) {
+        recentChangesStore.recordChange({
+          changeId: receipt.changeId,
+          nodeId: dNode.id,
+          relativePath: dTarget.relativePath,
+          tier,
+          category: "housekeeping",
+          summary,
+          beforeMarkdown: dNode.rawMarkdown,
+          afterMarkdown: flaggedMarkdown,
+          gitCommitSha: null,
+          origin: cascadeOrigin,
+          nodeTitle: dNode.title,
+          userDirectedQuote: null,
+          transcriptVerified: null,
+          proposalId,
+        });
+      }
+      flaggedSet.add(dNode.id);
+      flaggedStaleNodeIds.push(dNode.id);
+      modifiedRelativePaths.push(dTarget.relativePath);
+    }
+  }
+
+  return {
+    supersededNodeIds: [...new Set(supersededNodeIds)].sort(compareUtf16),
+    flaggedStaleNodeIds: [...new Set(flaggedStaleNodeIds)].sort(compareUtf16),
+    modifiedRelativePaths,
+  };
 }
 
 /* -------------------------------------------------------------------------------------------- */
@@ -577,6 +1105,33 @@ export function saveAtlasNode(
       targetRelativePath: target.relativePath,
     });
   }
+  const allowSupersedeFlip =
+    (candidate.status === "ratified-decision" || candidate.status === "active-truth") &&
+    ((candidate.links.supersedes?.length ?? 0) > 0 ||
+      (operation === "supersede-node" && Boolean(supersedesNodeId)));
+  const cascadeResult = applySupersedeAndStalenessCascade({
+    runtime,
+    snapshot: prepared.snapshot,
+    operation,
+    primaryWrittenNode: candidate,
+    existingPrimaryNode: existingById,
+    supersedesNodeId,
+    allowSupersedeFlip,
+    tier: "auto-saved",
+    supersedeCategory: null,
+    supersedeOrigin: "your-edit",
+    cascadeOrigin: "auto-saved",
+    proposalId: null,
+    recentChangesOptions:
+      options !== undefined || author.length > 0
+        ? {
+            ...(options ?? {}),
+            ...(author.length > 0
+              ? { author: { name: author, email: `${author}@wikiwiz.local` } }
+              : {}),
+          }
+        : undefined,
+  });
   const after = runtime.prepare(signal);
   const applied = findAppliedLocalNode(after.snapshot, target.relativePath, nodeId);
   if (applied === null) {
@@ -590,5 +1145,11 @@ export function saveAtlasNode(
     governanceZone: "autonomous-agent",
     node: applied,
     indexSummary: after.indexSummary,
+    ...(cascadeResult.supersededNodeIds.length > 0
+      ? { supersededNodeIds: cascadeResult.supersededNodeIds }
+      : {}),
+    ...(cascadeResult.flaggedStaleNodeIds.length > 0
+      ? { flaggedStaleNodeIds: cascadeResult.flaggedStaleNodeIds }
+      : {}),
   };
 }

@@ -183,20 +183,54 @@ export interface ResolveCanonicalWorkspaceRootOptions {
   readonly resolveCanonicalVaultRoot?: CanonicalVaultRootResolver;
   /** Ancestor-walk ceiling forwarded to the resolver / local climb (defaults to `64`). */
   readonly maxAncestorDepth?: number;
+  /** Optional `$WIKIWIZ_HOME` override for resolving `managed-separate` bindings (`D018`). */
+  readonly homeDir?: string;
+  /** Optional `registry.json` path override for resolving `managed-separate` bindings (`D018`). */
+  readonly registryPath?: string;
 }
 
 /**
- * Resolves the **canonical primary vault root** for a candidate directory (`D008`, `WOS-52` /
- * `WOS-53`).
+ * Resolves an explicit `managed-separate` vault binding for `candidateDir` (`D018`).
  *
- * 1. When a `resolveCanonicalVaultRoot` resolver is available, it owns the answer: an agent or
- *    subagent whose `workingDirectory` sits inside `.worktrees/wos-*` resolves to the primary
- *    checkout, so `.wikiwiz/{index,staging,telemetry}.sqlite` and captured `exploratory` notes
- *    never fragment across worktrees. A `null` result from the resolver means "not inside any
- *    WikiWiz vault" and is preserved (never replaced by a naive climb).
- * 2. Without a resolver (older `@wikiwiz/core`), the local ancestor climb keeps the pre-`D008`
- *    behavior: the nearest directory carrying `.wikiwiz/config.yaml`.
- * 3. Blank / unreadable input returns `null`.
+ * Only matches when `$WIKIWIZ_HOME/storage-bindings.json` explicitly binds `candidateDir`'s
+ * canonical project root (`--git-common-dir` for Git repos & linked worktrees, exact folder for
+ * non-Git folders) to a `managed-separate` vault whose `.wikiwiz/config.yaml` exists. Never climbs
+ * to an unrelated ancestor in-repo vault (`host-runtime-must-not-climb-to-an-ancestor-vault-for`).
+ */
+function resolveManagedSeparateVaultRoot(
+  candidateDir: string,
+  options: ResolveCanonicalWorkspaceRootOptions = {},
+): string | null {
+  try {
+    const storageHomeOptions: ResolveStorageHomeOptions = {
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.registryPath !== undefined ? { registryPath: options.registryPath } : {}),
+    };
+    const location = resolveVaultLocation(candidateDir, storageHomeOptions);
+    if (location.mode === "managed-separate" && hasVaultManifest(location.vaultRoot)) {
+      return path.resolve(location.vaultRoot);
+    }
+  } catch {
+    // A corrupt bindings file or git error must never break turn-1 context or distillation.
+  }
+  return null;
+}
+
+/**
+ * Resolves the **canonical primary vault root** for a candidate directory (`D008`, `D018`,
+ * `WOS-52` / `WOS-53` / `WOS-222`).
+ *
+ * 1. When a `resolveCanonicalVaultRoot` resolver is available, it owns in-repo vault resolution:
+ *    an agent or subagent whose `workingDirectory` sits inside `.worktrees/wos-*` resolves to the
+ *    primary checkout, so `.wikiwiz/{index,staging,telemetry}.sqlite` and captured `exploratory`
+ *    notes never fragment across worktrees.
+ * 2. When no in-repo vault matches, checks explicit `managed-separate` bindings in
+ *    `$WIKIWIZ_HOME/storage-bindings.json` (`D018`) for the candidate's canonical project root
+ *    (`--git-common-dir` for Git repos & linked worktrees, or exact bound folder for non-Git
+ *    folders), verifying `.wikiwiz/config.yaml` exists at the paired `managedVaultPath`.
+ * 3. Without a resolver (older `@wikiwiz/core`), falls back to the local ancestor climb, then
+ *    explicit `managed-separate` bindings.
+ * 4. Blank / unreadable input returns `null`.
  */
 export function resolveCanonicalWorkspaceRoot(
   candidateDir: string | undefined,
@@ -225,13 +259,16 @@ export function resolveCanonicalWorkspaceRoot(
       if (typeof resolved === "string" && resolved.trim().length > 0) {
         return path.resolve(resolved.trim());
       }
-      return null;
+      return resolveManagedSeparateVaultRoot(absolute, options);
     } catch {
       // A hostile resolver must degrade to the local climb, never break the turn.
     }
   }
 
-  return findNearestVaultRoot(absolute, options.maxAncestorDepth);
+  return (
+    findNearestVaultRoot(absolute, options.maxAncestorDepth) ??
+    resolveManagedSeparateVaultRoot(absolute, options)
+  );
 }
 
 /**

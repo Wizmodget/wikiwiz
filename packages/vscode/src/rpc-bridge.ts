@@ -54,6 +54,8 @@ import type {
 } from "@wikiwiz/runtime";
 
 import {
+  VSCODE_RPC_WORKER_CAN_INSTALL_EXT_FLAG,
+  VSCODE_RPC_WORKER_EXTENSION_MODE_FLAG,
   VSCODE_RPC_WORKER_FLAG,
   VSCODE_RPC_WORKER_HANDOFF_FLAG,
   VSCODE_RPC_WORKER_HOST_BRIDGE_FLAG,
@@ -116,6 +118,8 @@ export interface CreateStdioHostServiceProxyOptions {
   readonly supportsNativePicker?: boolean;
   readonly hostLabel?: string;
   readonly dispatchHandoff?: AiHandoffDispatcher;
+  readonly extensionMode?: number;
+  readonly vscodeCanInstallExtension?: boolean | (() => boolean | Promise<boolean>);
   readonly shutdownGraceMs?: number;
 }
 
@@ -430,6 +434,7 @@ export function createStdioHostServiceProxy(
   const llm = options.llm ?? createNoopLlmAdapter();
   const pending = new Map<string, PendingRpcCall>();
   let child: ChildProcessWithoutNullStreams | null = null;
+  let startingWorker: Promise<ChildProcessWithoutNullStreams> | null = null;
   let closed = false;
   let nextId = 1;
   let stderrTail = "";
@@ -613,120 +618,158 @@ export function createStdioHostServiceProxy(
     );
   };
 
-  const ensureWorker = (): ChildProcessWithoutNullStreams => {
+  const resolveCanInstallExtension = async (): Promise<boolean> => {
+    if (typeof options.vscodeCanInstallExtension === "function") {
+      try {
+        return (await options.vscodeCanInstallExtension()) === true;
+      } catch {
+        return false;
+      }
+    }
+    return options.vscodeCanInstallExtension === true;
+  };
+
+  const ensureWorker = async (): Promise<ChildProcessWithoutNullStreams> => {
     if (closed) {
       throw new WikiWizHostError("INTERNAL_ERROR", "WikiWiz RPC worker has been closed.");
     }
     if (child !== null && child.exitCode === null && !child.killed) {
       return child;
     }
+    if (startingWorker !== null) {
+      return startingWorker;
+    }
 
-    stderrTail = "";
-    const workerArgs: string[] = [
-      "--disable-warning=ExperimentalWarning",
-      options.workerScriptPath,
-      VSCODE_RPC_WORKER_FLAG,
-      "--workspace",
-      options.defaultWorkspacePath,
-    ];
-    for (const additional of options.additionalWorkspacePaths ?? []) {
-      workerArgs.push("--additional", additional);
-    }
-    if (options.workspaceRegistryPath !== undefined) {
-      workerArgs.push("--workspace-registry", options.workspaceRegistryPath);
-    }
-    if (
-      options.secretStorage !== undefined ||
-      options.openFolders !== undefined ||
-      options.pickFolder !== undefined ||
-      options.llm !== undefined ||
-      options.dispatchHandoff !== undefined
-    ) {
-      workerArgs.push(VSCODE_RPC_WORKER_HOST_BRIDGE_FLAG);
-    }
-    if (options.secretStorage !== undefined) {
-      workerArgs.push(VSCODE_RPC_WORKER_SECRETS_FLAG);
-    }
-    if (options.supportsNativePicker === true) {
-      workerArgs.push(VSCODE_RPC_WORKER_NATIVE_PICKER_FLAG);
-    }
-    if (options.hostLabel !== undefined && options.hostLabel.trim().length > 0) {
-      workerArgs.push(VSCODE_RPC_WORKER_HOST_LABEL_FLAG, options.hostLabel.trim());
-    }
-    if (options.llm !== undefined) {
-      workerArgs.push(VSCODE_RPC_WORKER_HOST_LLM_FLAG);
-      if (options.llm.isAvailable()) {
-        workerArgs.push(VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG);
+    const startPromise = (async (): Promise<ChildProcessWithoutNullStreams> => {
+      const canInstallExtension = await resolveCanInstallExtension();
+      if (closed) {
+        throw new WikiWizHostError("INTERNAL_ERROR", "WikiWiz RPC worker has been closed.");
       }
-    }
-    if (options.dispatchHandoff !== undefined) {
-      workerArgs.push(VSCODE_RPC_WORKER_HANDOFF_FLAG);
-    }
-
-    const spawned = spawn(options.nodeBin, workerArgs, {
-      env: options.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    child = spawned;
-
-    const rl = createInterface({
-      input: spawned.stdout,
-      crlfDelay: Infinity,
-    });
-    rl.on("line", (line) => handleWorkerFrame(line, spawned));
-
-    spawned.stderr.setEncoding("utf8");
-    spawned.stderr.on("data", (chunk: string) => {
-      appendStderr(chunk);
-    });
-
-    spawned.on("error", (error) => {
-      if (child === spawned) {
-        child = null;
+      if (child !== null && child.exitCode === null && !child.killed) {
+        return child;
       }
-      rl.close();
-      failAllPending(
-        new WikiWizHostError(
-          "INTERNAL_ERROR",
-          `Failed to start WikiWiz Node.js worker (${options.nodeBin}): ${error.message}`,
-        ),
-      );
-    });
 
-    spawned.on("exit", (code, signal) => {
-      if (child === spawned) {
-        child = null;
+      stderrTail = "";
+      const workerArgs: string[] = [
+        "--disable-warning=ExperimentalWarning",
+        options.workerScriptPath,
+        VSCODE_RPC_WORKER_FLAG,
+        "--workspace",
+        options.defaultWorkspacePath,
+      ];
+      for (const additional of options.additionalWorkspacePaths ?? []) {
+        workerArgs.push("--additional", additional);
       }
-      rl.close();
-      if (pending.size > 0) {
-        const detail = stderrTail.trim();
+      if (options.workspaceRegistryPath !== undefined) {
+        workerArgs.push("--workspace-registry", options.workspaceRegistryPath);
+      }
+      if (
+        options.secretStorage !== undefined ||
+        options.openFolders !== undefined ||
+        options.pickFolder !== undefined ||
+        options.llm !== undefined ||
+        options.dispatchHandoff !== undefined
+      ) {
+        workerArgs.push(VSCODE_RPC_WORKER_HOST_BRIDGE_FLAG);
+      }
+      if (options.secretStorage !== undefined) {
+        workerArgs.push(VSCODE_RPC_WORKER_SECRETS_FLAG);
+      }
+      if (options.supportsNativePicker === true) {
+        workerArgs.push(VSCODE_RPC_WORKER_NATIVE_PICKER_FLAG);
+      }
+      if (options.hostLabel !== undefined && options.hostLabel.trim().length > 0) {
+        workerArgs.push(VSCODE_RPC_WORKER_HOST_LABEL_FLAG, options.hostLabel.trim());
+      }
+      if (options.llm !== undefined) {
+        workerArgs.push(VSCODE_RPC_WORKER_HOST_LLM_FLAG);
+        if (options.llm.isAvailable()) {
+          workerArgs.push(VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG);
+        }
+      }
+      if (options.dispatchHandoff !== undefined) {
+        workerArgs.push(VSCODE_RPC_WORKER_HANDOFF_FLAG);
+      }
+      if (options.extensionMode !== undefined && Number.isInteger(options.extensionMode)) {
+        workerArgs.push(VSCODE_RPC_WORKER_EXTENSION_MODE_FLAG, String(options.extensionMode));
+      }
+      if (canInstallExtension) {
+        workerArgs.push(VSCODE_RPC_WORKER_CAN_INSTALL_EXT_FLAG);
+      }
+
+      const spawned = spawn(options.nodeBin, workerArgs, {
+        env: options.env ?? process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      child = spawned;
+
+      const rl = createInterface({
+        input: spawned.stdout,
+        crlfDelay: Infinity,
+      });
+      rl.on("line", (line) => handleWorkerFrame(line, spawned));
+
+      spawned.stderr.setEncoding("utf8");
+      spawned.stderr.on("data", (chunk: string) => {
+        appendStderr(chunk);
+      });
+
+      spawned.on("error", (error) => {
+        if (child === spawned) {
+          child = null;
+        }
+        rl.close();
         failAllPending(
           new WikiWizHostError(
             "INTERNAL_ERROR",
-            `WikiWiz Node.js worker exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}).` +
-              (detail.length > 0 ? ` ${detail}` : ""),
+            `Failed to start WikiWiz Node.js worker (${options.nodeBin}): ${error.message}`,
           ),
         );
-      }
-    });
+      });
 
-    return spawned;
+      spawned.on("exit", (code, signal) => {
+        if (child === spawned) {
+          child = null;
+        }
+        rl.close();
+        if (pending.size > 0) {
+          const detail = stderrTail.trim();
+          failAllPending(
+            new WikiWizHostError(
+              "INTERNAL_ERROR",
+              `WikiWiz Node.js worker exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}).` +
+                (detail.length > 0 ? ` ${detail}` : ""),
+            ),
+          );
+        }
+      });
+
+      return spawned;
+    })();
+
+    startingWorker = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (startingWorker === startPromise) {
+        startingWorker = null;
+      }
+    }
   };
 
-  const invokeMethod = (
+  const invokeMethod = async (
     method: WikiWizRpcMethod,
     params: unknown,
     context?: { readonly signal?: AbortSignal },
   ): Promise<unknown> => {
-    if (context?.signal?.aborted === true) {
-      return Promise.reject(createAbortError());
+    const signal = context?.signal;
+    if (signal?.aborted === true) {
+      throw createAbortError();
     }
-    let activeChild: ChildProcessWithoutNullStreams;
-    try {
-      activeChild = ensureWorker();
-    } catch (error) {
-      return Promise.reject(error);
+    const activeChild = await ensureWorker();
+    if (Boolean(signal?.aborted)) {
+      throw createAbortError();
     }
 
     const id = String(nextId);

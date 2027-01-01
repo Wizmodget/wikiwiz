@@ -167,6 +167,7 @@ interface ProposalMetadataRecord {
   readonly approvalCategory?: ApprovalCategory;
   readonly briefV2?: ProposalBriefV2;
   readonly groupKey?: string;
+  readonly replacesProposalIds?: readonly string[];
 }
 
 interface ProvenanceRefRow {
@@ -376,6 +377,16 @@ function validateProposalSubmission(submission: ProposalSubmission): void {
   if (submission.approvalCategory !== undefined && !isApprovalCategory(submission.approvalCategory)) {
     throw stagingError(`approvalCategory is not valid: ${String(submission.approvalCategory)}`);
   }
+  if (submission.replacesProposalIds !== undefined) {
+    if (
+      !Array.isArray(submission.replacesProposalIds) ||
+      submission.replacesProposalIds.some(
+        (entry) => typeof entry !== "string" || entry.trim().length === 0,
+      )
+    ) {
+      throw stagingError("replacesProposalIds must be an array of non-empty strings when provided");
+    }
+  }
 }
 
 /**
@@ -447,6 +458,9 @@ function extractSubmissionMetadata(submission: ProposalSubmission): ProposalMeta
     typeof submission.transcriptVerified === "boolean" ? submission.transcriptVerified : undefined;
   const routingTier = submission.routingTier;
   const approvalCategory = submission.approvalCategory;
+  const replacesProposalIds = Array.isArray(submission.replacesProposalIds)
+    ? [...new Set(submission.replacesProposalIds.map((id) => id.trim()).filter((id) => id.length > 0))]
+    : undefined;
 
   const hasAny =
     summary !== undefined ||
@@ -454,7 +468,8 @@ function extractSubmissionMetadata(submission: ProposalSubmission): ProposalMeta
     userDirectedQuote !== undefined ||
     transcriptVerified !== undefined ||
     routingTier !== undefined ||
-    approvalCategory !== undefined;
+    approvalCategory !== undefined ||
+    (replacesProposalIds !== undefined && replacesProposalIds.length > 0);
 
   if (!hasAny) {
     return null;
@@ -467,6 +482,9 @@ function extractSubmissionMetadata(submission: ProposalSubmission): ProposalMeta
     ...(transcriptVerified !== undefined ? { transcriptVerified } : {}),
     ...(routingTier !== undefined ? { routingTier } : {}),
     ...(approvalCategory !== undefined ? { approvalCategory } : {}),
+    ...(replacesProposalIds !== undefined && replacesProposalIds.length > 0
+      ? { replacesProposalIds }
+      : {}),
     groupKey: submission.targetNodeId,
   };
 }
@@ -552,6 +570,13 @@ function mapProposalRow(
     ...(metadata?.briefV2 !== undefined ? { briefV2: metadata.briefV2 } : {}),
     ...(typeof metadata?.groupKey === "string" && metadata.groupKey.length > 0
       ? { groupKey: metadata.groupKey }
+      : {}),
+    ...(Array.isArray(metadata?.replacesProposalIds) && metadata.replacesProposalIds.length > 0
+      ? {
+          replacesProposalIds: metadata.replacesProposalIds.filter(
+            (id): id is string => typeof id === "string" && id.trim().length > 0,
+          ),
+        }
       : {}),
   };
 }
@@ -807,6 +832,73 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     return requireProposalRecord(proposalId);
   }
 
+  /**
+   * Atomically marks replaced pending proposals on the same `targetNodeId` as `superseded` and
+   * persists the exact retired IDs on `combinedProposalId`'s metadata so Inbox hides the stale
+   * originals immediately and can restore them if the combined draft is dismissed.
+   */
+  function supersedeReplacedProposals(
+    combinedProposalId: string,
+    targetNodeId: string,
+    candidateIds: readonly string[] | undefined,
+    now: string,
+  ): void {
+    if (!Array.isArray(candidateIds) || candidateIds.length === 0) {
+      return;
+    }
+    const deduped = [
+      ...new Set(
+        candidateIds
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0 && id !== combinedProposalId),
+      ),
+    ];
+    const supersededNote = `Superseded by combined draft ${combinedProposalId}`;
+    const retiredIds: string[] = [];
+    const updateStmt = database.prepare(
+      `UPDATE proposals
+          SET status = 'superseded',
+              reviewed_at = ?,
+              reviewed_by = ?,
+              review_note = ?,
+              updated_at = ?
+        WHERE proposal_id = ? AND target_node_id = ? AND status = 'pending'`,
+    );
+    for (const id of deduped) {
+      const res = updateStmt.run(
+        now,
+        "system:combined-draft",
+        supersededNote,
+        now,
+        id,
+        targetNodeId,
+      );
+      if (Number(res.changes) > 0) {
+        retiredIds.push(id);
+      }
+    }
+    const row = database
+      .prepare("SELECT metadata_json FROM proposals WHERE proposal_id = ?")
+      .get(combinedProposalId) as { readonly metadata_json?: string | null } | undefined;
+    const existingMeta = parseMetadataJson(row?.metadata_json) ?? {};
+    const prevRetired = Array.isArray(existingMeta.replacesProposalIds)
+      ? existingMeta.replacesProposalIds.filter(
+          (id): id is string =>
+            typeof id === "string" && id.trim().length > 0 && !deduped.includes(id),
+        )
+      : [];
+    const finalRetired = [...new Set([...prevRetired, ...retiredIds])];
+    const { replacesProposalIds: _ignored, ...restMeta } = existingMeta;
+    const nextMeta: ProposalMetadataRecord =
+      finalRetired.length > 0
+        ? { ...restMeta, replacesProposalIds: finalRetired }
+        : restMeta;
+    const nextJson = Object.keys(nextMeta).length > 0 ? JSON.stringify(nextMeta) : null;
+    database
+      .prepare("UPDATE proposals SET metadata_json = ? WHERE proposal_id = ?")
+      .run(nextJson, combinedProposalId);
+  }
+
   function submitProposal(submission: ProposalSubmission): StagedProposalRecord {
     ensureOpen();
     validateProposalSubmission(submission);
@@ -827,7 +919,22 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
       return withTransaction(database, () => {
         const pendingProposalId = findPendingProposalId(fingerprint);
         if (pendingProposalId !== null) {
-          return coalescePendingProposal(pendingProposalId, provenanceRefs, metadata, baseMarkdown);
+          const coalesced = coalescePendingProposal(
+            pendingProposalId,
+            provenanceRefs,
+            metadata,
+            baseMarkdown,
+          );
+          if (submission.replacesProposalIds !== undefined && submission.replacesProposalIds.length > 0) {
+            supersedeReplacedProposals(
+              coalesced.proposalId,
+              submission.targetNodeId,
+              submission.replacesProposalIds,
+              new Date().toISOString(),
+            );
+            return requireProposalRecord(coalesced.proposalId);
+          }
+          return coalesced;
         }
         const now = new Date().toISOString();
         const proposalId = randomUUID();
@@ -864,6 +971,14 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
             metadataJson,
           );
         upsertProvenanceRefs(proposalId, provenanceRefs);
+        if (submission.replacesProposalIds !== undefined && submission.replacesProposalIds.length > 0) {
+          supersedeReplacedProposals(
+            proposalId,
+            submission.targetNodeId,
+            submission.replacesProposalIds,
+            now,
+          );
+        }
         return requireProposalRecord(proposalId);
       });
     } catch (error) {
@@ -878,7 +993,22 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
         if (pendingProposalId === null) {
           throw error;
         }
-        return coalescePendingProposal(pendingProposalId, provenanceRefs, metadata, baseMarkdown);
+        const coalesced = coalescePendingProposal(
+          pendingProposalId,
+          provenanceRefs,
+          metadata,
+          baseMarkdown,
+        );
+        if (submission.replacesProposalIds !== undefined && submission.replacesProposalIds.length > 0) {
+          supersedeReplacedProposals(
+            coalesced.proposalId,
+            submission.targetNodeId,
+            submission.replacesProposalIds,
+            new Date().toISOString(),
+          );
+          return requireProposalRecord(coalesced.proposalId);
+        }
+        return coalesced;
       });
     }
   }
@@ -1261,6 +1391,65 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     };
   }
 
+  function restoreSupersededProposals(input: {
+    readonly combinedProposalId: string;
+    readonly reviewer?: string;
+  }): readonly StagedProposalRecord[] {
+    ensureOpen();
+    if (input === null || typeof input !== "object") {
+      throw stagingError("restoreSupersededProposals input must be an object");
+    }
+    requireNonEmptyString(input.combinedProposalId, "combinedProposalId");
+    const combinedId = input.combinedProposalId.trim();
+    const expectedNote = `Superseded by combined draft ${combinedId}`;
+
+    return withTransaction(database, () => {
+      const combinedRecord = readProposal(combinedId);
+      const targetIds = new Set<string>(combinedRecord?.replacesProposalIds ?? []);
+      const noteRows = database
+        .prepare(
+          `SELECT proposal_id
+             FROM proposals
+            WHERE status = 'superseded' AND review_note = ?`,
+        )
+        .all(expectedNote) as unknown as readonly { readonly proposal_id?: unknown }[];
+      for (const row of noteRows) {
+        if (typeof row.proposal_id === "string" && row.proposal_id.length > 0) {
+          targetIds.add(row.proposal_id);
+        }
+      }
+      if (targetIds.size === 0) {
+        return [];
+      }
+
+      const now = new Date().toISOString();
+      const restored: StagedProposalRecord[] = [];
+      const restoreStmt = database.prepare(
+        `UPDATE proposals
+            SET status = 'pending',
+                reviewed_at = NULL,
+                reviewed_by = NULL,
+                review_note = NULL,
+                updated_at = ?
+          WHERE proposal_id = ? AND status = 'superseded'`,
+      );
+      for (const id of targetIds) {
+        try {
+          const res = restoreStmt.run(now, id);
+          if (Number(res.changes) > 0) {
+            restored.push(requireProposalRecord(id));
+          }
+        } catch (error) {
+          // If an identical pending fingerprint already exists, skip safely instead of failing.
+          if (!isUniqueConstraintError(error)) {
+            throw error;
+          }
+        }
+      }
+      return restored;
+    });
+  }
+
   function close(): void {
     if (closed) {
       return;
@@ -1284,6 +1473,7 @@ function buildStagingStore(database: DatabaseSync, closeDatabase: () => void): S
     reviewProposal,
     updateRejectedReason,
     retireStaleProposals,
+    restoreSupersededProposals,
     countProposalsByStatus,
     getStagingRevision,
     close,

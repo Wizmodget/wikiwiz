@@ -24,7 +24,7 @@ import type {
 import { containsDomNode } from "./custom-dropdown.js";
 
 /** Single UI version fallback aligned with the active release cut (`D016`, `WOS-97`). */
-export const WIKIWIZ_UI_VERSION = "1.1.1" as const;
+export const WIKIWIZ_UI_VERSION = "1.2.0" as const;
 
 /** Public GitHub Issues URL for quiet user feedback (`D016` §4). */
 export const WIKIWIZ_FEEDBACK_URL = "https://github.com/wizmodget/wikiwiz/issues" as const;
@@ -430,7 +430,11 @@ export function HelpMenuPopover({
             >
               {updateResult?.status === "offline"
                 ? `v${currentVersion} · ${isZh ? "离线" : "Offline"}`
-                : `v${currentVersion} · ${isZh ? "已是最新" : "Up to date"}`}
+                : updateResult?.status === "disabled"
+                  ? `v${currentVersion} · ${isZh ? "自动检查已关闭" : "Automatic checks off"}`
+                  : updateResult?.status === "error"
+                    ? `v${currentVersion} · ${isZh ? "检查失败" : "Check failed"}`
+                    : `v${currentVersion} · ${isZh ? "已是最新" : "Up to date"}`}
             </span>
           )}
         </div>

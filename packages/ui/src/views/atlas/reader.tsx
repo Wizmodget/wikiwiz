@@ -1456,7 +1456,7 @@ export function AtlasReaderPane({
               </div>
             </div>
 
-            <h1 className="ww-atlas-headline" data-atlas-node-title="true">
+            <h1 className="ww-atlas-headline" dir="auto" data-atlas-node-title="true">
               {renderHeadlineInline(headline, "reader-h1")}
             </h1>
 

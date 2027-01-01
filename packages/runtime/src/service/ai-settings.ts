@@ -740,6 +740,13 @@ export async function aiHandoffAction(
     }
   }
 
+  const fallbackMessage =
+    params.action === "combine-conflict"
+      ? "Copy this merge prompt into a chat for this project. The combined draft will appear in Inbox."
+      : params.action === "onboard-starter-pack"
+        ? "Copy this starter prompt into a chat for this project. Drafts will appear in Inbox."
+        : "Copy this prompt into a chat for this project.";
+
   const current = await deps.globalStore.read();
   return {
     dispatched: false,
@@ -748,8 +755,7 @@ export async function aiHandoffAction(
         ? "host-agent"
         : "coding-agent-handoff",
     mode: "clipboard-fallback",
-    message:
-      "Copy this prompt into your coding agent chat so your active IDE agent can complete it without extra API keys.",
+    message: fallbackMessage,
     copyablePrompt,
   };
 }

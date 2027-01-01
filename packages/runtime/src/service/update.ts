@@ -39,7 +39,7 @@ export type UpdateCheckServiceOptions = Omit<
 > &
   Pick<
     ApplySelfUpdateOptions,
-    "execFileImpl" | "applyUpdate" | "refreshInstalledHarnesses"
+    "execFileImpl" | "applyUpdate" | "refreshInstalledHarnesses" | "readFileSync"
   > & {
     /** Default host channel when a caller omits `params.hostChannel`. */
     readonly defaultHostChannel?: UpdateCheckHostChannel;

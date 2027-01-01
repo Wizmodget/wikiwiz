@@ -86,7 +86,7 @@ export const WIKIWIZ_PROTOCOL_INSTRUCTIONS = [
   "  scopes, snippet). Prefer 1-3 precise scopes (`path:`, `domain:`, `surface:`) over broad prose.",
   "- `node_read` — read one hit at `L0` (signature), `L1` (digest), or `L2` (full Markdown). Read",
   "  `L0`/`L1` first; fetch `L2` only for documents you will cite or change.",
-  "- `context_compile` — one bounded multi-node pack when the task spans several nodes.",
+  "- `wikiwiz_check` (`include_context: true`) — one bounded multi-node contextual brief alongside governing constraints when the task spans several nodes.",
   "- `graph_impact` — lineage and impact before a refactor or a supersession.",
   "",
   "## 2. Verify before you finish",

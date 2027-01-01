@@ -721,8 +721,8 @@ test("CmdkPalette renders 0ms cited passages with `Ask in chat →` handoff and 
     await flushUi();
     assert.deepEqual(receivedHandoffs, [handoffPayload]);
     assert.equal(
-      container.querySelector('[data-cmdk-ask-handoff-status="sent"]')?.textContent,
-      "Sent to chat",
+      container.querySelector('[data-cmdk-ask-handoff="true"]')?.textContent,
+      "Started in chat",
     );
 
     // Clicking the connected cited source jumps straight to Acme Org.
@@ -766,11 +766,21 @@ test("CmdkPalette renders 0ms cited passages with `Ask in chat →` handoff and 
       clipboardMock.calls.filter((c) => c.method === "ai.handoffAction").length,
       1,
     );
+    // Fallback must NEVER stealth-overwrite the user's clipboard before explicit Copy click.
+    assert.deepEqual(copiedPrompts, []);
+    const explicitCopyBtn = container.querySelector('[data-cmdk-copy-prompt="true"]');
+    assert.ok(explicitCopyBtn, "manual fallback must reveal explicit Copy prompt button");
+    assert.equal(explicitCopyBtn.textContent, "Copy prompt");
+    const viewPromptBtn = container.querySelector('[data-cmdk-view-prompt="true"]');
+    assert.ok(viewPromptBtn, "manual fallback must reveal View prompt button");
+    viewPromptBtn.click();
+    await flushUi();
+    assert.ok(container.querySelector('[data-cmdk-handoff-prompt="true"]'));
+
+    explicitCopyBtn.click();
+    await flushUi();
     assert.deepEqual(copiedPrompts, [handoffPayload.prompt]);
-    assert.equal(
-      container.querySelector('[data-cmdk-ask-handoff-status="copied"]')?.textContent,
-      "Copied for chat",
-    );
+    assert.equal(explicitCopyBtn.textContent, "Copied");
 
     // 3. `plane === "rules-only"` with no `handoff` renders calm passages with zero error banner & no handoff button.
     const rulesOnlyRpc = createMockRpc({
@@ -1422,9 +1432,16 @@ test("CmdkPalette shows honest 'Copied prompt' status when onHandoffAction retur
     handoffBtn.click();
     await flushUi();
 
+    // Never stealth-copy on fallback; only explicit click on Copy prompt writes clipboard.
+    assert.deepEqual(copiedPrompts, []);
+    const copyPromptBtn = container.querySelector('[data-cmdk-copy-prompt="true"]') as FakeElement | null;
+    assert.ok(copyPromptBtn, "clipboard-fallback must reveal explicit Copy prompt button");
+    assert.equal(copyPromptBtn.textContent, "Copy prompt");
+    copyPromptBtn.click();
+    await flushUi();
+
     assert.deepEqual(copiedPrompts, ["How do tokens work?"]);
-    const statusBadge = container.querySelector('[data-cmdk-ask-handoff-status="copied"]');
-    assert.ok(statusBadge, "clipboard-fallback must set honest copied status");
+    assert.equal(copyPromptBtn.textContent, "Copied");
   } finally {
     root.unmount();
     globals.restore();

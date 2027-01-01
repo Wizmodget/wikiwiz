@@ -43,6 +43,7 @@ import {
   ANTIGRAVITY_MESSAGE_META_KEY,
   JSONRPC_VERSION,
   MCP_APP_PROTOCOL_VERSION,
+  OPENAI_MESSAGE_META_KEY,
   WIKIWIZ_MCP_APP_BOOT_ID,
   WIKIWIZ_MCP_APP_COLOR_SCHEME_ATTRIBUTE,
   WIKIWIZ_MCP_APP_MAX_IN_FLIGHT_CALLS,
@@ -56,6 +57,8 @@ import {
 export const DEFAULT_MCP_APP_HANDSHAKE_TIMEOUT_MS = 15_000 as const;
 export const DEFAULT_MCP_APP_RPC_TIMEOUT_MS = 30_000 as const;
 export const DEFAULT_MCP_APP_BOOT_REVEAL_TIMEOUT_MS = 180 as const;
+export const DEFAULT_INLINE_MCP_APP_HEIGHT_PX = 580 as const;
+const MIN_INLINE_MCP_APP_HEIGHT_PX = 240 as const;
 
 export interface McpAppPostMessageTarget {
   postMessage(message: unknown, targetOrigin?: string): void;
@@ -76,6 +79,7 @@ export interface McpAppEventWindowLike {
 export interface McpUiHostContextLike {
   readonly theme?: "light" | "dark" | string;
   readonly displayMode?: "inline" | "fullscreen" | "pip" | string;
+  readonly availableDisplayModes?: readonly string[];
   readonly locale?: string;
   readonly styles?: {
     readonly variables?: Readonly<Record<string, string | undefined>>;
@@ -89,6 +93,12 @@ export interface McpUiHostContextLike {
     readonly height?: number;
     readonly maxHeight?: number;
   };
+  readonly safeAreaInsets?: {
+    readonly top?: number;
+    readonly right?: number;
+    readonly bottom?: number;
+    readonly left?: number;
+  };
   readonly [key: string]: unknown;
 }
 
@@ -97,6 +107,7 @@ export interface McpUiHostCapabilitiesLike {
   readonly openLinks?: Readonly<Record<string, unknown>>;
   readonly message?: Readonly<Record<string, unknown>>;
   readonly updateModelContext?: Readonly<Record<string, unknown>>;
+  readonly experimental?: Readonly<Record<string, unknown>>;
   readonly [key: string]: unknown;
 }
 
@@ -139,6 +150,45 @@ function readColorScheme(documentRef: Document): WikiWebColorScheme {
   return raw === "light" || raw === "high-contrast" ? raw : "dark";
 }
 
+function isInlineDisplayMode(context: McpUiHostContextLike | undefined): boolean {
+  return context?.displayMode === undefined || context.displayMode === "inline";
+}
+
+function resolveInlineAppHeightPx(context: McpUiHostContextLike | undefined): number {
+  const dims = context?.containerDimensions;
+  if (
+    typeof dims?.height === "number" &&
+    Number.isFinite(dims.height) &&
+    dims.height >= MIN_INLINE_MCP_APP_HEIGHT_PX
+  ) {
+    return Math.floor(dims.height);
+  }
+  if (
+    typeof dims?.maxHeight === "number" &&
+    Number.isFinite(dims.maxHeight) &&
+    dims.maxHeight >= MIN_INLINE_MCP_APP_HEIGHT_PX
+  ) {
+    return Math.min(DEFAULT_INLINE_MCP_APP_HEIGHT_PX, Math.floor(dims.maxHeight));
+  }
+  return DEFAULT_INLINE_MCP_APP_HEIGHT_PX;
+}
+
+function applyInlineFrameHeight(
+  documentRef: Document,
+  rootEl: HTMLElement,
+  heightPx: number | null,
+): void {
+  const heightValue = heightPx !== null ? `${heightPx}px` : "";
+  const apply = (el: HTMLElement | null | undefined): void => {
+    if (el !== null && el !== undefined && el.style !== undefined) {
+      el.style.height = heightValue;
+    }
+  };
+  apply(documentRef.documentElement);
+  apply(documentRef.body);
+  apply(rootEl);
+}
+
 function applyThemeAndStyles(
   documentRef: Document,
   context: McpUiHostContextLike,
@@ -175,6 +225,117 @@ function applyThemeAndStyles(
     }
     styleEl.textContent = fontCss;
   }
+
+  // Respect host safe-area insets (e.g. ChatGPT / Codex Desktop fullscreen chrome).
+  const rootEl = documentRef.getElementById(WIKIWIZ_MCP_APP_ROOT_ID) as HTMLElement | null;
+  if (rootEl !== null && rootEl.style !== undefined) {
+    const insets = context.safeAreaInsets;
+    const top = typeof insets?.top === "number" && Number.isFinite(insets.top) && insets.top > 0 ? insets.top : 0;
+    const right =
+      typeof insets?.right === "number" && Number.isFinite(insets.right) && insets.right > 0 ? insets.right : 0;
+    const bottom =
+      typeof insets?.bottom === "number" && Number.isFinite(insets.bottom) && insets.bottom > 0
+        ? insets.bottom
+        : 0;
+    const left =
+      typeof insets?.left === "number" && Number.isFinite(insets.left) && insets.left > 0 ? insets.left : 0;
+    if (top > 0 || right > 0 || bottom > 0 || left > 0) {
+      rootEl.style.padding = `${top}px ${right}px ${bottom}px ${left}px`;
+    } else if (rootEl.style.padding) {
+      rootEl.style.padding = "";
+    }
+  }
+}
+
+function parseOpenAiDeepLinkUrl(rawUrl: unknown): ParsedOpenNavigation | null {
+  if (typeof rawUrl !== "string") {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("/")) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`https://wikiwiz.local${trimmed}`);
+    const pathname = parsed.pathname.replace(/\/+$/u, "") || "/";
+    const modeParam = parsed.searchParams.get("mode")?.trim().toLowerCase();
+    const canvasMode: WikiWizCanvasMode | undefined =
+      modeParam === "flow" || modeParam === "read" ? modeParam : undefined;
+    const workspacePath = parsed.searchParams.get("workspace")?.trim() || undefined;
+    const searchQuery = parsed.searchParams.get("q") ?? undefined;
+    let target: WikiWizSpineTarget | undefined;
+    if (pathname === "/inbox" || pathname === "/catchup") {
+      target = { kind: "catchup" };
+    } else if (pathname === "/home" || pathname === "/primer" || pathname === "/") {
+      target = { kind: "primer" };
+    } else if (pathname.startsWith("/doc/")) {
+      const nodeId = decodeURIComponent(pathname.slice("/doc/".length)).trim();
+      if (nodeId.length > 0) {
+        target = { kind: "doc", nodeId };
+      }
+    }
+    if (
+      target === undefined &&
+      canvasMode === undefined &&
+      workspacePath === undefined &&
+      searchQuery === undefined
+    ) {
+      return null;
+    }
+    return {
+      ...(target !== undefined ? { target } : {}),
+      ...(canvasMode !== undefined ? { canvasMode } : {}),
+      ...(workspacePath !== undefined ? { workspacePath } : {}),
+      ...(searchQuery !== undefined ? { searchQuery } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function detectOpenAiHost(
+  hostInfo: unknown,
+  capabilities: McpUiHostCapabilitiesLike | undefined,
+): boolean {
+  const experimental = capabilities?.experimental;
+  if (
+    isPlainRecord(experimental) &&
+    (experimental["openai/message"] !== undefined ||
+      experimental["openai/modelContext"] !== undefined ||
+      experimental["openai/files"] !== undefined ||
+      experimental["openai/resource"] !== undefined)
+  ) {
+    return true;
+  }
+  if (isPlainRecord(hostInfo) && typeof hostInfo["name"] === "string") {
+    return /chatgpt|codex|openai/iu.test(hostInfo["name"]);
+  }
+  return false;
+}
+
+function detectAntigravityHost(
+  hostInfo: unknown,
+  capabilities: McpUiHostCapabilitiesLike | undefined,
+  isOpenAiHost: boolean,
+): boolean {
+  if (isOpenAiHost) {
+    return false;
+  }
+  const experimental = capabilities?.experimental;
+  if (
+    isPlainRecord(experimental) &&
+    (experimental["com.google.antigravity/message"] !== undefined ||
+      experimental["com.google.antigravity/ui"] !== undefined)
+  ) {
+    return true;
+  }
+  if (isPlainRecord(hostInfo) && typeof hostInfo["name"] === "string") {
+    const trimmed = hostInfo["name"].trim();
+    if (trimmed.length > 0) {
+      return /antigravity/iu.test(trimmed);
+    }
+  }
+  return true;
 }
 
 interface ParsedOpenNavigation {
@@ -357,6 +518,8 @@ export function mountWikiWizMcpApp(
   let initialized = false;
   let hostCapabilities: McpUiHostCapabilitiesLike | undefined;
   let hostContext: McpUiHostContextLike | undefined;
+  let isOpenAiHost = false;
+  let isAntigravityHost = true;
   let colorScheme: WikiWebColorScheme = readColorScheme(documentRef);
   let activeWorkspacePath: string | undefined;
   let cleanupAutoResize: (() => void) | undefined;
@@ -478,6 +641,65 @@ export function mountWikiWizMcpApp(
   const currentHandle = (): StandaloneMountHandle | null => handleRef;
   let queuedNavigation: ParsedOpenNavigation | null = null;
 
+  const syncDisplayModeLayout = (): void => {
+    if (disposed || !initialized) {
+      return;
+    }
+    const inlineMode = isInlineDisplayMode(hostContext);
+    if (!inlineMode) {
+      applyInlineFrameHeight(documentRef, root as HTMLElement, null);
+      if (cleanupAutoResize !== undefined) {
+        cleanupAutoResize();
+        cleanupAutoResize = undefined;
+      }
+      return;
+    }
+
+    const targetHeight = resolveInlineAppHeightPx(hostContext);
+    if (!isAntigravityHost) {
+      // Inline-card SEP-1865 hosts (e.g. Claude Desktop) may read `documentElement` height directly
+      // (`ext-apps` #69) or trap `height: 100vh` inside an initial ~150px iframe. Applying an
+      // explicit pixel height on `html`/`body`/`#wikiwiz-mcp-app-root` alongside `size-changed`
+      // breaks the 100vh circular loop while restoring `100vh` cleanly on fullscreen expansion.
+      applyInlineFrameHeight(documentRef, root as HTMLElement, targetHeight);
+    }
+
+    if (options.autoResize === false) {
+      return;
+    }
+
+    if (!isAntigravityHost) {
+      sendNotification("ui/notifications/size-changed", { height: targetHeight });
+      if (cleanupAutoResize === undefined) {
+        cleanupAutoResize = setupInlineAutoResize(
+          documentRef,
+          eventWindow,
+          () => resolveInlineAppHeightPx(hostContext),
+          (height) => {
+            if (initialized && !disposed) {
+              sendNotification("ui/notifications/size-changed", { height });
+            }
+          },
+          targetHeight,
+        );
+      }
+      return;
+    }
+
+    if (hostContext?.displayMode === "inline" && cleanupAutoResize === undefined) {
+      cleanupAutoResize = setupInlineAutoResize(
+        documentRef,
+        eventWindow,
+        () => resolveInlineAppHeightPx(hostContext),
+        (height) => {
+          if (initialized && !disposed) {
+            sendNotification("ui/notifications/size-changed", { height });
+          }
+        },
+      );
+    }
+  };
+
   const applyNavigation = (nav: ParsedOpenNavigation | null): void => {
     if (nav === null) {
       return;
@@ -588,6 +810,7 @@ export function mountWikiWizMcpApp(
     if (method === "ui/notifications/host-context-changed") {
       const update = params as McpUiHostContextLike;
       hostContext = { ...(hostContext ?? {}), ...update };
+      syncDisplayModeLayout();
       applyThemeAndStyles(documentRef, hostContext, (scheme) => {
         colorScheme = scheme;
         handleRef?.setColorScheme(scheme);
@@ -605,6 +828,11 @@ export function mountWikiWizMcpApp(
 
     if (method === "ui/notifications/tool-result") {
       applyNavigation(parseNavigationRecord(params["structuredContent"]));
+      return;
+    }
+
+    if (method === "openai/notifications/navigate") {
+      applyNavigation(parseOpenAiDeepLinkUrl(params["url"]));
     }
   };
 
@@ -632,6 +860,12 @@ export function mountWikiWizMcpApp(
       if (isPlainRecord(initRaw["hostCapabilities"])) {
         hostCapabilities = initRaw["hostCapabilities"] as McpUiHostCapabilitiesLike;
       }
+      isOpenAiHost = detectOpenAiHost(initRaw["hostInfo"], hostCapabilities);
+      isAntigravityHost = detectAntigravityHost(
+        initRaw["hostInfo"],
+        hostCapabilities,
+        isOpenAiHost,
+      );
       if (isPlainRecord(initRaw["hostContext"])) {
         hostContext = initRaw["hostContext"] as McpUiHostContextLike;
         applyThemeAndStyles(documentRef, hostContext, (scheme) => {
@@ -641,11 +875,16 @@ export function mountWikiWizMcpApp(
         if (typeof hostContext.locale === "string" && hostContext.locale.trim().length > 0) {
           currentHandle()?.update({ host: { locale: hostContext.locale.trim() } });
         }
+        const deepLink = hostContext["openai/deepLink"];
+        if (isPlainRecord(deepLink)) {
+          applyNavigation(parseOpenAiDeepLinkUrl(deepLink["url"]));
+        }
       }
     }
 
     currentHandle()?.update({
       host: {
+        updateChannel: isAntigravityHost ? "antigravity" : "cli",
         supportsCodingAgentHandoff: true,
         codingAgentHandoffMode:
           hostCapabilities?.message !== undefined ? "direct-chat" : "clipboard-prompt",
@@ -655,13 +894,30 @@ export function mountWikiWizMcpApp(
     sendNotification("ui/notifications/initialized", {});
     initialized = true;
     dismissBootPlaceholder();
+    syncDisplayModeLayout();
 
-    if (options.autoResize !== false && hostContext?.displayMode === "inline") {
-      cleanupAutoResize = setupInlineAutoResize(documentRef, eventWindow, (width, height) => {
-        if (initialized && !disposed) {
-          sendNotification("ui/notifications/size-changed", { width, height });
-        }
-      });
+    const availableModes = hostContext?.availableDisplayModes;
+    if (
+      !isOpenAiHost &&
+      !isAntigravityHost &&
+      isInlineDisplayMode(hostContext) &&
+      Array.isArray(availableModes) &&
+      availableModes.includes("fullscreen")
+    ) {
+      // Inline-first SEP-1865 hosts (e.g. Claude Desktop): opportunistically request a fuller
+      // canvas on mount without blocking hydration or surfacing errors if the host requires a
+      // user gesture to expand.
+      void sendHostRequest("ui/request-display-mode", { mode: "fullscreen" }, 3_000)
+        .then((res) => {
+          if (disposed || !isPlainRecord(res) || typeof res["mode"] !== "string") {
+            return;
+          }
+          hostContext = { ...(hostContext ?? {}), displayMode: res["mode"] };
+          syncDisplayModeLayout();
+        })
+        .catch(() => {
+          // Stay cleanly in inline mode if the host declines programmatic expansion.
+        });
     }
   })();
   // Prevent unhandled rejection noise if the frame is torn down mid-handshake; individual RPC
@@ -721,16 +977,26 @@ export function mountWikiWizMcpApp(
 
     if (canSendMessage) {
       try {
+        const messageMeta = isOpenAiHost
+          ? {
+              [OPENAI_MESSAGE_META_KEY]: {
+                target: params.target === "current" ? "active" : "new",
+                send: true,
+              },
+            }
+          : isAntigravityHost
+            ? {
+                [ANTIGRAVITY_MESSAGE_META_KEY]: {
+                  target: params.target ?? "new",
+                },
+              }
+            : undefined;
         await sendHostRequest(
           "ui/message",
           {
             role: "user",
             content: [{ type: "text", text: result.copyablePrompt }],
-            _meta: {
-              [ANTIGRAVITY_MESSAGE_META_KEY]: {
-                target: params.target ?? "new",
-              },
-            },
+            ...(messageMeta !== undefined ? { _meta: messageMeta } : {}),
           },
           10_000,
           signal,
@@ -920,27 +1186,27 @@ export function mountWikiWizMcpApp(
 function setupInlineAutoResize(
   documentRef: Document,
   eventWindow: McpAppEventWindowLike | null,
-  onResize: (width: number, height: number) => void,
+  getTargetHeight: () => number,
+  onResize: (height: number) => void,
+  initialHeight = 0,
 ): () => void {
   const ResizeObserverCtor = (
     globalThis as { ResizeObserver?: typeof ResizeObserver }
   ).ResizeObserver;
-  let lastWidth = 0;
-  let lastHeight = 0;
+  let lastHeight = initialHeight;
   let scheduled = false;
 
   const measure = (): void => {
     scheduled = false;
-    const width = Math.max(320, Math.ceil(eventWindow?.innerWidth ?? 720));
+    const minHeight = getTargetHeight();
     const rectHeight =
       typeof documentRef.documentElement.getBoundingClientRect === "function"
         ? Math.ceil(documentRef.documentElement.getBoundingClientRect().height)
-        : 640;
-    const height = Math.max(560, rectHeight);
-    if (width !== lastWidth || height !== lastHeight) {
-      lastWidth = width;
+        : minHeight;
+    const height = Math.max(minHeight, rectHeight);
+    if (height !== lastHeight) {
       lastHeight = height;
-      onResize(width, height);
+      onResize(height);
     }
   };
 

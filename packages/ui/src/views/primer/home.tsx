@@ -445,10 +445,10 @@ export function ZeroProjectWelcomeView({
           return;
         }
         if (typeof rpc.registerWorkspace === "function") {
-          const fallbackName = displayName?.trim() || humanizeFolderBasename(cleanPath);
+          const explicitName = displayName?.trim() ?? "";
           const result = await rpc.registerWorkspace({
             workspacePath: cleanPath,
-            ...(fallbackName.length > 0 ? { name: fallbackName } : {}),
+            ...(explicitName.length > 0 ? { name: explicitName } : {}),
           });
           if (!mountedRef.current) {
             return;
@@ -485,7 +485,8 @@ export function ZeroProjectWelcomeView({
         return;
       }
       if (!picked.cancelled && picked.folderPath) {
-        await openFolderPath(picked.folderPath, picked.displayName);
+        // Omit auto-derived folder basename so existing initialized vaults keep their custom name.
+        await openFolderPath(picked.folderPath);
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -573,7 +574,10 @@ export function ZeroProjectWelcomeView({
                       data-welcome-open-folder={folder.folderPath}
                       disabled={busy}
                       onClick={() => {
-                        void openFolderPath(folder.folderPath, folder.displayName);
+                        void openFolderPath(
+                          folder.folderPath,
+                          isReady ? undefined : folder.displayName,
+                        );
                       }}
                     >
                       {actionLabel}
@@ -980,19 +984,15 @@ export function PrimerOnboardingView({
             ? "clipboard-prompt"
             : "direct-chat";
 
-        let copiedToClipboard = false;
-        if (resolvedMode === "clipboard-prompt") {
-          copiedToClipboard = await copyTextToClipboard(copyablePrompt, {
-            hostCopyText: copyText,
-            preferHostFirst: preferHostCopyFirst,
-          });
-        }
+        // Never auto-copy to clipboard behind the user's back; let the explicit Copy button
+        // on the listening card write to the clipboard only when clicked.
+        const copiedToClipboard = false;
 
         const message =
           res && typeof res.message === "string" && res.message.trim().length > 0
             ? res.message.trim()
             : resolvedMode === "clipboard-prompt"
-              ? tr("handoffBadgePromptCopied")
+              ? tr("handoffTitleClipboard", { project: cleanName })
               : tr("onboardingHandoffDone");
 
         if (mountedRef.current) {
@@ -2108,7 +2108,7 @@ export function HomeView({
               </span>
               <h1 className="ww-home-onboarding-title">
                 {isClipboard
-                  ? tr("handoffTitleClipboard")
+                  ? tr("handoffTitleClipboard", { project: activeHandoff.projectName })
                   : tr("handoffTitleDirect", { host: activeHandoff.hostLabel })}
               </h1>
               <p className="ww-home-onboarding-lede">

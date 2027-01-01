@@ -28,8 +28,10 @@ import {
   evaluateEligibility,
   formatSupersessionTombstone,
   matchNodeScopes,
+  openIndexStoreInMemory,
   parseScopeSelectors,
 } from "@wikiwiz/core";
+import { resolveDirectionalVaultSnapshot } from "@wikiwiz/core/compiler/compiler.js";
 import type {
   NodeInvariants,
   NodeType,
@@ -646,7 +648,9 @@ export function renderCheckOutputWithStats(input: {
         buildCheckContextSection(input, tier),
         "No matching landmine, ratified decision, invariant, killed approach, or spec governs these paths or scopes.",
         buildRelatedSection(input.relatedDocs, tier),
-        "Re-run `wikiwiz_check` once you know the exact files you will edit.",
+        input.checkedPaths.length > 0
+          ? "These files are unguarded — edit directly with no follow-up `wikiwiz_check` needed."
+          : "Re-run `wikiwiz_check` once you know the exact files you will edit.",
       ]);
       const contextSection = buildIncludedContextSection(
         input.includedContextMarkdown,
@@ -877,121 +881,142 @@ export function createWikiWizCheckTool(deps: HostToolDependencies) {
       try {
         const prepared = runtime.prepare(context.signal);
         assertNotAborted(context.signal);
-        const snapshot = prepared.snapshot;
-
-        const fullPlan =
-          changesSummary === undefined ? planSummary : `${planSummary} (changes: ${changesSummary})`;
-        const constraints = resolveCheckConstraints(snapshot, resolvedScopes, {
-          posture,
-          planSummary: fullPlan,
+        const directional = resolveDirectionalVaultSnapshot({
+          snapshot: prepared.snapshot,
+          includeInherited: true,
+          mode: runtime.mode,
+          overlayDirtyPrimaryWorktree: runtime.overlayDirtyPrimaryWorktree,
         });
-        const tombstones = resolveCheckTombstones(snapshot, resolvedScopes, posture);
-        const status: WikiWizCheckToolOutput["status"] =
-          constraints.length > 0 || tombstones.length > 0 ? "review-constraints" : "clear";
+        const snapshot = directional.snapshot;
+        const needsEphemeralIndex = directional.changed;
+        const activeIndexStore = needsEphemeralIndex
+          ? openIndexStoreInMemory()
+          : prepared.indexStore;
+        try {
+          if (needsEphemeralIndex) {
+            activeIndexStore.rebuildFromSnapshot(snapshot);
+          }
 
-        // `D015`: non-blocking recall of the `architecture` / `playbook` / `vision` /
-        // `strategic-bet` / `principle` / `home` docs this plan is likely to invalidate. Scope match
-        // and FTS keyword recall are joined; neither changes `status` or edit friction (`D008`).
-        const relatedDocs = resolveCheckRelatedDocs({
-          snapshot,
-          callerScopes: resolvedScopes,
-          queryText: fullPlan,
-          posture,
-          searchFts: (queryText) => {
+          const fullPlan =
+            changesSummary === undefined
+              ? planSummary
+              : `${planSummary} (changes: ${changesSummary})`;
+          const constraints = resolveCheckConstraints(snapshot, resolvedScopes, {
+            posture,
+            planSummary: fullPlan,
+          });
+          const tombstones = resolveCheckTombstones(snapshot, resolvedScopes, posture);
+          const status: WikiWizCheckToolOutput["status"] =
+            constraints.length > 0 || tombstones.length > 0 ? "review-constraints" : "clear";
+
+          // `D015`: non-blocking recall of the `architecture` / `playbook` / `vision` /
+          // `strategic-bet` / `principle` / `home` docs this plan is likely to invalidate. Scope match
+          // and FTS keyword recall are joined; neither changes `status` or edit friction (`D008`).
+          const relatedDocs = resolveCheckRelatedDocs({
+            snapshot,
+            callerScopes: resolvedScopes,
+            queryText: fullPlan,
+            posture,
+            searchFts: (queryText) => {
+              try {
+                return activeIndexStore.searchFts({
+                  queryText,
+                  limit: RELATED_DOC_FTS_OVERFETCH,
+                  allowedTypes: RELATED_DOC_TYPES,
+                });
+              } catch {
+                return [];
+              }
+            },
+          });
+
+          let rawIncludedContext: string | undefined;
+          if (includeContext) {
             try {
-              return prepared.indexStore.searchFts({
-                queryText,
-                limit: RELATED_DOC_FTS_OVERFETCH,
-                allowedTypes: RELATED_DOC_TYPES,
-              });
+              const compiled = runtime.compile(
+                {
+                  scopes: resolvedScopes,
+                  audiencePosture: posture,
+                  tokenBudget: WIKIWIZ_CHECK_INCLUDE_CONTEXT_TOKEN_BUDGET,
+                  queryText: fullPlan,
+                },
+                context.signal,
+              );
+              rawIncludedContext = compiled.pack.renderedMarkdown;
             } catch {
-              return [];
+              // Compiled context is additive; never fail a guardrail check if compile cannot run.
+              rawIncludedContext = undefined;
             }
-          },
-        });
+          }
 
-        let rawIncludedContext: string | undefined;
-        if (includeContext) {
-          try {
-            const compiled = runtime.compile(
-              {
-                scopes: resolvedScopes,
-                audiencePosture: posture,
-                tokenBudget: WIKIWIZ_CHECK_INCLUDE_CONTEXT_TOKEN_BUDGET,
+          const rendered = renderCheckOutputWithStats({
+            status,
+            planSummary: fullPlan,
+            checkedPaths: paths,
+            resolvedScopes,
+            constraints,
+            ...(relatedDocs.length > 0 ? { relatedDocs } : {}),
+            tombstones,
+            posture,
+            ...(rawIncludedContext !== undefined
+              ? { includedContextMarkdown: rawIncludedContext }
+              : {}),
+          });
+          assertWithinPrunerBudget(rendered.markdown, `${WIKIWIZ_CHECK_TOOL_NAME} render`);
+
+          // Feed `context_misses` telemetry when a check clears an uncovered `path:` scope (`WOS-203`).
+          const hasPathScope =
+            paths.length > 0 || explicitScopes.some((scope) => scope.startsWith("path:"));
+          let contextMissRecorded: boolean | undefined;
+          if (status === "clear" && hasPathScope) {
+            const recorded = withWorkspaceTelemetry(workspacePath, (handle) => {
+              handle.telemetryStore.recordContextMiss({
+                workspaceId: snapshot.manifest.workspace.id,
+                reason: "zero-governing-nodes",
+                requestedScopes: resolvedScopes,
                 queryText: fullPlan,
-              },
-              context.signal,
-            );
-            rawIncludedContext = compiled.pack.renderedMarkdown;
-          } catch {
-            // Compiled context is additive; never fail a guardrail check if compile cannot run.
-            rawIncludedContext = undefined;
+              });
+              return true;
+            });
+            contextMissRecorded = recorded === true;
+          }
+
+          // `D008` / `WOS-54`: a *successful* check unlocks mutations of every guardrail it resolved
+          // for this session and satisfies the post-edit verification the Git gate waits for.
+          const ledger =
+            deps.resolveLedger?.(workspacePath) ??
+            deps.ledger ??
+            getDefaultSessionGuardrailLedger();
+          ledger.recordCheck(sessionKeyForContext(context), {
+            paths,
+            ...(explicitScopes.length > 0 ? { scopes: explicitScopes } : {}),
+            nodeIds: constraints.map((constraint) => constraint.nodeId),
+            workspacePath,
+          });
+
+          return {
+            workspaceId: snapshot.manifest.workspace.id,
+            sourceRef: snapshot.sourceRef,
+            commitSha: snapshot.commitSha,
+            status,
+            checkedPaths: paths,
+            resolvedScopes,
+            constraints,
+            ...(relatedDocs.length > 0 ? { relatedDocs } : {}),
+            tombstones,
+            checklistMarkdown: rendered.markdown,
+            ...(contextMissRecorded !== undefined ? { contextMissRecorded } : {}),
+            ...(rendered.includedContextMarkdown !== undefined
+              ? { includedContextMarkdown: rendered.includedContextMarkdown }
+              : {}),
+            rankedCompactionMode: rendered.rankedCompactionMode,
+            compactedTailCount: rendered.compactedTailCount,
+          };
+        } finally {
+          if (needsEphemeralIndex) {
+            activeIndexStore.close();
           }
         }
-
-        const rendered = renderCheckOutputWithStats({
-          status,
-          planSummary: fullPlan,
-          checkedPaths: paths,
-          resolvedScopes,
-          constraints,
-          ...(relatedDocs.length > 0 ? { relatedDocs } : {}),
-          tombstones,
-          posture,
-          ...(rawIncludedContext !== undefined
-            ? { includedContextMarkdown: rawIncludedContext }
-            : {}),
-        });
-        assertWithinPrunerBudget(rendered.markdown, `${WIKIWIZ_CHECK_TOOL_NAME} render`);
-
-        // Feed `context_misses` telemetry when a check clears an uncovered `path:` scope (`WOS-203`).
-        const hasPathScope =
-          paths.length > 0 || explicitScopes.some((scope) => scope.startsWith("path:"));
-        let contextMissRecorded: boolean | undefined;
-        if (status === "clear" && hasPathScope) {
-          const recorded = withWorkspaceTelemetry(workspacePath, (handle) => {
-            handle.telemetryStore.recordContextMiss({
-              workspaceId: snapshot.manifest.workspace.id,
-              reason: "zero-governing-nodes",
-              requestedScopes: resolvedScopes,
-              queryText: fullPlan,
-            });
-            return true;
-          });
-          contextMissRecorded = recorded === true;
-        }
-
-        // `D008` / `WOS-54`: a *successful* check unlocks mutations of every guardrail it resolved
-        // for this session and satisfies the post-edit verification the Git gate waits for.
-        const ledger =
-          deps.resolveLedger?.(workspacePath) ??
-          deps.ledger ??
-          getDefaultSessionGuardrailLedger();
-        ledger.recordCheck(sessionKeyForContext(context), {
-          paths,
-          ...(explicitScopes.length > 0 ? { scopes: explicitScopes } : {}),
-          nodeIds: constraints.map((constraint) => constraint.nodeId),
-          workspacePath,
-        });
-
-        return {
-          workspaceId: snapshot.manifest.workspace.id,
-          sourceRef: snapshot.sourceRef,
-          commitSha: snapshot.commitSha,
-          status,
-          checkedPaths: paths,
-          resolvedScopes,
-          constraints,
-          ...(relatedDocs.length > 0 ? { relatedDocs } : {}),
-          tombstones,
-          checklistMarkdown: rendered.markdown,
-          ...(contextMissRecorded !== undefined ? { contextMissRecorded } : {}),
-          ...(rendered.includedContextMarkdown !== undefined
-            ? { includedContextMarkdown: rendered.includedContextMarkdown }
-            : {}),
-          rankedCompactionMode: rendered.rankedCompactionMode,
-          compactedTailCount: rendered.compactedTailCount,
-        };
       } finally {
         runtime.close();
       }

@@ -886,3 +886,43 @@ test("WOS-151: single-column 660px Inbox feed, zero <select>, zero Refresh, zero
     env.restore();
   }
 });
+
+test("Inbox queue cards avoid doubled bottom divider lines while preserving inline hunk dividers", () => {
+  // Queue cards strip the flat brief bottom border and omit a redundant action-bar top border.
+  assert.match(
+    INBOX_VIEW_CSS,
+    /\.ww-inbox-card\s+\.ww-read-brief-v2-flat\s*\{[^}]*border-bottom:\s*none/u,
+  );
+  const actionsRule = /\.ww-inbox-card-actions\s*\{([^}]*)\}/u.exec(INBOX_VIEW_CSS);
+  assert.ok(actionsRule, ".ww-inbox-card-actions rule exists");
+  assert.doesNotMatch(
+    actionsRule[1] ?? "",
+    /border-top\s*:/u,
+    ".ww-inbox-card-actions must not paint a redundant top border inside Inbox queue cards",
+  );
+
+  // Feed item hairlines only separate adjacent ungrouped cards so grouped rounded cards never
+  // collide with a flat hairline at their top or bottom edge.
+  assert.match(
+    INBOX_VIEW_CSS,
+    /\.ww-inbox-cards\s*>\s*li:not\(\.ww-inbox-group\)\s*\+\s*li:not\(\.ww-inbox-group\)\s*\{[^}]*border-top:\s*1px solid/u,
+  );
+  assert.doesNotMatch(
+    INBOX_VIEW_CSS,
+    /\.ww-inbox-cards\s*>\s*li\s*\+\s*li\s*\{/u,
+  );
+  const activeGroupRowRule =
+    /\.ww-inbox-group-row\[data-inbox-card-active="true"\]\s*\{([^}]*)\}/u.exec(INBOX_VIEW_CSS);
+  assert.ok(activeGroupRowRule, "active grouped row rule exists");
+  assert.doesNotMatch(
+    activeGroupRowRule[1] ?? "",
+    /box-shadow\s*:/u,
+    "active grouped row must not add an inset 1px box-shadow border inside the group frame",
+  );
+
+  // Inline document hunks (outside .ww-inbox-card) keep the flat brief bottom separator.
+  assert.match(
+    INBOX_VIEW_CSS,
+    /(?:^|\n)\.ww-read-brief-v2-flat\s*\{[^}]*border-bottom:\s*1px solid/u,
+  );
+});

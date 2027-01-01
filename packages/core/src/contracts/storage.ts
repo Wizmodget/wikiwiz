@@ -254,6 +254,14 @@ export interface StagingStoreContract {
     readonly reviewedBy?: string;
     readonly reason?: string;
   }): readonly StagedProposalRecord[];
+  /**
+   * Restores pending proposals that were marked `superseded` when `combinedProposalId` was staged
+   * (e.g. if the human dismisses the combined draft and chooses `Restore earlier drafts`).
+   */
+  restoreSupersededProposals?(input: {
+    readonly combinedProposalId: string;
+    readonly reviewer?: string;
+  }): readonly StagedProposalRecord[];
   close(): void;
 }
 

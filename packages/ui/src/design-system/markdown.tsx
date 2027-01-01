@@ -379,7 +379,7 @@ export function renderRichInline(
           ? "ww-prose-inline-code ww-prose-inline-code-short"
           : "ww-prose-inline-code";
         out.push(
-          <code key={`${keyPrefix}-code-${tokenCounter++}`} className={codeClassName}>
+          <code key={`${keyPrefix}-code-${tokenCounter++}`} className={codeClassName} dir="ltr">
             {codeContent}
           </code>,
         );
@@ -595,6 +595,7 @@ export function RichMarkdownArticle({
                 <h2
                   key={key}
                   id={anchorId}
+                  dir="auto"
                   className={withHighlight("ww-prose-h2", anchorId)}
                   data-atlas-markdown-heading={block.level}
                   data-section-anchor={anchorId}
@@ -607,6 +608,7 @@ export function RichMarkdownArticle({
                 <h3
                   key={key}
                   id={anchorId}
+                  dir="auto"
                   className={withHighlight("ww-prose-h3", anchorId)}
                   data-atlas-markdown-heading={block.level}
                   data-section-anchor={anchorId}
@@ -619,6 +621,7 @@ export function RichMarkdownArticle({
                 <h4
                   key={key}
                   id={anchorId}
+                  dir="auto"
                   className={withHighlight("ww-prose-h4", anchorId)}
                   data-atlas-markdown-heading={block.level}
                   data-section-anchor={anchorId}
@@ -643,6 +646,7 @@ export function RichMarkdownArticle({
               <p
                 key={key}
                 id={nonHeadingAnchor}
+                dir="auto"
                 className={withHighlight("ww-prose-p", nonHeadingAnchor)}
                 data-section-anchor={nonHeadingAnchor}
               >
@@ -655,17 +659,17 @@ export function RichMarkdownArticle({
               const subLines = itemText.split("\n• ");
               if (subLines.length === 1) {
                 return (
-                  <li key={`${key}-li-${itemIdx}`} className="ww-prose-li">
+                  <li key={`${key}-li-${itemIdx}`} dir="auto" className="ww-prose-li">
                     {renderRichInline(itemText, ctx, `${key}-li-${itemIdx}`)}
                   </li>
                 );
               }
               return (
-                <li key={`${key}-li-${itemIdx}`} className="ww-prose-li">
+                <li key={`${key}-li-${itemIdx}`} dir="auto" className="ww-prose-li">
                   {renderRichInline(subLines[0] ?? "", ctx, `${key}-li-${itemIdx}-head`)}
                   <div className="ww-prose-sublist">
                     {subLines.slice(1).map((sub, subIdx) => (
-                      <div key={`${key}-li-${itemIdx}-sub-${subIdx}`} className="ww-prose-subli">
+                      <div key={`${key}-li-${itemIdx}-sub-${subIdx}`} dir="auto" className="ww-prose-subli">
                         <span className="ww-prose-subbullet" aria-hidden="true">
                           •
                         </span>
@@ -703,9 +707,9 @@ export function RichMarkdownArticle({
 
           case "quote":
             return (
-              <blockquote key={key} className="ww-prose-quote">
+              <blockquote key={key} dir="auto" className="ww-prose-quote">
                 {block.lines.map((line, lIdx) => (
-                  <p key={`${key}-q-${lIdx}`} className="ww-prose-quote-line">
+                  <p key={`${key}-q-${lIdx}`} dir="auto" className="ww-prose-quote-line">
                     {renderRichInline(line, ctx, `${key}-q-${lIdx}`)}
                   </p>
                 ))}
@@ -714,11 +718,11 @@ export function RichMarkdownArticle({
 
           case "code":
             return (
-              <div key={key} className="ww-prose-code-block">
+              <div key={key} dir="ltr" className="ww-prose-code-block">
                 {block.language.length > 0 ? (
                   <div className="ww-prose-code-header">{block.language}</div>
                 ) : null}
-                <pre className="ww-prose-pre" data-atlas-markdown-code={block.language}>
+                <pre className="ww-prose-pre" dir="ltr" data-atlas-markdown-code={block.language}>
                   <code>{block.text}</code>
                 </pre>
               </div>
@@ -733,7 +737,12 @@ export function RichMarkdownArticle({
                       {block.headers.map((hdr, colIdx) => (
                         <th
                           key={`${key}-th-${colIdx}`}
-                          style={{ textAlign: block.alignments[colIdx] ?? "left" }}
+                          dir="auto"
+                          style={
+                            block.alignments[colIdx]
+                              ? { textAlign: block.alignments[colIdx] }
+                              : undefined
+                          }
                         >
                           {renderRichInline(hdr, ctx, `${key}-th-${colIdx}`)}
                         </th>
@@ -746,7 +755,12 @@ export function RichMarkdownArticle({
                         {row.map((cell, colIdx) => (
                           <td
                             key={`${key}-td-${rIdx}-${colIdx}`}
-                            style={{ textAlign: block.alignments[colIdx] ?? "left" }}
+                            dir="auto"
+                            style={
+                              block.alignments[colIdx]
+                                ? { textAlign: block.alignments[colIdx] }
+                                : undefined
+                            }
                           >
                             {renderRichInline(cell, ctx, `${key}-td-${rIdx}-${colIdx}`)}
                           </td>

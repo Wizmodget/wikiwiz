@@ -180,7 +180,7 @@ export function cleanUntruncatedPlainProse(raw: string): string {
     return "";
   }
   if (cleaned.length <= PROPOSAL_BRIEF_FIELD_MAX_CHARS) {
-    return /[.!?]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
+    return /[.!?。！？।॥؟]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
   }
   // Only reached on pathological > 1,200-char inputs: cut cleanly at the last complete sentence.
   const slice = cleaned.slice(0, PROPOSAL_BRIEF_FIELD_MAX_CHARS);
@@ -188,6 +188,11 @@ export function cleanUntruncatedPlainProse(raw: string): string {
     slice.lastIndexOf(". "),
     slice.lastIndexOf("! "),
     slice.lastIndexOf("? "),
+    slice.lastIndexOf("। "),
+    slice.lastIndexOf("؟ "),
+    slice.lastIndexOf("。"),
+    slice.lastIndexOf("！"),
+    slice.lastIndexOf("？"),
   );
   if (lastPeriod >= 240) {
     return slice.slice(0, lastPeriod + 1).trim();
@@ -924,7 +929,7 @@ function splitCompleteSentences(text: string): readonly string[] {
   if (trimmedInput.length === 0) {
     return [];
   }
-  const boundaryPattern = /[.!?]+['")\]”’]*(?=\s+|$)/gu;
+  const boundaryPattern = /(?:[.!?।॥؟]+['")\]”’]*(?=\s+|$)|[。！？]+['")\]”’」』】]*)/gu;
   const sentences: string[] = [];
   let startIndex = 0;
   for (const match of trimmedInput.matchAll(boundaryPattern)) {
@@ -957,7 +962,7 @@ function normalizeBriefV2Prose(raw: string): string {
   if (cleaned.length === 0) {
     return "";
   }
-  return /[.!?]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
+  return /[.!?。！？।॥؟]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
 }
 
 function cleanDisplayTitleForComparison(rawTitle: string): string {

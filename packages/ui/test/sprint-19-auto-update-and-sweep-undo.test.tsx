@@ -311,13 +311,16 @@ test("WOS-210: UpdateBanner renders all 5 states with zero duplicate commands an
     extBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
     assert.equal(openedExt, 1);
 
-    // 4c. Fallback: local source / DSH
+    // 4c. Fallback: local source / DSH — even when legacy `upgradeCommand` is populated alongside
+    // `manualUpgradeCommand: null` (exact payload returned by `checkForUpdates` for source-checkout).
     root.render(
       <UpdateBanner
         result={makeUpdateResult({
           canSelfUpdate: false,
           installProvenance: "source-checkout",
-          upgradeCommand: null,
+          upgradeCommand: "npm install -g wikiwiz",
+          manualUpgradeCommand: null,
+          selfUpdateUnsupportedReason: "Installed from local source.",
         })}
         t={t}
         onDismiss={() => {}}
@@ -325,6 +328,49 @@ test("WOS-210: UpdateBanner renders all 5 states with zero duplicate commands an
     );
     flushPendingWork();
     assert.match(container.textContent, /Installed from local source\./u);
+    assert.equal(
+      container.textContent.includes("npm install -g wikiwiz"),
+      false,
+      "source-checkout must never render npm install -g wikiwiz command chip",
+    );
+    assert.equal(
+      container.querySelector('[data-wikiwiz-update-action="copy-command"]'),
+      null,
+      "source-checkout must not show a Copy command button",
+    );
+
+    // 4d. Fallback: source-checkout still suppresses command chip even when manualUpgradeCommand is omitted.
+    root.render(
+      <UpdateBanner
+        result={makeUpdateResult({
+          canSelfUpdate: false,
+          installProvenance: "source-checkout",
+          upgradeCommand: "npm install -g wikiwiz",
+        })}
+        t={t}
+        onDismiss={() => {}}
+      />,
+    );
+    flushPendingWork();
+    assert.match(container.textContent, /Installed from local source\./u);
+    assert.equal(container.textContent.includes("npm install -g wikiwiz"), false);
+
+    // 4e. Fallback: pnpm global prefers `manualUpgradeCommand` over legacy `upgradeCommand`.
+    root.render(
+      <UpdateBanner
+        result={makeUpdateResult({
+          canSelfUpdate: false,
+          installProvenance: "npm-global",
+          upgradeCommand: "npm install -g wikiwiz",
+          manualUpgradeCommand: "pnpm add -g wikiwiz",
+        })}
+        t={t}
+        onDismiss={() => {}}
+      />,
+    );
+    flushPendingWork();
+    assert.match(container.textContent, /pnpm add -g wikiwiz/u);
+    assert.equal(container.textContent.includes("npm install -g wikiwiz"), false);
 
     // 5. Error + Retry
     root.render(
@@ -429,6 +475,28 @@ test("WOS-210: Settings -> Updates renders honest status without false Up to dat
     assert.ok(btn);
     btn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
     assert.equal(applyCount, 1);
+
+    // pnpm global fallback prefers manualUpgradeCommand over legacy upgradeCommand
+    root.render(
+      <SettingsModal
+        open={true}
+        t={t}
+        locale="en"
+        workspace={workspace}
+        workspaces={[workspace]}
+        initialTab="updates"
+        initialUpdateResult={makeUpdateResult({
+          canSelfUpdate: false,
+          installProvenance: "npm-global",
+          upgradeCommand: "npm install -g wikiwiz",
+          manualUpgradeCommand: "pnpm add -g wikiwiz",
+        })}
+        onClose={() => {}}
+      />,
+    );
+    flushPendingWork();
+    assert.match(container.textContent, /pnpm add -g wikiwiz/u);
+    assert.equal(container.textContent.includes("npm install -g wikiwiz"), false);
 
     root.unmount();
   } finally {

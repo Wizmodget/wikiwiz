@@ -76,6 +76,12 @@ describe("wikiwiz-dsh-plugin manifest, assets & Cut 2 contracts", () => {
 
     assert.equal(pkgJson.dsh?.manifestVersion, DSH_MANIFEST_VERSION);
     assert.equal(pkgJson.dsh?.bundle?.patch, "./cordis.patch.yml");
+    assert.ok(
+      Array.isArray(pkgJson.keywords) &&
+        pkgJson.keywords.includes("dsh-plugin") &&
+        pkgJson.keywords.includes("deepseek-harness"),
+      "package.json keywords must include dsh-plugin and deepseek-harness for DSH auto-indexers",
+    );
     assert.equal(pkgJson.dsh?.client?.platform, "web");
     assert.deepEqual(pkgJson.dsh?.client?.inject, [
       "@deepseek-ai/dsh-client-connection",
@@ -125,6 +131,8 @@ describe("wikiwiz-dsh-plugin manifest, assets & Cut 2 contracts", () => {
     assert.deepEqual(zhJson.meta, zhMessages.meta);
     assert.equal(enJson.meta.title, "WikiWiz");
     assert.equal(zhJson.meta.title, "WikiWiz");
+    assert.equal(enJson.meta.description.includes("WizOS"), false);
+    assert.equal(zhJson.meta.description.includes("WizOS"), false);
   });
 
   it("locks SDK constants, defineTool parameter compilation, pruner headroom, and UTF-8 token parity", () => {
@@ -206,7 +214,9 @@ describe("wikiwiz-dsh-plugin manifest, assets & Cut 2 contracts", () => {
     for (const method of WIKIWIZ_RPC_METHODS) {
       assert.equal(isWikiWizRpcMethod(method), true);
     }
-    assert.equal(WIKIWIZ_RPC_METHODS.length, 50);
+    assert.equal(WIKIWIZ_RPC_METHODS.length, 52);
+    assert.equal(isWikiWizRpcMethod("proposals.draftCombined"), true);
+    assert.equal(isWikiWizRpcMethod("proposals.restoreSuperseded"), true);
     assert.equal(isWikiWizRpcMethod("changes.undoSweep"), true);
     assert.equal(isWikiWizRpcMethod("update.apply"), true);
     assert.equal(isWikiWizRpcMethod("app.copyText"), true);

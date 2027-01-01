@@ -85,10 +85,14 @@ import type {
   ProposalHumanBrief,
   ProposalReviewParams,
   ProposalReviewResult,
+  ProposalsDraftCombinedParams,
+  ProposalsDraftCombinedResult,
   ProposalsGetRevisionParams,
   ProposalsGetRevisionResult,
   ProposalsListParams,
   ProposalsListResult,
+  ProposalsRestoreSupersededParams,
+  ProposalsRestoreSupersededResult,
   ProposalSubmitParams,
   ProposalSubmitResult,
   ProseSimplifyParams,
@@ -505,6 +509,16 @@ export interface WikiWizRpcClient {
     params: AiHandoffActionParams,
     options?: WikiWizRpcCallOptions,
   ): Promise<AiHandoffActionResult>;
+
+  draftCombinedProposals?(
+    params: ProposalsDraftCombinedParams,
+    options?: WikiWizRpcCallOptions,
+  ): Promise<ProposalsDraftCombinedResult>;
+
+  restoreSupersededProposals?(
+    params: ProposalsRestoreSupersededParams,
+    options?: WikiWizRpcCallOptions,
+  ): Promise<ProposalsRestoreSupersededResult>;
 }
 
 /**

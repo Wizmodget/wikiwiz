@@ -79,8 +79,10 @@ function submissionFor(): ProposalSubmission {
 }
 
 test("the service implements every locked RPC method", () => {
-  assert.equal(WIKIWIZ_RPC_METHODS.length, 50);
+  assert.equal(WIKIWIZ_RPC_METHODS.length, 52);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("proposals.getRevision"), true);
+  assert.equal(WIKIWIZ_RPC_METHODS.includes("proposals.draftCombined"), true);
+  assert.equal(WIKIWIZ_RPC_METHODS.includes("proposals.restoreSuperseded"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.configurePlanning"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.register"), true);
   assert.equal(WIKIWIZ_RPC_METHODS.includes("workspace.commitWiki"), true);

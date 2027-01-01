@@ -45,6 +45,7 @@ import type {
 import { createWikiWizAiSettingsStore, invalidateAutoReviewCache } from "../ai-settings.js";
 import type { GlobalAiSettingsStore, WikiWizAiSettingsStore } from "../ai-settings.js";
 import { verifyTranscriptQuote } from "../approvals.js";
+import { registerCaptureBackgroundCommitQueue } from "../capture.js";
 import type { CredentialVault, HostSecretStorageAdapter } from "../credential-vault.js";
 import { QuietBackgroundCommitQueue } from "../git-sync.js";
 import {
@@ -76,6 +77,12 @@ import {
 import { approvalsGetSettings, approvalsUpdateSettings } from "./approvals.js";
 import { searchAskCited } from "./ask-cited.js";
 import { saveAtlasNode } from "./atlas.js";
+import {
+  createAutoSweepCoordinator,
+  type AutoSweepCoordinator,
+  type AutoSweepServiceOptions,
+} from "./auto-sweep.js";
+import { DAILY_HARVESTER_TITLE } from "../metabolism/templates.js";
 import { telemetryCatchUp } from "./catchup.js";
 import { appCopyText } from "./clipboard.js";
 import type { AppCopyTextServiceOptions, CustomCopyTextFn } from "./clipboard.js";
@@ -87,8 +94,10 @@ import { getNode, listNodes } from "./nodes.js";
 import { onboardingInitialize, onboardingPreview, onboardingRun } from "./onboarding.js";
 import { workspaceConfigurePlanning } from "./planning.js";
 import {
+  draftCombinedProposals,
   getProposalsRevision,
   listProposals,
+  restoreSupersededProposals,
   reviewProposal,
   submitProposal,
 } from "./proposals.js";
@@ -208,6 +217,8 @@ export interface CreateWikiWizHostServiceOptions {
   readonly onAutoReviewChanged?: (enabled: boolean) => void | Promise<void>;
   /** Optional local OS clipboard override (`app.copyText`) for custom hosts or offline tests (`WOS-212`). */
   readonly copyText?: AppCopyTextServiceOptions | CustomCopyTextFn;
+  /** Optional Layer A host idle & on-open automatic Sweeper configuration (`D023` §6). */
+  readonly autoSweep?: AutoSweepServiceOptions;
 }
 
 export interface WikiWizHostServiceHandle {
@@ -241,6 +252,8 @@ export interface WikiWizHostServiceHandle {
    * zstd session JSONLs.
    */
   readonly sessionCoverageStore: SessionGuardrailCoverageStore;
+  /** Nudges the Layer A idle auto-sweep debounce timer after host activity (`D023` §6). */
+  notifySweepActivity?(workspacePath?: string): void;
   /** Closes every lazily-opened workspace runtime. */
   close(): void;
 }
@@ -305,6 +318,17 @@ export function createWikiWizHostService(
   const runtimes = new Map<string, WorkspaceRuntime>();
   const recentChangesStores = new Map<string, RecentChangesStore>();
   const revisionStagingStores = new Map<string, StagingStore>();
+  const captureQueueUnregisters: (() => void)[] = [];
+  const registeredCaptureQueuePaths = new Set<string>();
+
+  const registerCaptureQueueForPath = (workspacePath: string, queue: QuietBackgroundCommitQueue): void => {
+    const key = path.resolve(workspacePath);
+    if (registeredCaptureQueuePaths.has(key)) {
+      return;
+    }
+    registeredCaptureQueuePaths.add(key);
+    captureQueueUnregisters.push(registerCaptureBackgroundCommitQueue(key, queue));
+  };
 
   const runtimeFor = (params: { readonly workspacePath?: string }): WorkspaceRuntime => {
     const requestedPath = resolveRpcWorkspacePath(
@@ -312,6 +336,8 @@ export function createWikiWizHostService(
       options.defaultWorkspacePath,
     );
     const workspacePath = resolveVaultWorkspacePath(requestedPath);
+    registerCaptureQueueForPath(requestedPath, commitQueue);
+    registerCaptureQueueForPath(workspacePath, commitQueue);
     const existing = runtimes.get(workspacePath);
     if (existing !== undefined) {
       return existing;
@@ -542,6 +568,8 @@ export function createWikiWizHostService(
         pushTimer.unref?.();
       },
     });
+  registerCaptureQueueForPath(options.defaultWorkspacePath, commitQueue);
+  registerCaptureQueueForPath(resolveVaultWorkspacePath(options.defaultWorkspacePath), commitQueue);
   const storageHandlers = createStorageRpcHandlers(runtimeFor, {
     ...storageHomeOptions,
     dshSiloHint: options.siloHint ?? null,
@@ -610,6 +638,8 @@ export function createWikiWizHostService(
           return [options.defaultWorkspacePath, ...extras];
         };
 
+  let autoSweepCoordinator: AutoSweepCoordinator | null = null;
+
   const service: WikiWizHostService = {
     "workspace.status": (params, context) => {
       const runtime = runtimeFor(params);
@@ -623,11 +653,16 @@ export function createWikiWizHostService(
     },
     "nodes.list": (params, context) => listNodes(runtimeFor(params), params, context.signal),
     "nodes.get": (params, context) => getNode(runtimeFor(params), params, context.signal),
-    "atlas.saveNode": (params, context) =>
-      saveAtlasNode(runtimeFor(params), params, context.signal, {
+    "atlas.saveNode": (params, context) => {
+      const result = saveAtlasNode(runtimeFor(params), params, context.signal, {
         ...storageHomeOptions,
         queue: commitQueue,
-      }),
+      });
+      autoSweepCoordinator?.notifyActivity(
+        resolveRpcWorkspacePath(params.workspacePath, options.defaultWorkspacePath),
+      );
+      return result;
+    },
     "proposals.list": (params, context) => {
       const runtime = runtimeFor(params);
       const recentChangesStore = recentChangesStoreFor(runtime);
@@ -673,7 +708,7 @@ export function createWikiWizHostService(
               ...(context.signal !== undefined ? { signal: context.signal } : {}),
             })
           : undefined;
-      return submitProposal(runtime, params, context.signal, {
+      const result = submitProposal(runtime, params, context.signal, {
         ...(recentChangesStore !== undefined ? { recentChangesStore } : {}),
         ...(effectiveHarness !== undefined ? { harness: effectiveHarness } : {}),
         ...(hostLabel !== undefined ? { hostLabel } : {}),
@@ -687,20 +722,60 @@ export function createWikiWizHostService(
             }
           : {}),
       });
+      autoSweepCoordinator?.notifyActivity(requestedWorkspacePath);
+      return result;
     },
     "proposals.review": (params, context) => {
       const runtime = runtimeFor(params);
       const recentChangesStore = recentChangesStoreFor(runtime);
-      return reviewProposal(runtime, params, context.signal, {
+      const result = reviewProposal(runtime, params, context.signal, {
         ...(recentChangesStore !== undefined ? { recentChangesStore } : {}),
         recentChangesOptions: { ...storageHomeOptions, queue: commitQueue },
       });
+      autoSweepCoordinator?.notifyActivity(
+        resolveRpcWorkspacePath(params.workspacePath, options.defaultWorkspacePath),
+      );
+      return result;
     },
+    "proposals.draftCombined": async (params, context) => {
+      const workspacePath = resolveRpcWorkspacePath(
+        params.workspacePath,
+        options.defaultWorkspacePath,
+      );
+      const { planeA } = await resolvePlaneAdapters(workspacePath);
+      return draftCombinedProposals(runtimeFor(params), params, context.signal, planeA);
+    },
+    "proposals.restoreSuperseded": (params, context) =>
+      restoreSupersededProposals(runtimeFor(params), params, context.signal),
     "graph.impact": (params, context) => graphImpact(runtimeFor(params), params, context.signal),
     "context.compile": (params, context) =>
       compileContextRpc(runtimeFor(params), params, context.signal),
-    "telemetry.catchUp": (params, context) =>
-      telemetryCatchUp(runtimeFor(params), params, context.signal),
+    "telemetry.catchUp": (params, context) => {
+      const requestedWorkspacePath = resolveRpcWorkspacePath(
+        params.workspacePath,
+        options.defaultWorkspacePath,
+      );
+      const autoActive =
+        autoSweepCoordinator !== null &&
+        autoSweepCoordinator.isActive() &&
+        aiSettings.isAutoCaptureEnabled(requestedWorkspacePath);
+      return telemetryCatchUp(
+        runtimeFor(params),
+        params,
+        context.signal,
+        autoActive
+          ? {
+              sweeperSchedule: {
+                label: "Sweeper",
+                localScheduleLabel: "Auto",
+                rrule: "",
+                taskTitle: DAILY_HARVESTER_TITLE,
+                scheduled: true,
+              },
+            }
+          : {},
+      );
+    },
     "metabolism.runNow": async (params, context) => {
       const workspacePath = resolveRpcWorkspacePath(
         params.workspacePath,
@@ -714,6 +789,8 @@ export function createWikiWizHostService(
           : {}),
         llm: planeA,
         plane: options.metabolism?.plane ?? capabilities.planeA,
+        ...(isolatedHomeDir !== undefined ? { homeDir: isolatedHomeDir } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
       };
       return metabolismRunNow(runtimeFor(params), params, context.signal, metabolismHooks);
     },
@@ -751,12 +828,20 @@ export function createWikiWizHostService(
         params,
         aiSettings,
       ),
-    "ai.settings.update": (params) =>
-      aiSettingsUpdate(
-        resolveRpcWorkspacePath(params.workspacePath, options.defaultWorkspacePath),
-        params,
-        aiSettings,
-      ),
+    "ai.settings.update": async (params) => {
+      const targetWorkspacePath = resolveRpcWorkspacePath(
+        params.workspacePath,
+        options.defaultWorkspacePath,
+      );
+      const result = await aiSettingsUpdate(targetWorkspacePath, params, aiSettings);
+      if (typeof params?.autoCaptureEnabled === "boolean") {
+        autoSweepCoordinator?.onAutoReviewChanged(
+          result.autoCaptureEnabled,
+          targetWorkspacePath,
+        );
+      }
+      return result;
+    },
     "onboarding.preview": async (params, context) => {
       const workspacePath = resolveRpcWorkspacePath(
         params.workspacePath,
@@ -846,8 +931,13 @@ export function createWikiWizHostService(
      * atomically, refreshes the cached runtime, and returns the recomputed status so the shell
      * repaints without a second round trip.
      */
-    "workspace.commitWiki": (params, context) =>
-      workspaceCommitWiki(runtimeFor(params), params, context.signal),
+    "workspace.commitWiki": (params, context) => {
+      const result = workspaceCommitWiki(runtimeFor(params), params, context.signal);
+      autoSweepCoordinator?.notifyActivity(
+        resolveRpcWorkspacePath(params.workspacePath, options.defaultWorkspacePath),
+      );
+      return result;
+    },
     "workspace.configurePlanning": (params, context) =>
       workspaceConfigurePlanning(runtimeFor(params), params, context.signal, {
         refreshRuntime,
@@ -959,17 +1049,42 @@ export function createWikiWizHostService(
       const result = await requiredAiHandlers["ai.updateGlobalSettings"](params, context);
       if (params?.autoReviewFinishedChats !== undefined) {
         invalidateAutoReviewCache(aiSettings);
+        autoSweepCoordinator?.onAutoReviewChanged(
+          result.autoReviewFinishedChats ?? false,
+          options.defaultWorkspacePath,
+        );
         await options.onAutoReviewChanged?.(result.autoReviewFinishedChats ?? false);
       }
       return result;
     },
   };
 
+  if (options.autoSweep?.enabled === true) {
+    autoSweepCoordinator = createAutoSweepCoordinator({
+      options: options.autoSweep,
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(isolatedHomeDir !== undefined ? { homeDir: isolatedHomeDir } : {}),
+      ...(options.workspaceRegistryPath !== undefined
+        ? { registryPath: options.workspaceRegistryPath }
+        : {}),
+      isAutoReviewEnabled: () =>
+        aiSettingsHandlers.globalStore.isAutoReviewEnabled() &&
+        aiSettings.isAutoCaptureEnabled(options.defaultWorkspacePath),
+      runSweep: async (targetWorkspacePath, signal) => {
+        await service["metabolism.runNow"]({ workspacePath: targetWorkspacePath }, { signal });
+      },
+    });
+    autoSweepCoordinator.scheduleOnOpen(options.defaultWorkspacePath);
+  }
+
   return {
     service,
     llm: llmAdapter,
     aiSettings,
     sessionCoverageStore,
+    notifySweepActivity(workspacePath?: string): void {
+      autoSweepCoordinator?.notifyActivity(workspacePath ?? options.defaultWorkspacePath);
+    },
     compilePack(workspacePath: string, request: ContextCompileRequest, signal?: AbortSignal) {
       const runtime = runtimeFor({ workspacePath });
       return runtime.compile(request, signal).pack;
@@ -987,6 +1102,20 @@ export function createWikiWizHostService(
     },
     close(): void {
       serviceClosed = true;
+      for (const unregister of captureQueueUnregisters) {
+        try {
+          unregister();
+        } catch {
+          // Disposal must never mask the originating failure.
+        }
+      }
+      captureQueueUnregisters.length = 0;
+      registeredCaptureQueuePaths.clear();
+      try {
+        autoSweepCoordinator?.close();
+      } catch {
+        // Disposal must never mask the originating failure.
+      }
       try {
         commitQueue.flushAll();
       } catch {

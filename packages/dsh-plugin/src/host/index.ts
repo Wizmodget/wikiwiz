@@ -210,6 +210,7 @@ export function apply(ctx: DshHostContext): DshDisposer {
     llmRoute: () => resolveOptionalDefaultModelRoute(ctx),
     hostAgentAdapter: () => createDshHostAgentCliFallbackAdapter(),
     aiSettings,
+    autoSweep: { enabled: true },
   });
   disposers.push(() => serviceHandle.close());
 
@@ -240,6 +241,9 @@ export function apply(ctx: DshHostContext): DshDisposer {
       aiSettings,
       producerId: "dsh-session-distiller",
       modelTier: "economy",
+      onTurnSettled: (workspacePath) => {
+        serviceHandle.notifySweepActivity?.(workspacePath);
+      },
       warn: warnHost,
     }),
   );

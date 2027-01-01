@@ -11,13 +11,18 @@ import test from "node:test";
 import {
   FTS5_QUERY_TOKEN_LIMIT,
   augmentCjkForFtsIndex,
+  augmentMultilingualForFtsIndex,
   buildExpandedFts5MatchQuery,
   buildFts5MatchQuery,
   buildGlossarySynonymMap,
+  containsArabic,
   containsCjk,
   escapeFts5Query,
   extractGlossaryEntries,
+  foldLatinToAscii,
   formatFts5TokenClause,
+  needsMultilingualFtsProjection,
+  normalizeArabicToken,
   quoteFts5Token,
   resolveFts5QueryTerms,
   tokenizeFts5Query,
@@ -350,6 +355,139 @@ test("WOS-213: phrase-aware multi-word and hyphenated glossary alias expansion i
       hits.map((row) => row.node_id),
       ["spec-auth"],
     );
+  } finally {
+    database.close();
+  }
+});
+
+test("Multilingual FTS5: Hindi, Arabic, Vietnamese, German, French, Spanish, Japanese, and Korean work zero-DDL", async () => {
+  // 1. Combining-mark preservation for Devanagari (Hindi) and vocalized Arabic.
+  assert.deepEqual(tokenizeFts5Query("हिंदी डेटाबेस कनेक्शन पूल कॉन्फ़िगरेशन"), [
+    "हिंदी",
+    "डेटाबेस",
+    "कनेक्शन",
+    "पूल",
+    "कॉन्फ़िगरेशन",
+  ]);
+  assert.equal(containsArabic("الإعدادات الأولية"), true);
+  assert.equal(containsArabic("plain English"), false);
+  assert.equal(normalizeArabicToken("الإعدادات"), "الاعدادات");
+  assert.equal(normalizeArabicToken("مُجَمَّع"), "مجمع");
+  assert.equal(normalizeArabicToken("قاعدة"), "قاعده");
+  assert.equal(normalizeArabicToken("محتوى"), "محتوي");
+  assert.deepEqual(tokenizeFts5Query("مُجَمَّع الإعدادات"), ["مجمع", "الاعدادات"]);
+
+  // 2. Vietnamese / German / French Latin-extended folding.
+  assert.equal(foldLatinToAscii("tiếng"), "tieng");
+  assert.equal(foldLatinToAscii("định"), "dinh");
+  assert.equal(foldLatinToAscii("dữ"), "du");
+  assert.equal(foldLatinToAscii("Größe"), "Grosse");
+  assert.equal(foldLatinToAscii("cœur"), "coeur");
+  assert.equal(needsMultilingualFtsProjection("Plain English text 123."), false);
+  assert.equal(needsMultilingualFtsProjection("हिंदी डेटाबेस"), false);
+  assert.equal(needsMultilingualFtsProjection("الإعدادات الأولية"), true);
+  assert.equal(needsMultilingualFtsProjection("dữ liệu tiếng Việt"), true);
+  assert.equal(needsMultilingualFtsProjection("Größe Übersicht Straße"), true);
+  assert.equal(needsMultilingualFtsProjection("cœur œuvre"), true);
+
+  // 3. Arabic glossary aliases with Arabic comma (`،`) normalize symmetrically.
+  const arGlossary = buildGlossarySynonymMap([
+    {
+      id: "glossary-ar",
+      type: "glossary",
+      status: "active-truth",
+      title: "Glossary: Multilingual",
+      body: "- **Settings** (الإعدادات، التهيئة): Workspace settings.",
+      rawMarkdown: "---\nid: glossary-ar\ntype: glossary\nstatus: active-truth\n---\n",
+    },
+  ]);
+  assert.ok(arGlossary.الاعدادات?.includes("Settings"));
+  assert.ok(arGlossary.التهيئه?.includes("Settings"));
+
+  // 4. Live SQLite FTS5 `porter unicode61` execution across all 8 new languages.
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(":memory:");
+  try {
+    database.exec(
+      "CREATE VIRTUAL TABLE nodes_fts USING fts5(node_id UNINDEXED, title, scopes_text, invariants_text, l1_digest, body_markdown, tokenize = 'porter unicode61')",
+    );
+    const insert = database.prepare(
+      "INSERT INTO nodes_fts (node_id, title, scopes_text, invariants_text, l1_digest, body_markdown) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const docs: Array<[string, string, string]> = [
+      ["doc-hi", "हिंदी डेटाबेस कॉन्फ़िगरेशन", "SQLite कनेक्शन पूल और डेटाबेस कैश नीति।"],
+      ["doc-es", "Configuración de autenticación", "Política rápida de autenticación y caché local."],
+      ["doc-fr", "Résilience côté serveur", "Architecture au cœur de l'authentification et mise en œuvre locale."],
+      ["doc-ar", "الإعدادات الأولية لقاعدة البيانات", "مُجَمَّع اتصالات قاعدة البيانات وسياسة المهلة الزمنية."],
+      ["doc-de", "Datenbank-Übersicht und Größe", "Verbindungspool-Größe und Straße für lokale Indizes."],
+      ["doc-de-swiss", "Uebersicht Strasse", "Verbindungspool Grosse ohne Eszett."],
+      ["doc-ja", "SQLite接続プール設定", "データベース接続プールのタイムアウト方針を定義する。"],
+      ["doc-ko", "데이터베이스 연결 풀 설정", "데이터베이스를 안전하게 조회하고 타임아웃 정책을 유지합니다."],
+      ["doc-vi", "Cấu hình cơ sở dữ liệu", "Định nghĩa nhóm kết nối cơ sở dữ liệu bằng tiếng Việt."],
+    ];
+    for (const [id, title, body] of docs) {
+      insert.run(
+        id,
+        augmentMultilingualForFtsIndex(title),
+        "domain:i18n",
+        "",
+        augmentMultilingualForFtsIndex(body),
+        augmentMultilingualForFtsIndex(body),
+      );
+    }
+
+    const search = (query: string): readonly string[] => {
+      const terms = resolveFts5QueryTerms(query);
+      const expr = terms.map((entry) => formatFts5TokenClause(entry.term)).join(" AND ");
+      assert.ok(expr.length > 0, `expected non-empty MATCH for ${query}`);
+      return (
+        database
+          .prepare("SELECT node_id FROM nodes_fts WHERE nodes_fts MATCH ?")
+          .all(expr) as unknown as ReadonlyArray<{ node_id: string }>
+      ).map((r) => r.node_id);
+    };
+
+    // Hindi
+    assert.deepEqual(search("हिंदी डेटाबेस"), ["doc-hi"]);
+    assert.deepEqual(search("कनेक्शन पूल"), ["doc-hi"]);
+    assert.deepEqual(search("कॉन्फ़िगरेशन"), ["doc-hi"]);
+
+    // Spanish
+    assert.deepEqual(search("configuracion autenticacion"), ["doc-es"]);
+    assert.deepEqual(search("rápida caché"), ["doc-es"]);
+
+    // French (accents, elision, ligatures both ways)
+    assert.deepEqual(search("resilience authentification"), ["doc-fr"]);
+    assert.deepEqual(search("coeur oeuvre"), ["doc-fr"]);
+    assert.deepEqual(search("cœur œuvre"), ["doc-fr"]);
+
+    // Arabic (vocalized/hamza <-> unvocalized/bare Alef + Teh Marbuta)
+    assert.deepEqual(search("الاعدادات الاوليه"), ["doc-ar"]);
+    assert.deepEqual(search("الإعدادات الأولية"), ["doc-ar"]);
+    assert.deepEqual(search("مجمع قاعدة البيانات"), ["doc-ar"]);
+    assert.deepEqual(search("مُجَمَّع قاعده البيانات"), ["doc-ar"]);
+
+    // German (ß <-> ss and umlaut <-> ae/oe/ue digraphs)
+    assert.ok(search("Größe").includes("doc-de"));
+    assert.ok(search("Größe").includes("doc-de-swiss"));
+    assert.ok(search("Grosse").includes("doc-de"));
+    assert.ok(search("Groesse").includes("doc-de"));
+    assert.ok(search("Uebersicht").includes("doc-de"));
+    assert.ok(search("Straße").includes("doc-de"));
+    assert.ok(search("Straße").includes("doc-de-swiss"));
+    assert.ok(search("Strasse").includes("doc-de"));
+
+    // Japanese (Kanji + Hiragana + Katakana + mixed Latin)
+    assert.deepEqual(search("SQLite接続プール"), ["doc-ja"]);
+    assert.deepEqual(search("タイムアウト方針"), ["doc-ja"]);
+
+    // Korean (Hangul stem matches particle-suffixed word `데이터베이스를`)
+    assert.deepEqual(search("데이터베이스 타임아웃"), ["doc-ko"]);
+
+    // Vietnamese (both exact diacritics and unaccented ASCII queries)
+    assert.deepEqual(search("định nghĩa dữ liệu"), ["doc-vi"]);
+    assert.deepEqual(search("dinh nghia du lieu"), ["doc-vi"]);
+    assert.deepEqual(search("co so tieng Viet"), ["doc-vi"]);
   } finally {
     database.close();
   }

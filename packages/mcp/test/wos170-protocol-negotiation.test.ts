@@ -25,10 +25,15 @@ import {
   MCP_JSONRPC_ERROR_CODES,
   MCP_NODE_RESOURCE_URI_TEMPLATE,
   MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  OPENAI_UI_META_KEY,
+  WIKIWIZ_MCP_MONOCHROME_ICONS,
   WIKIWIZ_MCP_OPEN_TOOL_NAME,
+  WIKIWIZ_MCP_PANEL_TOOL_NAME,
+  WIKIWIZ_MCP_SERVER_DESCRIPTION,
   WIKIWIZ_MCP_SERVER_NAME,
   WIKIWIZ_MCP_SERVER_TITLE,
   WIKIWIZ_MCP_SERVER_VERSION,
+  WIKIWIZ_MCP_SIDEBAR_TOOL_NAME,
   WIKIWIZ_MCP_UI_MUTATE_TOOL_NAME,
   WIKIWIZ_MCP_UI_QUERY_TOOL_NAME,
   createWikiWizMcpServer,
@@ -229,7 +234,9 @@ test("WOS-170: initialize negotiates 2025-11-25, 2025-06-18, 2025-03-26, 2024-11
     assert.deepEqual(res.serverInfo, {
       name: WIKIWIZ_MCP_SERVER_NAME,
       title: WIKIWIZ_MCP_SERVER_TITLE,
+      description: WIKIWIZ_MCP_SERVER_DESCRIPTION,
       version: WIKIWIZ_MCP_SERVER_VERSION,
+      icons: WIKIWIZ_MCP_MONOCHROME_ICONS,
     });
     assert.equal(typeof res.instructions, "string");
   }
@@ -329,7 +336,9 @@ test("WOS-170: tools/list, tools/call, resources, prompts, capabilities, and bat
       _meta?: Record<string, unknown>;
     }>;
   };
-  assert.equal(listed.tools.length, 9, "expected 6 canonical tools + 3 SEP-1865 UI tools");
+  assert.equal(listed.tools.length, 11, "expected 6 canonical tools + 5 SEP-1865/OpenAI UI tools");
+  assert.ok(listed.tools.some((tool) => tool.name === WIKIWIZ_MCP_SIDEBAR_TOOL_NAME));
+  assert.ok(listed.tools.some((tool) => tool.name === WIKIWIZ_MCP_PANEL_TOOL_NAME));
 
   const seenToolNames = new Set<string>();
   for (const tool of listed.tools) {
@@ -569,7 +578,7 @@ test("WOS-170: spawned stdio bin.js completes full 2025-06-18, 2025-11-25, and f
     assert.equal(initResult?.serverInfo.title, WIKIWIZ_MCP_SERVER_TITLE);
 
     const toolsResult = byId.get(2)?.["result"] as { tools: Array<{ name: string }> } | undefined;
-    assert.equal(toolsResult?.tools.length, 9);
+    assert.equal(toolsResult?.tools.length, 11);
 
     const searchResult = byId.get(3)?.["result"] as
       | { content: Array<{ type: string; text: string }>; isError?: boolean }
@@ -604,7 +613,13 @@ test("WOS-170: spawned stdio bin.js completes full 2025-06-18, 2025-11-25, and f
     assert.equal(appResource?.contents[0]?.uri, MCP_APP_WORKSPACE_RESOURCE_URI);
     assert.equal(appResource?.contents[0]?.mimeType, MCP_APP_RESOURCE_MIME_TYPE);
     assert.ok(appResource?.contents[0]?.text.includes("<script>"));
-    assert.deepEqual(appResource?.contents[0]?._meta, { ui: { prefersBorder: false } });
+    assert.deepEqual(appResource?.contents[0]?._meta, {
+      ui: { prefersBorder: false },
+      [OPENAI_UI_META_KEY]: {
+        availableDisplayModes: ["inline", "fullscreen"],
+        preferredDisplayMode: "fullscreen",
+      },
+    });
 
     const batchError = byId.get(null)?.["error"] as { code: number; message: string } | undefined;
     assert.equal(batchError?.code, MCP_JSONRPC_ERROR_CODES.INVALID_REQUEST);

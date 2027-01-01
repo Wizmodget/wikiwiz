@@ -115,6 +115,10 @@ export interface CmdkPaletteComponentProps extends CmdkPaletteProps {
   readonly copyText?: HostCopyTextFn;
   /** Prefer `copyText` ahead of browser Clipboard APIs (e.g. VS Code Webviews). */
   readonly preferHostCopyFirst?: boolean;
+  /** Host delivery mode for chat handoffs (`"direct-chat"` vs explicit `"clipboard-prompt"`). */
+  readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
+  /** Human project display name for explicit prompt-copy guidance. */
+  readonly projectName?: string;
 }
 
 interface PaletteRow {
@@ -314,7 +318,7 @@ function renderHighlightedSnippet(snippet: string, rawQuery: string) {
   const rawTokens = rawQuery
     .trim()
     .split(/[\s-]+/u)
-    .map((t) => t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .map((t) => t.replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, ""))
     .filter((t) => t.length >= 2);
   const contentTokens = rawTokens.filter((t) => !CMDK_HIGHLIGHT_STOPWORDS.has(t.toLowerCase()));
   const tokens = (contentTokens.length > 0 ? contentTokens : rawTokens).sort(
@@ -340,7 +344,9 @@ function renderHighlightedSnippet(snippet: string, rawQuery: string) {
   );
 }
 
-type HandoffStatus = "idle" | "sending" | "sent" | "copied";
+type HandoffStatus = "idle" | "sending" | "sent" | "manual-prompt" | "copied";
+
+const CMDK_COPY_RESET_MS = 1800;
 
 export function CmdkPalette({
   open,
@@ -357,6 +363,8 @@ export function CmdkPalette({
   onHandoffAction,
   copyText,
   preferHostCopyFirst,
+  codingAgentHandoffMode,
+  projectName,
   onSwitchCanvasMode,
   onCreateScratchNote,
   onRunHarvesterNow,
@@ -373,12 +381,25 @@ export function CmdkPalette({
   const [askNonce, setAskNonce] = useState<number>(0);
   const [highlightedCitation, setHighlightedCitation] = useState<number | null>(null);
   const [handoffStatus, setHandoffStatus] = useState<HandoffStatus>("idle");
+  const [manualPromptText, setManualPromptText] = useState<string | null>(null);
+  const [promptPreviewOpen, setPromptPreviewOpen] = useState<boolean>(false);
   // `WOS-37`: debounced `nodes.list` FTS5 body matches while typing.
   const [passageMatches, setPassageMatches] = useState<readonly NodeCatalogItem[]>([]);
 
   const requestRef = useRef<AbortController | null>(null);
   const seedRef = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const promptPreRef = useRef<HTMLPreElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const visible = open || shortcutOpen;
   const trimmedQuery = query.trim();
@@ -395,6 +416,8 @@ export function CmdkPalette({
     setAskLoading(false);
     setHighlightedCitation(null);
     setHandoffStatus("idle");
+    setManualPromptText(null);
+    setPromptPreviewOpen(false);
     setActiveIndex(0);
     onClose();
   }, [onClose]);
@@ -412,29 +435,44 @@ export function CmdkPalette({
     [closePalette, onJumpToWorkspace, onSelectDocument],
   );
 
+  const copyExplicitPrompt = useCallback(
+    async (promptToCopy: string): Promise<void> => {
+      const copied = await copyTextToClipboard(promptToCopy, {
+        hostCopyText: copyText,
+        preferHostFirst: preferHostCopyFirst,
+        fallbackSelectElement: promptPreRef.current,
+      });
+      if (!copied) {
+        return;
+      }
+      setHandoffStatus("copied");
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setHandoffStatus((prev) => (prev === "copied" ? "manual-prompt" : prev));
+      }, CMDK_COPY_RESET_MS);
+    },
+    [copyText, preferHostCopyFirst],
+  );
+
   const triggerHandoff = useCallback(
     async (payload: AiChatHandoffPayload) => {
       setHandoffStatus("sending");
-      const copyFallbackPrompt = async (promptToCopy: string): Promise<void> => {
-        const copied = await copyTextToClipboard(promptToCopy, {
-          hostCopyText: copyText,
-          preferHostFirst: preferHostCopyFirst,
-        });
-        setHandoffStatus(copied ? "copied" : "idle");
+      const showManualFallback = (promptText: string): void => {
+        // Never overwrite the user's clipboard silently; reveal explicit Copy + View controls.
+        setManualPromptText(promptText);
+        setHandoffStatus("manual-prompt");
       };
       try {
         if (typeof onHandoffAction === "function") {
           const outcome = await Promise.resolve(onHandoffAction(payload));
           if (outcome && typeof outcome === "object") {
-            if (outcome.mode === "clipboard-fallback") {
-              await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
+            if (outcome.mode === "clipboard-fallback" || !outcome.dispatched) {
+              showManualFallback(outcome.copyablePrompt ?? payload.prompt);
               return;
             }
-            if (outcome.dispatched) {
-              setHandoffStatus("sent");
-              return;
-            }
-            await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
+            setHandoffStatus("sent");
             return;
           }
           setHandoffStatus("sent");
@@ -451,23 +489,19 @@ export function CmdkPalette({
               : {}),
             ...(payload.citedNodeIds !== undefined ? { citedNodeIds: payload.citedNodeIds } : {}),
           });
-          if (outcome.mode === "clipboard-fallback") {
-            await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
+          if (outcome.mode === "clipboard-fallback" || !outcome.dispatched) {
+            showManualFallback(outcome.copyablePrompt ?? payload.prompt);
             return;
           }
-          if (outcome.dispatched) {
-            setHandoffStatus("sent");
-            return;
-          }
-          await copyFallbackPrompt(outcome.copyablePrompt ?? payload.prompt);
+          setHandoffStatus("sent");
           return;
         }
       } catch {
-        // Fall through cleanly to clipboard copy so the user never hits a dead error state.
+        // Fall through cleanly to explicit manual prompt controls without touching the clipboard.
       }
-      await copyFallbackPrompt(payload.prompt);
+      showManualFallback(payload.prompt);
     },
-    [copyText, onHandoffAction, preferHostCopyFirst, rpc],
+    [onHandoffAction, rpc],
   );
 
   // Seed query/mode from the shell whenever the palette becomes visible or the shell
@@ -489,6 +523,8 @@ export function CmdkPalette({
     setAskLoading(false);
     setHighlightedCitation(null);
     setHandoffStatus("idle");
+    setManualPromptText(null);
+    setPromptPreviewOpen(false);
     setActiveIndex(0);
     // Defer focus past the current keystroke event (`/` shortcut) so Chromium/host dispatch never
     // inserts the triggering slash into the freshly focused search input (`WOS-145`).
@@ -607,6 +643,8 @@ export function CmdkPalette({
     setAskLoading(true);
     setAskError(null);
     setHandoffStatus("idle");
+    setManualPromptText(null);
+    setPromptPreviewOpen(false);
     void (async () => {
       try {
         const result = await rpc.call(
@@ -1111,8 +1149,43 @@ export function CmdkPalette({
       }),
     );
 
-  const renderHandoffControls = (handoffPayload: AiChatHandoffPayload): JSX.Element =>
-    createElement(
+  const renderHandoffControls = (
+    handoffPayload: AiChatHandoffPayload,
+    manualMode: boolean,
+  ): JSX.Element => {
+    const promptForCopy = manualPromptText ?? handoffPayload.prompt;
+    if (manualMode) {
+      return createElement(
+        "div",
+        { className: "ww-cmdk-handoff-actions", "data-cmdk-manual-handoff": "true" },
+        createElement(
+          "button",
+          {
+            type: "button",
+            className: "ww-cmdk-handoff-btn",
+            "data-cmdk-copy-prompt": "true",
+            "data-cmdk-ask-handoff": "true",
+            onClick: () => {
+              void copyExplicitPrompt(promptForCopy);
+            },
+          },
+          handoffStatus === "copied" ? tr("askHandoffCopied") : tr("askCopyPromptButton"),
+        ),
+        createElement(
+          "button",
+          {
+            type: "button",
+            className: "ww-cmdk-handoff-btn ww-cmdk-handoff-btn-secondary",
+            "data-cmdk-view-prompt": "true",
+            "aria-expanded": promptPreviewOpen ? "true" : "false",
+            onClick: () => setPromptPreviewOpen((prev) => !prev),
+          },
+          promptPreviewOpen ? tr("askHidePromptButton") : tr("askViewPromptButton"),
+        ),
+      );
+    }
+
+    return createElement(
       "div",
       { className: "ww-cmdk-handoff-actions" },
       createElement(
@@ -1121,27 +1194,19 @@ export function CmdkPalette({
           type: "button",
           className: "ww-cmdk-handoff-btn",
           "data-cmdk-ask-handoff": "true",
-          disabled: handoffStatus === "sending",
+          disabled: handoffStatus === "sending" || handoffStatus === "sent",
           onClick: () => {
             void triggerHandoff(handoffPayload);
           },
         },
         handoffStatus === "sending"
           ? tr("askHandoffSending")
-          : (handoffPayload.label ?? tr("askInChatButton")),
+          : handoffStatus === "sent"
+            ? tr("askHandoffSent")
+            : (handoffPayload.label ?? tr("askInChatButton")),
       ),
-      handoffStatus === "sent" || handoffStatus === "copied"
-        ? createElement(
-            "span",
-            {
-              className: "ww-cmdk-handoff-status",
-              role: "status",
-              "data-cmdk-ask-handoff-status": handoffStatus,
-            },
-            handoffStatus === "sent" ? tr("askHandoffSent") : tr("askHandoffCopied"),
-          )
-        : null,
     );
+  };
 
   const renderPrunerNotice = (result: SearchAskCitedResult): JSX.Element | null =>
     result.prunerBudget.exceedsThreshold
@@ -1167,16 +1232,34 @@ export function CmdkPalette({
         scope.workspacePath,
       );
       const isRulesOnly = result.plane === "rules-only" && handoffPayload === null;
+      const isManualPromptMode =
+        handoffPayload !== null &&
+        (codingAgentHandoffMode === "clipboard-prompt" ||
+          handoffStatus === "manual-prompt" ||
+          handoffStatus === "copied" ||
+          manualPromptText !== null);
+      const effectiveProject =
+        typeof projectName === "string" && projectName.trim().length > 0
+          ? projectName.trim()
+          : (scope.workspaceSummary?.name ?? tr("askProjectFallback"));
+      const citedCount = result.sources.length;
       const headingText = handoffPayload
         ? tr("askHandoffHeading")
         : isRulesOnly
           ? tr("askRulesOnlyHeading")
           : tr("askPassagesOnlyHeading");
-      const bodyText = handoffPayload
-        ? tr("askHandoffBody")
-        : isRulesOnly
-          ? tr("askRulesOnlyBody")
-          : tr("askPassagesOnlyBody");
+      const bodyText = isManualPromptMode
+        ? citedCount > 1
+          ? tr("askCopyHintWithDocs", { count: citedCount, project: effectiveProject })
+          : citedCount === 1
+            ? tr("askCopyHintOneDoc", { project: effectiveProject })
+            : tr("askCopyHintPlain", { project: effectiveProject })
+        : handoffPayload
+          ? tr("askHandoffBody")
+          : isRulesOnly
+            ? tr("askRulesOnlyBody")
+            : tr("askPassagesOnlyBody");
+      const promptForPreview = manualPromptText ?? handoffPayload?.prompt ?? "";
       return createElement(
         "div",
         {
@@ -1193,13 +1276,24 @@ export function CmdkPalette({
             { className: "ww-cmdk-passages-heading", "data-cmdk-passages-heading": "true" },
             headingText,
           ),
-          handoffPayload !== null ? renderHandoffControls(handoffPayload) : null,
+          handoffPayload !== null ? renderHandoffControls(handoffPayload, isManualPromptMode) : null,
         ),
         createElement(
           "p",
           { className: "ww-cmdk-passages-note", "data-cmdk-passages-note": "true" },
           bodyText,
         ),
+        isManualPromptMode && promptPreviewOpen && promptForPreview.length > 0
+          ? createElement(
+              "pre",
+              {
+                ref: promptPreRef,
+                className: "ww-cmdk-handoff-pre",
+                "data-cmdk-handoff-prompt": "true",
+              },
+              promptForPreview,
+            )
+          : null,
         renderPrunerNotice(result),
         renderSourceCards(result),
       );
@@ -1213,7 +1307,7 @@ export function CmdkPalette({
       },
       createElement(
         "p",
-        { className: "ww-cmdk-answer-prose" },
+        { className: "ww-cmdk-answer-prose", dir: "auto" },
         result.sentences.map((sentence) => {
           const highlighted =
             highlightedCitation !== null &&
@@ -1298,6 +1392,7 @@ export function CmdkPalette({
             }}
             className="ww-cmdk-input"
             type="text"
+            dir="auto"
             data-cmdk-input="true"
             role="combobox"
             aria-expanded="true"
@@ -1391,7 +1486,14 @@ export function CmdkPalette({
                       askResult,
                       scope.workspacePath,
                     );
-                    return emptyHandoff !== null ? renderHandoffControls(emptyHandoff) : null;
+                    const emptyManualMode =
+                      codingAgentHandoffMode === "clipboard-prompt" ||
+                      handoffStatus === "manual-prompt" ||
+                      handoffStatus === "copied" ||
+                      manualPromptText !== null;
+                    return emptyHandoff !== null
+                      ? renderHandoffControls(emptyHandoff, emptyManualMode)
+                      : null;
                   })()}
                 </div>
               ) : null}
@@ -1471,9 +1573,12 @@ export function CmdkPalette({
                   >
                     {row.snippet !== undefined ? (
                       <span className="ww-cmdk-row-body">
-                        <span className="ww-cmdk-row-title">{row.title}</span>
+                        <span className="ww-cmdk-row-title" dir="auto">
+                          {row.title}
+                        </span>
                         <span
                           className="ww-cmdk-row-snippet"
+                          dir="auto"
                           data-cmdk-row-snippet="true"
                           title={row.snippet}
                         >
@@ -1481,7 +1586,9 @@ export function CmdkPalette({
                         </span>
                       </span>
                     ) : (
-                      <span className="ww-cmdk-row-title">{row.title}</span>
+                      <span className="ww-cmdk-row-title" dir="auto">
+                        {row.title}
+                      </span>
                     )}
                     {row.hint !== undefined ? (
                       <span className="ww-cmdk-row-hint">{row.hint}</span>

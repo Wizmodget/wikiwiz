@@ -939,6 +939,13 @@ export interface WorkspaceStatusParams {
   readonly workspacePath?: string;
   readonly scopeMode?: WikiWebScopeMode;
   readonly siloId?: string;
+  /**
+   * When `true` (and no explicit `siloId` filter is supplied), returns registered/discovered
+   * workspaces across every Life Silo instead of filtering `availableWorkspaces` to `activeSiloId`
+   * (`D021`: `spaces_and_groups_deferred_post_v1=true`, where v1.0 UIs hide Space/Silo controls
+   * and must never strand a vault in an invisible silo).
+   */
+  readonly includeAllSilos?: boolean;
 }
 
 export interface WorkspaceStatusResult {
@@ -1114,6 +1121,10 @@ export type AtlasSaveNodeResult =
       readonly governanceZone: "autonomous-agent";
       readonly node: WikiNode;
       readonly indexSummary?: IndexRebuildSummary;
+      /** Local node IDs automatically flipped to `status: superseded` (`WOS-219` / `WOS-225`). */
+      readonly supersededNodeIds?: readonly string[];
+      /** Directly dependent local node IDs automatically flagged `needs_review: true` (`WOS-219` / `WOS-225`). */
+      readonly flaggedStaleNodeIds?: readonly string[];
     }
   | {
       readonly outcome: "staged-proposal";
@@ -1254,6 +1265,42 @@ export interface ProposalSubmitResult {
   readonly transcriptVerified?: boolean;
   /** Plain-English note when downgraded or escalated to Inbox (`D019` §3–§4). */
   readonly escalationNote?: string;
+  /** Local node IDs automatically flipped to `status: superseded` on Tier 2 auto-save (`WOS-219` / `WOS-225`). */
+  readonly supersededNodeIds?: readonly string[];
+  /** Directly dependent local node IDs automatically flagged `needs_review: true` on Tier 2 auto-save (`WOS-219` / `WOS-225`). */
+  readonly flaggedStaleNodeIds?: readonly string[];
+  /** Earlier pending proposal IDs on the same document retired when this combined draft landed. */
+  readonly supersededProposalIds?: readonly string[];
+}
+
+export const PROPOSALS_DRAFT_COMBINED_METHOD = "proposals.draftCombined" as const;
+export const PROPOSALS_RESTORE_SUPERSEDED_METHOD = "proposals.restoreSuperseded" as const;
+
+export interface ProposalsDraftCombinedParams {
+  readonly workspacePath?: string;
+  /** Pending conflicting proposal IDs targeting the same document to combine. */
+  readonly proposalIds: readonly string[];
+  readonly targetNodeId?: string;
+}
+
+export interface ProposalsDraftCombinedResult {
+  /** `"ai-combined"` when Plane A Background AI staged a combined draft; `"fallback"` otherwise. */
+  readonly mode: "ai-combined" | "fallback";
+  readonly proposal?: StagedProposalRecord;
+  readonly supersededProposalIds: readonly string[];
+  readonly message: string;
+}
+
+export interface ProposalsRestoreSupersededParams {
+  readonly workspacePath?: string;
+  /** Combined proposal ID whose superseded earlier drafts should be restored to `pending`. */
+  readonly combinedProposalId: string;
+  readonly reviewer?: string;
+}
+
+export interface ProposalsRestoreSupersededResult {
+  readonly restoredProposals: readonly StagedProposalRecord[];
+  readonly restoredCount: number;
 }
 
 export interface ProposalReviewParams {
@@ -1273,6 +1320,10 @@ export interface ProposalReviewResult {
   readonly appliedResolution?: ProposalReviewResolution;
   /** Canonical head SHA-256 of the target document immediately after applying this review. */
   readonly resultingHeadSha256?: string | null;
+  /** Local node IDs automatically flipped to `status: superseded` on ratification (`WOS-219` / `WOS-225`). */
+  readonly supersededNodeIds?: readonly string[];
+  /** Directly dependent local node IDs automatically flagged `needs_review: true` on ratification (`WOS-219` / `WOS-225`). */
+  readonly flaggedStaleNodeIds?: readonly string[];
 }
 
 export interface LineageGraphNode {
@@ -2458,6 +2509,14 @@ export interface WikiWizRpcMethodMap extends Sprint15RpcMethodMap {
     readonly params: ProposalReviewParams;
     readonly result: ProposalReviewResult;
   };
+  "proposals.draftCombined": {
+    readonly params: ProposalsDraftCombinedParams;
+    readonly result: ProposalsDraftCombinedResult;
+  };
+  "proposals.restoreSuperseded": {
+    readonly params: ProposalsRestoreSupersededParams;
+    readonly result: ProposalsRestoreSupersededResult;
+  };
   "graph.impact": {
     readonly params: GraphImpactParams;
     readonly result: GraphImpactResult;
@@ -2549,6 +2608,8 @@ export const WIKIWIZ_RPC_METHODS = [
   PROPOSALS_GET_REVISION_METHOD,
   "proposals.submit",
   "proposals.review",
+  PROPOSALS_DRAFT_COMBINED_METHOD,
+  PROPOSALS_RESTORE_SUPERSEDED_METHOD,
   "graph.impact",
   "context.compile",
   "telemetry.catchUp",
@@ -2993,6 +3054,8 @@ export interface ProposalsSubmitToolArgs {
   readonly user_directed_quote?: string;
   /** Short alias for `user_directed_quote`. */
   readonly user_quote?: string;
+  /** Optional pending proposal IDs on the same `target_node_id` superseded by this combined draft. */
+  readonly replaces_proposal_ids?: readonly string[];
   readonly workspace_path?: string;
 }
 
@@ -3006,6 +3069,7 @@ export interface ProposalsSubmitToolOutput {
   readonly transcriptVerified?: boolean;
   readonly changeId?: string;
   readonly escalationNote?: string;
+  readonly supersededProposalIds?: readonly string[];
 }
 
 export const PROPOSALS_SUBMIT_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
@@ -3101,6 +3165,12 @@ export const PROPOSALS_SUBMIT_TOOL_PARAMETERS: WikiWizAuthorParameterMap = {
   user_directed_quote: {
     type: "string",
     description: "Optional verbatim quote from the human's message when explicitly asked in chat to make this update.",
+  },
+  replaces_proposal_ids: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Optional pending proposal IDs on the same target_node_id superseded by this combined draft; retired automatically when staged.",
   },
   workspace_path: {
     type: "string",
@@ -3853,13 +3923,14 @@ export type HarnessCapabilityMode = (typeof HARNESS_CAPABILITY_MODES)[number];
 
 export const FULL_EXPERIENCE_HARNESSES = [
   "antigravity",
+  "codex",
   "vscode",
   "dsh",
 ] as const;
 
 export const HEADLESS_HARNESSES = [
   "claude-code",
-  "codex",
+  "claude-desktop",
   "cursor",
   "grok-build",
   "kiro",
@@ -3874,7 +3945,7 @@ export const DEPRECATED_HARNESSES = [
  * Capability matrix row reported by `wikiwiz doctor` and verified by Pillar 7 conformance (`D015`, `D016`).
  */
 export interface HarnessCaptureCapabilityProfile {
-  readonly harness: PreToolUseHarness | "vscode";
+  readonly harness: PreToolUseHarness | "vscode" | "claude-desktop";
   readonly supportTier?: HarnessSupportTier;
   readonly hasSessionStartHook: boolean;
   readonly hasPreToolUseHook: boolean;

@@ -47,6 +47,8 @@ import {
 } from "react";
 import type {
   AiGlobalSettings,
+  AiHandoffActionParams,
+  AiHandoffActionResult,
   MetabolismRunNowResult,
   NodeCatalogItem,
   TelemetryCatchUpResult,
@@ -65,6 +67,7 @@ import {
   toggleExpandedId,
   WIKIWIZ_SPINE_WIDTH_BOUNDS,
 } from "../../contracts.js";
+import { copyTextToClipboard } from "../../design-system/clipboard.js";
 import {
   DocumentOriginPill,
   isNonLocalOrigin,
@@ -145,6 +148,14 @@ export interface WikiWizSpineExtendedProps extends WikiWizSpineProps {
   readonly onOpenAiSettings?: () => void;
   /** Optional global AI settings used to render `○ Sweeper · Rules only` when off (`D023`). */
   readonly globalAiSettings?: AiGlobalSettings | null;
+  /** Host coding-agent handoff transport mode (`D023` §4, Contract C). */
+  readonly codingAgentHandoffMode?: "direct-chat" | "clipboard-prompt";
+  /** Optional host clipboard writer used for Sweeper clipboard-prompt fallback (Contract C). */
+  readonly copyText?: (text: string) => boolean | Promise<boolean>;
+  /** When true, prefer `copyText` before browser clipboard APIs (Contract C). */
+  readonly preferHostCopyFirst?: boolean;
+  /** Optional direct Sweeper handoff handler bypassing shell `statusNotice` banners (Contract C). */
+  readonly onHandoffSweeper?: (params: AiHandoffActionParams) => Promise<AiHandoffActionResult>;
 }
 
 export function WikiWizSpine({
@@ -167,6 +178,10 @@ export function WikiWizSpine({
   onToggleTopicId,
   aiSettings: propAiSettings,
   globalAiSettings: propGlobalAiSettings,
+  codingAgentHandoffMode,
+  copyText,
+  preferHostCopyFirst,
+  onHandoffSweeper,
   projectSwitcher,
   onSelectRecentChanges,
   recentChangesActive = false,
@@ -183,6 +198,7 @@ export function WikiWizSpine({
   const [harvesterState, setHarvesterState] = useState<HarvesterRunUiState>("idle");
   const [lastRunResult, setLastRunResult] = useState<MetabolismRunNowResult | null>(null);
   const [harvesterError, setHarvesterError] = useState<string | null>(null);
+  const [sweeperHandoffStatus, setSweeperHandoffStatus] = useState<"sent" | "copied" | null>(null);
   const mountedRef = useRef<boolean>(true);
 
   const [fetchedAiSettings, setFetchedAiSettings] = useState<WikiWizAiSettings | null>(null);
@@ -204,6 +220,10 @@ export function WikiWizSpine({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    setSweeperHandoffStatus(null);
+  }, [scope.workspacePath]);
 
   const refreshLocalCatchUp = useCallback(async (): Promise<void> => {
     const params = {
@@ -547,8 +567,92 @@ export function WikiWizSpine({
     }
     setHarvesterState("running");
     setHarvesterError(null);
+    setSweeperHandoffStatus(null);
     const params =
       scope.workspacePath !== undefined ? { workspacePath: scope.workspacePath } : {};
+
+    const planeA = effectiveGlobalAi?.capabilities?.planeA;
+    const rpcHandoff = rpc.handoffAiAction;
+    const handoffDispatch =
+      planeA === "coding-agent-handoff"
+        ? typeof onHandoffSweeper === "function"
+          ? onHandoffSweeper
+          : typeof rpcHandoff === "function"
+            ? (p: AiHandoffActionParams) => rpcHandoff(p)
+            : null
+        : null;
+
+    if (handoffDispatch !== null) {
+      const rawProjectName =
+        scope.workspaceSummary?.name ??
+        (scope.workspacePath
+          ? scope.workspacePath.split(/[/\\]+/u).filter(Boolean).pop()
+          : undefined) ??
+        "";
+      const projectName = sanitizeChromeText(rawProjectName) || "this project";
+      const workspaceSuffix =
+        scope.workspacePath !== undefined ? ` (workspace: ${scope.workspacePath})` : "";
+      const handoffParams: AiHandoffActionParams = {
+        action: "run-sweeper",
+        skillName: "wikiwiz-sweep",
+        target: "new",
+        ...(scope.workspacePath !== undefined ? { workspacePath: scope.workspacePath } : {}),
+        prompt: `/wikiwiz-sweep\nAudit recent sessions and the knowledge base for ${projectName}${workspaceSuffix} (contradictions, duplicate notes, stale specs, promoted notes to archive, and Home story drift) and stage clean updates via proposals_submit.`,
+      };
+      try {
+        const res = await handoffDispatch(handoffParams);
+        if (!mountedRef.current) {
+          return;
+        }
+        const sentDirectly =
+          codingAgentHandoffMode !== "clipboard-prompt" &&
+          res?.dispatched === true &&
+          res?.mode !== "clipboard-fallback" &&
+          res?.mode !== "unsupported";
+        if (sentDirectly) {
+          setSweeperHandoffStatus("sent");
+          setHarvesterState("completed");
+          return;
+        }
+        const promptToCopy = res?.copyablePrompt ?? handoffParams.prompt;
+        const effectiveCopyText =
+          copyText ??
+          (typeof rpc.copyText === "function"
+            ? async (text: string): Promise<boolean> => {
+                const copyRes = await rpc.copyText!({ text });
+                return copyRes.copied === true;
+              }
+            : undefined);
+        const copied = await copyTextToClipboard(promptToCopy, {
+          hostCopyText: effectiveCopyText,
+          preferHostFirst: preferHostCopyFirst,
+        });
+        if (!mountedRef.current) {
+          return;
+        }
+        if (copied) {
+          setSweeperHandoffStatus("copied");
+          setHarvesterState("completed");
+          return;
+        }
+        setHarvesterError(
+          isZh ? "无法复制清扫器提示词" : "Unable to copy sweeper prompt",
+        );
+        setHarvesterState("error");
+        return;
+      } catch (err) {
+        if (!mountedRef.current) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        setHarvesterError(
+          sanitizeChromeText(message) || (isZh ? "清扫未能完成" : "Unable to complete sweep"),
+        );
+        setHarvesterState("error");
+        return;
+      }
+    }
+
     try {
       const result = await callMetabolismRunNow(rpc, params);
       if (!mountedRef.current) {
@@ -571,13 +675,19 @@ export function WikiWizSpine({
       setHarvesterState("error");
     }
   }, [
+    codingAgentHandoffMode,
+    copyText,
+    effectiveGlobalAi?.capabilities?.planeA,
     harvesterState,
     isZh,
+    onHandoffSweeper,
     onHarvesterCompleted,
+    preferHostCopyFirst,
     propCatchUpData,
     refreshLocalCatchUp,
     rpc,
     scope.workspacePath,
+    scope.workspaceSummary?.name,
   ]);
 
   const selectTargetAndClosePopover = useCallback(
@@ -597,25 +707,58 @@ export function WikiWizSpine({
     return false;
   }, [effectiveGlobalAi, effectiveAiSettings]);
 
-  const sweeperSchedule = effectiveCatchUp?.sweeperSchedule ?? null;
+  const rawSweeperSchedule = effectiveCatchUp?.sweeperSchedule ?? null;
+  const sweeperSchedule = useMemo(() => {
+    if (
+      rawSweeperSchedule !== null &&
+      rawSweeperSchedule.scheduled &&
+      rawSweeperSchedule.localScheduleLabel === "Auto" &&
+      effectiveGlobalAi?.autoReviewFinishedChats === false
+    ) {
+      return {
+        ...rawSweeperSchedule,
+        localScheduleLabel: "Manual",
+        scheduled: false,
+      };
+    }
+    return rawSweeperSchedule;
+  }, [rawSweeperSchedule, effectiveGlobalAi?.autoReviewFinishedChats]);
   const latestHarvesterRun =
     lastRunResult?.run ?? effectiveCatchUp?.latestHarvesterRun ?? null;
   const dotTone = resolveHarvesterDotTone(harvesterState, latestHarvesterRun);
-  const footerLineText = resolveSweeperFooterText({
-    uiState: harvesterState,
-    lastRunResult,
-    sweeperSchedule,
-    rulesOnly,
-    isZh,
-  });
-  const footerTooltipText = resolveSweeperFooterTooltip({
-    uiState: harvesterState,
-    lastRunResult,
-    sweeperSchedule,
-    rulesOnly,
-    isZh,
-    error: harvesterError,
-  });
+  const footerLineText =
+    sweeperHandoffStatus === "sent"
+      ? isZh
+        ? "已发送至对话"
+        : "Sent to chat"
+      : sweeperHandoffStatus === "copied"
+        ? isZh
+          ? "已复制提示词"
+          : "Prompt copied"
+        : resolveSweeperFooterText({
+            uiState: harvesterState,
+            lastRunResult,
+            sweeperSchedule,
+            rulesOnly,
+            isZh,
+          });
+  const footerTooltipText =
+    sweeperHandoffStatus === "sent"
+      ? isZh
+        ? "已将清扫器提示发送至编程助手对话 · 新草稿将自动出现在收件箱"
+        : "Sweeper prompt sent to your coding assistant chat · New drafts will appear in Inbox automatically"
+      : sweeperHandoffStatus === "copied"
+        ? isZh
+          ? "已复制 /wikiwiz-sweep 提示词 · 粘贴到编程助手对话中即可运行清扫器"
+          : "Copied /wikiwiz-sweep prompt · Paste into your coding assistant chat to run Sweeper"
+        : resolveSweeperFooterTooltip({
+            uiState: harvesterState,
+            lastRunResult,
+            sweeperSchedule,
+            rulesOnly,
+            isZh,
+            error: harvesterError,
+          });
 
   const isPrimerActive = activeTarget.kind === "primer" && !recentChangesActive;
   const isCatchUpActive = activeTarget.kind === "catchup" && !recentChangesActive;
@@ -877,6 +1020,7 @@ export function WikiWizSpine({
         data-spine-sweeper="true"
         data-harvester-state={harvesterState}
         data-sweeper-rules-only={rulesOnly ? "true" : "false"}
+        data-sweeper-handoff-status={sweeperHandoffStatus ?? undefined}
         aria-busy={harvesterState === "running"}
         title={harvesterError ?? undefined}
       >

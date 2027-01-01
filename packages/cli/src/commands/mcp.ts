@@ -33,7 +33,7 @@ Options:
   --session-id <id>             Session identity shared with "wikiwiz hook pre-tool-use"
                                 (defaults to WIKIWIZ_SESSION_ID)
   --ui-apps                     Always advertise SEP-1865 MCP Apps UI tools & ui://wikiwiz/workspace
-  --no-ui-apps                  Never advertise MCP Apps UI tools (text-only 7-tool surface)
+  --no-ui-apps                  Never advertise MCP Apps UI tools (text-only 6-tool surface)
   -h, --help                    Show this help
 
 The server speaks newline-delimited JSON-RPC 2.0. Diagnostics go to stderr only.
@@ -69,6 +69,7 @@ export async function runMcpCommand(
       : {}),
     ...(args.sessionId !== undefined ? { sessionId: args.sessionId } : {}),
     ...(args.uiApps !== undefined ? { uiApps: args.uiApps } : {}),
+    autoSweep: { enabled: true },
     stdin: dependencies.stdin ?? process.stdin,
     stdout: dependencies.stdout ?? process.stdout,
     stderr: dependencies.stderr ?? process.stderr,

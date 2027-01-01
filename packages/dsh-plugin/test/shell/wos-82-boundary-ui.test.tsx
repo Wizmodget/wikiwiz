@@ -11,8 +11,16 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 
+import {
+  createWikiWizHostService,
+  renderOnboardingWorkspaceConfig,
+  workspaceRegister,
+} from "@wikiwiz/runtime";
 import { createWikiWizRpcClient } from "../../src/client/shell/rpc-client.js";
 import { WIKIWEB_SHELL_STORAGE_KEY } from "@wikiwiz/ui/shell/state-persistence.js";
 import { WikiWebShell } from "../../src/client/shell/index.js";
@@ -384,6 +392,131 @@ describe("D012 / D021 / D022 / D024 shell boundary & Settings surface (WOS-82 / 
     );
     assert.ok(mounted.findByAttr("data-wikiweb-shell", "true"), "the shell survives the 501");
     assert.equal(mounted.findByAttr("data-wikiweb-status-banner", "true"), null);
+
+    mounted.unmount();
+  });
+
+  it("shows cross-silo and duplicate-named registered vaults end-to-end against real createWikiWizHostService (D021)", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "wos-shell-cross-silo-"));
+    t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+    const registryPath = path.join(tempDir, "registry.json");
+    const studioDir = path.join(tempDir, "wizmodget-studio");
+    const wizmocoDir = path.join(tempDir, "WizmoCo");
+    const corpusDir = path.join(tempDir, "wizmoco-corpus-view");
+
+    const seedVault = (dir: string, workspaceId: string, workspaceName: string): void => {
+      fs.mkdirSync(path.join(dir, ".wikiwiz"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "wiki"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, ".wikiwiz", "config.yaml"),
+        renderOnboardingWorkspaceConfig({ workspaceId, workspaceName }),
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(dir, "wiki", "home.md"),
+        [
+          "---",
+          "id: home",
+          "type: playbook",
+          "status: active-truth",
+          "owners: [team]",
+          "scopes: [domain:general]",
+          "---",
+          "",
+          `# ${workspaceName}`,
+          "",
+          "Overview.",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+    };
+
+    seedVault(studioDir, "wizmodget-studio", "Wizmodget Studio");
+    seedVault(wizmocoDir, "wizmoco", "WizmoCo");
+    seedVault(corpusDir, "wizmoco-corpus", "WizmoCo");
+
+    workspaceRegister({ workspacePath: studioDir, siloId: "default" }, undefined, { registryPath });
+    workspaceRegister({ workspacePath: wizmocoDir, siloId: "default" }, undefined, {
+      registryPath,
+    });
+    workspaceRegister({ workspacePath: corpusDir, siloId: "wizmoco-live" }, undefined, {
+      registryPath,
+    });
+
+    const handle = createWikiWizHostService({
+      defaultWorkspacePath: studioDir,
+      workspaceRegistryPath: registryPath,
+      siloHint: null,
+    });
+    t.after(() => handle.close());
+
+    const seenStatusParams: WorkspaceStatusParams[] = [];
+    const liveRpc = createWikiWizRpcClient({
+      fetchImpl: async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id: string;
+          method: keyof typeof handle.service;
+          params?: unknown;
+        };
+        if (req.method === "workspace.status") {
+          seenStatusParams.push((req.params ?? {}) as WorkspaceStatusParams);
+        }
+        const handler = handle.service[req.method] as
+          | ((params: unknown, ctx: Record<string, never>) => Promise<unknown>)
+          | undefined;
+        if (!handler) {
+          return Response.json(
+            { ok: false, id: req.id, error: { code: "UNIMPLEMENTED", message: req.method } },
+            { status: 501 },
+          );
+        }
+        const result = await handler(req.params ?? {}, {});
+        return Response.json({ ok: true, id: req.id, result });
+      },
+    });
+
+    const realStudio = fs.realpathSync(studioDir);
+    const realWizmoco = fs.realpathSync(wizmocoDir);
+    const realCorpus = fs.realpathSync(corpusDir);
+
+    const mounted = mountTestComponent(WikiWebShell, {
+      rpcClient: liveRpc,
+      initialState: { workspacePath: realStudio, activeSiloId: "default" },
+      initialCatalog: [],
+      initialCatchUp: EMPTY_CATCH_UP,
+    });
+    await mounted.flushEffects();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    await mounted.flushEffects();
+
+    // Shell requests includeAllSilos: true and ignores stale persisted activeSiloId.
+    assert.equal(seenStatusParams.at(-1)?.includeAllSilos, true);
+    assert.equal(seenStatusParams.at(-1)?.siloId, undefined);
+
+    // Open switcher from default-silo Wizmodget Studio: all 3 vaults (including wizmoco-live) appear.
+    mounted.findByAttr("data-wikiweb-workspace-select", "true")!.props.onClick();
+    await mounted.flushEffects();
+    const initialOptions = mounted
+      .findAll((el) => el.props["data-workspace-option"] !== undefined)
+      .map((el) => String(el.props["data-workspace-option"]))
+      .sort();
+    assert.deepEqual(initialOptions, [realWizmoco, realCorpus, realStudio].sort());
+
+    // Switch to wizmoco-corpus (siloId: "wizmoco-live"): all 3 vaults STILL appear (never stranded).
+    mounted.findByAttr("data-workspace-option", realCorpus)!.props.onClick();
+    await mounted.flushEffects();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    await mounted.flushEffects();
+
+    mounted.findByAttr("data-wikiweb-workspace-select", "true")!.props.onClick();
+    await mounted.flushEffects();
+    const afterSwitchOptions = mounted
+      .findAll((el) => el.props["data-workspace-option"] !== undefined)
+      .map((el) => String(el.props["data-workspace-option"]))
+      .sort();
+    assert.deepEqual(afterSwitchOptions, [realWizmoco, realCorpus, realStudio].sort());
 
     mounted.unmount();
   });

@@ -190,7 +190,7 @@ describe("Pillar 1 — install and wiring", () => {
     }
   });
 
-  it("plans workspace-neutral `D012` wiring for every install target (all 9 CLI harnesses)", (t) => {
+  it("plans workspace-neutral `D012` wiring for every install target (all 10 CLI harnesses)", (t) => {
     const fixture = seedVault(t, {
       workspaceId: "wos103-pillar1",
       workspaceName: "Pillar 1 Fixture",
@@ -199,6 +199,7 @@ describe("Pillar 1 — install and wiring", () => {
     const expectedHooks: Record<string, readonly string[]> = {
       antigravity: ["SessionStart", "PreToolUse", "PostToolUse", "Stop"],
       "claude-code": ["SessionStart", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"],
+      "claude-desktop": [],
       cursor: ["SessionStart", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"],
       codex: ["SessionStart", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"],
       "grok-build": ["SessionStart", "PreToolUse", "PostToolUse"],

@@ -964,6 +964,9 @@ export function resolveSweeperScheduleLabel(
   if (sweeperSchedule?.scheduled === true) {
     const scheduled = sanitizeChromeText(sweeperSchedule.localScheduleLabel);
     if (scheduled.length > 0) {
+      if (isZh && scheduled.toLowerCase() === "auto") {
+        return "自动";
+      }
       return scheduled;
     }
   }

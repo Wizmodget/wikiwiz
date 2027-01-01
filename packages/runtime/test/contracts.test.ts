@@ -85,7 +85,9 @@ test("@wikiwiz/runtime contracts lock 20 RPC methods, 7 canonical tools, PreTool
   assert.equal(contractsSrc.includes("DSH_HOME"), false, "contracts.ts must not reference DSH_HOME");
 
   // 2. RPC method map & envelopes
-  assert.equal(WIKIWIZ_RPC_METHODS.length, 50);
+  assert.equal(WIKIWIZ_RPC_METHODS.length, 52);
+  assert.equal(isWikiWizRpcMethod("proposals.draftCombined"), true);
+  assert.equal(isWikiWizRpcMethod("proposals.restoreSuperseded"), true);
   assert.equal(CHANGES_UNDO_SWEEP_METHOD, "changes.undoSweep");
   assert.equal(UPDATE_APPLY_METHOD, "update.apply");
   assert.equal(APP_COPY_TEXT_METHOD, "app.copyText");

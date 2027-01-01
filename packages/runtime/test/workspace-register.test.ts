@@ -268,3 +268,87 @@ test("workspace.unregister clears stale inheritsFrom references and updates boun
   assert.equal(parsedChild.manifest?.workspace.inheritsFrom, undefined);
   assert.equal(parsedChild.manifest?.workspace.boundaryMode, "walled-garden");
 });
+
+test("workspace.status with includeAllSilos returns cross-silo and same-name vaults without breaking D012 silo isolation", async (t) => {
+  const tempDir = makeTempDir(t, "wos-cross-silo-");
+  const registryPath = path.join(tempDir, "registry.json");
+  const studioDir = path.join(tempDir, "wizmodget-studio");
+  const wizmocoDir = path.join(tempDir, "WizmoCo");
+  const corpusDir = path.join(tempDir, "wizmoco-corpus-view");
+  fs.mkdirSync(studioDir, { recursive: true });
+  fs.mkdirSync(wizmocoDir, { recursive: true });
+  fs.mkdirSync(corpusDir, { recursive: true });
+
+  seedInitializedVault(studioDir, "wizmodget-studio", "Wizmodget Studio");
+  seedInitializedVault(wizmocoDir, "wizmoco", "WizmoCo");
+  // Same display name ("WizmoCo") and registered under a non-default siloId ("wizmoco-live").
+  seedInitializedVault(corpusDir, "wizmoco-corpus", "WizmoCo");
+
+  workspaceRegister({ workspacePath: studioDir, siloId: "default" }, undefined, { registryPath });
+  workspaceRegister({ workspacePath: wizmocoDir, siloId: "default" }, undefined, { registryPath });
+  workspaceRegister({ workspacePath: corpusDir, siloId: "wizmoco-live" }, undefined, {
+    registryPath,
+  });
+
+  // Re-registering without an explicit name override preserves the initialized vault's custom name.
+  workspaceRename({ workspacePath: corpusDir, name: "WizmoCo-corpus-view" }, undefined, {
+    registryPath,
+  });
+  const reregistered = workspaceRegister({ workspacePath: corpusDir }, undefined, {
+    registryPath,
+  });
+  assert.equal(reregistered.workspace.name, "WizmoCo-corpus-view");
+  assert.equal(
+    findRegisteredWorkspace(readWorkspaceRegistry(registryPath).registry, corpusDir)?.name,
+    "WizmoCo-corpus-view",
+  );
+
+  const handle = createWikiWizHostService({
+    defaultWorkspacePath: studioDir,
+    workspaceRegistryPath: registryPath,
+    siloHint: null,
+  });
+  t.after(() => handle.close());
+
+  // Default D012 call (without includeAllSilos) still isolates to the active silo.
+  const siloedFromStudio = await handle.service["workspace.status"](
+    { workspacePath: studioDir },
+    {},
+  );
+  assert.deepEqual(
+    siloedFromStudio.availableWorkspaces.map((ws) => ws.workspaceId).sort(),
+    ["wizmoco", "wizmodget-studio"],
+  );
+
+  // Explicit siloId selector still wins even if includeAllSilos is also passed.
+  const explicitSilo = await handle.service["workspace.status"](
+    { workspacePath: studioDir, siloId: "default", includeAllSilos: true },
+    {},
+  );
+  assert.deepEqual(
+    explicitSilo.availableWorkspaces.map((ws) => ws.workspaceId).sort(),
+    ["wizmoco", "wizmodget-studio"],
+  );
+
+  // D021 UI switcher call (`includeAllSilos: true`) surfaces every registered vault regardless of silo.
+  const allFromStudio = await handle.service["workspace.status"](
+    { workspacePath: studioDir, includeAllSilos: true },
+    {},
+  );
+  assert.deepEqual(
+    allFromStudio.availableWorkspaces.map((ws) => ws.workspaceId).sort(),
+    ["wizmoco", "wizmoco-corpus", "wizmodget-studio"],
+  );
+
+  // Switching to the non-default silo vault with `includeAllSilos: true` never strands it alone.
+  const allFromCorpus = await handle.service["workspace.status"](
+    { workspacePath: corpusDir, includeAllSilos: true },
+    {},
+  );
+  assert.equal(allFromCorpus.currentWorkspace.workspaceId, "wizmoco-corpus");
+  assert.equal(allFromCorpus.currentWorkspace.siloId, "wizmoco-live");
+  assert.deepEqual(
+    allFromCorpus.availableWorkspaces.map((ws) => ws.workspaceId).sort(),
+    ["wizmoco", "wizmoco-corpus", "wizmodget-studio"],
+  );
+});

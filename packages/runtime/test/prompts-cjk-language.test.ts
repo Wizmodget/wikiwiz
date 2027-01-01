@@ -25,8 +25,12 @@ import {
   buildProseSimplifyPrompt,
   buildSessionDistillationPrompt,
   countHomeMarkdownBodyWords,
+  formatCitedAnswerText,
+  parseAskCitedLlmOutput,
   parseHomeBootstrapLlmOutput,
 } from "../src/prompts.js";
+import { extractL1Summary } from "../src/service/ask-cited.js";
+import { buildDeterministicProposalHumanBrief } from "../src/proposal-brief.js";
 
 const ALL_EXPORTED_SYSTEM_PROMPTS = [
   ["ASK_CITED_SYSTEM_PROMPT", ASK_CITED_SYSTEM_PROMPT],
@@ -195,5 +199,77 @@ describe("WOS-214: CJK-aware countHomeMarkdownBodyWords", () => {
     assert.ok(parseHomeBootstrapLlmOutput(makeChineseHome(100)) !== null);
     // Push total well over 350 word-equivalents (~720+ CJK chars) -> rejected.
     assert.equal(parseHomeBootstrapLlmOutput(makeChineseHome(720)), null);
+  });
+
+  it("counts Hindi, Arabic, Vietnamese, Spanish, French, and German words accurately", () => {
+    // Hindi (Devanagari): 6 words (danda punctuation alone does not count as an extra word)
+    assert.equal(countHomeMarkdownBodyWords("यह स्थानीय ज्ञान आधार प्रणाली है।"), 6);
+    // Arabic: 5 words
+    assert.equal(countHomeMarkdownBodyWords("هذا نظام معرفة محلي للمشروع."), 5);
+    // Vietnamese including Latin Extended Additional single-char word `ở`
+    assert.equal(countHomeMarkdownBodyWords("Tài liệu ở kho dữ liệu tiếng Việt."), 8);
+    // Spanish, French, German
+    assert.equal(countHomeMarkdownBodyWords("Configuración rápida de autenticación local."), 5);
+    assert.equal(countHomeMarkdownBodyWords("Architecture résiliente au cœur du projet."), 6);
+    assert.equal(countHomeMarkdownBodyWords("Lokale Übersicht für große Projekte."), 5);
+  });
+
+  it("handles multilingual sentence punctuation across CJK, Hindi danda, and Arabic question mark", () => {
+    const sources = [
+      {
+        citationNumber: 1,
+        nodeId: "spec-local",
+        title: "Local spec",
+        type: "spec" as const,
+        status: "active-truth" as const,
+        excerpt: "Stored locally.",
+      },
+    ];
+    const parsedHi = parseAskCitedLlmOutput(
+      '<cited_answer>{"sentences":[{"text":"यह स्थानीय डेटाबेस में सहेजा जाता है।","citations":[1]}]}</cited_answer>',
+      sources,
+    );
+    assert.ok(parsedHi !== null);
+    assert.equal(parsedHi.sentences[0]?.text, "यह स्थानीय डेटाबेस में सहेजा जाता है।");
+    assert.equal(parsedHi.answerText, "यह स्थानीय डेटाबेस में सहेजा जाता है [1]।");
+
+    const parsedAr = parseAskCitedLlmOutput(
+      '<cited_answer>{"sentences":[{"text":"هل يتم الحفظ محلياً؟","citations":[1]}]}</cited_answer>',
+      sources,
+    );
+    assert.ok(parsedAr !== null);
+    assert.equal(parsedAr.sentences[0]?.text, "هل يتم الحفظ محلياً؟");
+    assert.equal(parsedAr.answerText, "هل يتم الحفظ محلياً [1]؟");
+
+    const parsedJa = formatCitedAnswerText([
+      {
+        sentenceIndex: 0,
+        text: "ローカルに保存されます。",
+        citations: sources,
+        citationNumbers: [1],
+      },
+    ]);
+    assert.equal(parsedJa, "ローカルに保存されます [1]。");
+
+    // `extractL1Summary` splits CJK `。`, Hindi `।`, and Arabic sentences cleanly.
+    assert.equal(
+      extractL1Summary("summary:\nपहला वाक्य यहाँ है। दूसरा वाक्य यहाँ है। तीसरा वाक्य यहाँ है।", 50),
+      "पहला वाक्य यहाँ है। दूसरा वाक्य यहाँ है।",
+    );
+    assert.equal(
+      extractL1Summary("summary:\n第一句说明背景。第二句说明约束。第三句说明细节。", 25),
+      "第一句说明背景。 第二句说明约束。",
+    );
+
+    // Deterministic brief preserves non-ASCII sentence terminators without appending `.`.
+    const brief = buildDeterministicProposalHumanBrief({
+      operation: "patch-node",
+      candidateNodeType: "spec",
+      candidateEpistemicStatus: "active-truth",
+      targetNodeId: "spec-hi",
+      rationale: "कनेक्शन पूल की सीमा अपडेट करें।",
+      proposedMarkdown: "---\nid: spec-hi\n---\n\n# पूल\n\nनया मान।",
+    });
+    assert.equal(brief.proposedChange, "कनेक्शन पूल की सीमा अपडेट करें।");
   });
 });

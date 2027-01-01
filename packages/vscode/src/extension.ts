@@ -28,22 +28,28 @@ import { NODE_DOWNLOAD_URL, isNodeSqliteAvailable } from "@wikiwiz/core";
 import {
   APP_COPY_TEXT_MAX_CHARS,
   UPDATE_APPLY_METHOD,
+  checkForUpdates,
+  createHostAgentCliAdapter,
   createRpcErrorEnvelope,
   createRpcSuccessEnvelope,
   createWikiWizHostService,
+  detectAvailableHostAgentCli,
   isAbortError,
   isWikiWizRpcMethod,
   resolveCurrentWikiWizVersion,
+  resolveVaultLocation,
   scrubSecretsFromText,
   toRpcError,
 } from "@wikiwiz/runtime";
 import type {
   DiscoveredOpenFolderCandidate,
   HostSecretStorageAdapter,
+  ResolveStorageHomeOptions,
   UpdateApplyParams,
   UpdateApplyResult,
   WikiWizHostService,
   WikiWizHostServiceHandle,
+  WikiWizLlmAdapter,
   WikiWizRpcMethod,
   WikiWizRpcMethodMap,
   WikiWizRpcResponse,
@@ -116,20 +122,12 @@ function isStagingDatabaseFilename(filename: string | Buffer | null | undefined)
   );
 }
 
-/**
- * Watches the active workspace's `.wikiwiz/staging.sqlite` (and `-wal`/`-shm`/`-journal`) with a
- * debounced `fs.watch`, falling back to watching `workspaceRoot` until `.wikiwiz/` exists.
- * Never throws when the directory is missing or unwritable on uninitialized workspaces.
- */
-function createStagingDbWatcher(
-  workspaceRoot: string | null,
+function createSingleVaultStagingWatcher(
+  vaultRoot: string,
   onChange: () => void,
   debounceMs = DEFAULT_STAGING_WATCH_DEBOUNCE_MS,
 ): vscode.Disposable {
-  if (workspaceRoot === null || workspaceRoot.trim().length === 0) {
-    return { dispose: () => undefined };
-  }
-  const resolvedRoot = path.resolve(workspaceRoot);
+  const resolvedRoot = path.resolve(vaultRoot);
   const wikiwizDir = path.join(resolvedRoot, ".wikiwiz");
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -235,6 +233,68 @@ function createStagingDbWatcher(
   };
 }
 
+function canonicalVaultWatchKey(vaultRoot: string): string {
+  try {
+    return fs.realpathSync(vaultRoot);
+  } catch {
+    return path.resolve(vaultRoot);
+  }
+}
+
+/**
+ * Watches `.wikiwiz/staging.sqlite` (and `-wal`/`-shm`/`-journal`) for every open workspace root,
+ * resolving both `in-repo` and `managed-separate` vault directories via `resolveVaultLocation`.
+ * Deduplicates watchers when multiple workspace roots share a single vault directory and never
+ * throws when `.wikiwiz/` or a vault root is missing.
+ */
+export function createStagingDbWatcher(
+  workspaceRoots: string | readonly string[] | null,
+  onChange: (workspacePath?: string) => void,
+  debounceMs = DEFAULT_STAGING_WATCH_DEBOUNCE_MS,
+  storageOptions?: ResolveStorageHomeOptions,
+): vscode.Disposable {
+  const rawList =
+    workspaceRoots === null
+      ? []
+      : typeof workspaceRoots === "string"
+        ? [workspaceRoots]
+        : [...workspaceRoots];
+  const seenVaultKeys = new Set<string>();
+  const watchers: vscode.Disposable[] = [];
+
+  for (const rawRoot of rawList) {
+    if (typeof rawRoot !== "string" || rawRoot.trim().length === 0) {
+      continue;
+    }
+    const trimmedRoot = rawRoot.trim();
+    let vaultRoot = path.resolve(trimmedRoot);
+    try {
+      vaultRoot = resolveVaultLocation(trimmedRoot, storageOptions).vaultRoot;
+    } catch {
+      // Fall back to watching the workspace root directly if vault resolution fails.
+    }
+    const vaultKey = canonicalVaultWatchKey(vaultRoot);
+    if (seenVaultKeys.has(vaultKey)) {
+      continue;
+    }
+    seenVaultKeys.add(vaultKey);
+    watchers.push(
+      createSingleVaultStagingWatcher(vaultRoot, () => onChange(trimmedRoot), debounceMs),
+    );
+  }
+
+  if (watchers.length === 0) {
+    return { dispose: () => undefined };
+  }
+  return {
+    dispose(): void {
+      for (const watcher of watchers) {
+        watcher.dispose();
+      }
+    },
+  };
+}
+
 /** The resolved workspace shape handed to `createWikiWizHostService` (`D012`). */
 export interface WikiWizWorkspaceRoots {
   readonly primary: string;
@@ -261,6 +321,8 @@ export interface ActivateWikiWizExtensionOptions {
   readonly workspaceRoots?: WikiWizWorkspaceRoots | null;
   /** Overrides the `vscode.lm` adapter (a fake table, or `createNoopLlmAdapter()`). */
   readonly llm?: VscodeLmAdapter;
+  /** Optional Plane A host-agent CLI adapter override (defaults to local `claude`/`codex` CLI detection). */
+  readonly hostAgentAdapter?: WikiWizLlmAdapter | (() => WikiWizLlmAdapter | undefined);
   /** Skips the activation-time `vscode.lm` probe so activation stays synchronous-ish in tests. */
   readonly skipLlmProbe?: boolean;
   /** Forces the external Node.js `>= 22.5.0` stdio worker fallback path even when `node:sqlite` is present. */
@@ -705,7 +767,7 @@ function openExtensionHostService(
       params: WorkspacePickFolderParams,
     ) => Promise<string | null>;
     readonly supportsNativePicker: boolean;
-    readonly vscodeCanInstallExtension?: boolean;
+    readonly resolveVscodeCanInstallExtension: () => Promise<boolean>;
   },
 ): {
   readonly handle: WikiWizHostServiceHandle | null;
@@ -745,52 +807,87 @@ function openExtensionHostService(
   };
 
   if (options.forceStdioFallback !== true && isNodeSqliteAvailable()) {
-    return {
-      handle: createWikiWizHostService({
-        defaultWorkspacePath,
-        additionalWorkspacePaths,
-        ...(options.workspaceRegistryPath !== undefined
-          ? { workspaceRegistryPath: options.workspaceRegistryPath }
-          : {}),
-        llm,
-        hostLlm: llm,
-        harness: "vscode",
-        host: () => ({
-          hostId: "vscode",
-          hostLabel,
-          hostBuiltinAvailable: llm.isAvailable(),
-          supportsCodingAgentHandoff: true,
-        }),
-        dispatchHandoff,
-        ...(hostHooks.secretStorage !== undefined
-          ? { secretStorage: hostHooks.secretStorage }
-          : {}),
-        openFolders: hostHooks.openFolders,
-        supportsNativePicker: hostHooks.supportsNativePicker,
-        ...(hostHooks.pickFolder !== undefined ? { pickFolder: hostHooks.pickFolder } : {}),
-        ...(options.matchedBackupSlugResolver !== undefined
-          ? { matchedBackupSlugResolver: options.matchedBackupSlugResolver }
-          : {}),
-        copyText: async (text: string): Promise<boolean> => {
-          if (typeof vscode.env?.clipboard?.writeText !== "function") {
-            return false;
-          }
-          try {
-            await vscode.env.clipboard.writeText(text);
-            return true;
-          } catch {
-            return false;
-          }
-        },
-        updateCheck: {
-          defaultHostChannel: "vscode",
-          ...(context.extensionMode !== undefined ? { extensionMode: context.extensionMode } : {}),
-          ...(hostHooks.vscodeCanInstallExtension !== undefined
-            ? { vscodeCanInstallExtension: hostHooks.vscodeCanInstallExtension }
-            : {}),
-          applyUpdate: (params) => executeVscodeSelfUpdate(context, params),
-        },
+    const hostAgentAdapter: WikiWizLlmAdapter | (() => WikiWizLlmAdapter | undefined) =
+      options.hostAgentAdapter ??
+      (() => {
+        const spec = detectAvailableHostAgentCli({ env: process.env, includeStandardGuiBins: true });
+        if (spec === null) {
+          return undefined;
+        }
+        return createHostAgentCliAdapter({
+          spec,
+          env: process.env,
+          cwd: defaultWorkspacePath,
+        });
+      });
+
+    const isolatedHomeDir =
+      options.workspaceRegistryPath !== undefined
+        ? path.dirname(path.resolve(options.workspaceRegistryPath))
+        : undefined;
+    const baseHandle = createWikiWizHostService({
+      defaultWorkspacePath,
+      additionalWorkspacePaths,
+      ...(options.workspaceRegistryPath !== undefined
+        ? { workspaceRegistryPath: options.workspaceRegistryPath }
+        : {}),
+      llm,
+      hostLlm: llm,
+      hostAgentAdapter,
+      harness: "vscode",
+      host: () => ({
+        hostId: "vscode",
+        hostLabel,
+        hostBuiltinAvailable: llm.isAvailable(),
+        supportsCodingAgentHandoff: true,
       }),
+      dispatchHandoff,
+      ...(hostHooks.secretStorage !== undefined
+        ? { secretStorage: hostHooks.secretStorage }
+        : {}),
+      openFolders: hostHooks.openFolders,
+      supportsNativePicker: hostHooks.supportsNativePicker,
+      ...(hostHooks.pickFolder !== undefined ? { pickFolder: hostHooks.pickFolder } : {}),
+      ...(options.matchedBackupSlugResolver !== undefined
+        ? { matchedBackupSlugResolver: options.matchedBackupSlugResolver }
+        : {}),
+      copyText: async (text: string): Promise<boolean> => {
+        if (typeof vscode.env?.clipboard?.writeText !== "function") {
+          return false;
+        }
+        try {
+          await vscode.env.clipboard.writeText(text);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      updateCheck: {
+        defaultHostChannel: "vscode",
+        ...(context.extensionMode !== undefined ? { extensionMode: context.extensionMode } : {}),
+        applyUpdate: (params) => executeVscodeSelfUpdate(context, params),
+      },
+      autoSweep: { enabled: true },
+    });
+    const service: WikiWizHostService = {
+      ...baseHandle.service,
+      "app.checkUpdate": async (params, rpcContext) => {
+        const vscodeCanInstallExtension = await hostHooks.resolveVscodeCanInstallExtension();
+        return checkForUpdates({
+          ...(isolatedHomeDir !== undefined ? { homeDir: isolatedHomeDir } : {}),
+          ...(params?.force !== undefined ? { force: params.force } : {}),
+          hostChannel: params?.hostChannel ?? "vscode",
+          ...(context.extensionMode !== undefined ? { extensionMode: context.extensionMode } : {}),
+          vscodeCanInstallExtension,
+          ...(rpcContext?.signal !== undefined ? { signal: rpcContext.signal } : {}),
+        });
+      },
+    };
+    return {
+      handle: {
+        ...baseHandle,
+        service,
+      },
       mode: roots === null ? "dormant" : "in-process",
     };
   }
@@ -821,6 +918,8 @@ function openExtensionHostService(
         openFolders: hostHooks.openFolders,
         ...(hostHooks.pickFolder !== undefined ? { pickFolder: hostHooks.pickFolder } : {}),
         supportsNativePicker: hostHooks.supportsNativePicker,
+        ...(context.extensionMode !== undefined ? { extensionMode: context.extensionMode } : {}),
+        vscodeCanInstallExtension: hostHooks.resolveVscodeCanInstallExtension,
       }),
       mode: "stdio-worker",
     };
@@ -896,12 +995,15 @@ export function activate(
     }));
   };
 
+  const vscodeCanInstallProbe = probeVscodeCanInstallExtension().catch(() => false);
+
   const hostHooks = {
     ...(secretStorage !== undefined ? { secretStorage } : {}),
     getAdditionalWorkspacePaths: () => roots?.additional ?? [],
     openFolders: discoverLiveOpenFolders,
     ...(pickFolder !== undefined ? { pickFolder } : {}),
     supportsNativePicker,
+    resolveVscodeCanInstallExtension: () => vscodeCanInstallProbe,
   };
 
   const initialBackend = openExtensionHostService(roots, context, llm, options, hostHooks);
@@ -1215,30 +1317,49 @@ export function activate(
     }
   }
 
-  const broadcastInboxChanged = (): void => {
+  const watcherStorageOptions: ResolveStorageHomeOptions | undefined =
+    options.workspaceRegistryPath !== undefined
+      ? { registryPath: options.workspaceRegistryPath }
+      : undefined;
+  const broadcastInboxChanged = (changedWorkspacePath?: string): void => {
     if (liveWebviews.size === 0) {
       return;
     }
+    const workspacePath = changedWorkspacePath ?? roots?.primary;
     const payload: WikiWizInboxChangedMessage = {
       type: WIKIWIZ_INBOX_CHANGED_MESSAGE_TYPE,
-      ...(roots?.primary !== undefined ? { workspacePath: roots.primary } : {}),
+      ...(workspacePath !== undefined ? { workspacePath } : {}),
     };
     for (const [webview] of liveWebviews) {
       postToWebview(webview, payload);
     }
   };
   let inboxWatcher: vscode.Disposable = createStagingDbWatcher(
-    roots?.primary ?? null,
+    roots !== null ? [roots.primary, ...roots.additional] : null,
     broadcastInboxChanged,
+    DEFAULT_STAGING_WATCH_DEBOUNCE_MS,
+    watcherStorageOptions,
   );
 
   const reconfigureWorkspaceRoots = (nextRoots: WikiWizWorkspaceRoots | null): void => {
     const primaryChanged = nextRoots?.primary !== roots?.primary;
     const emptinessChanged = (nextRoots === null) !== (roots === null);
+    const prevAdditional = roots?.additional ?? [];
+    const nextAdditional = nextRoots?.additional ?? [];
+    const additionalChanged =
+      prevAdditional.length !== nextAdditional.length ||
+      prevAdditional.some((entry, idx) => entry !== nextAdditional[idx]);
     roots = nextRoots;
-    if (primaryChanged || emptinessChanged) {
+    if (primaryChanged || emptinessChanged || additionalChanged) {
       inboxWatcher.dispose();
-      inboxWatcher = createStagingDbWatcher(nextRoots?.primary ?? null, broadcastInboxChanged);
+      inboxWatcher = createStagingDbWatcher(
+        nextRoots !== null ? [nextRoots.primary, ...nextRoots.additional] : null,
+        broadcastInboxChanged,
+        DEFAULT_STAGING_WATCH_DEBOUNCE_MS,
+        watcherStorageOptions,
+      );
+    }
+    if (primaryChanged || emptinessChanged) {
       hostService?.close();
       const nextBackend = openExtensionHostService(nextRoots, context, llm, options, hostHooks);
       hostService = nextBackend.handle;
@@ -1275,6 +1396,21 @@ export function activate(
       reconfigureWorkspaceRoots(resolveWorkspaceRoots());
     }),
   );
+
+  const onDidSaveTextDocument = (
+    vscode.workspace as unknown as {
+      readonly onDidSaveTextDocument?: (listener: () => void) => vscode.Disposable;
+    }
+  ).onDidSaveTextDocument;
+  if (typeof onDidSaveTextDocument === "function") {
+    disposables.push(
+      onDidSaveTextDocument(() => {
+        if (roots?.primary !== undefined) {
+          hostService?.notifySweepActivity?.(roots.primary);
+        }
+      }),
+    );
+  }
 
   for (const disposable of disposables) {
     context.subscriptions.push(disposable);

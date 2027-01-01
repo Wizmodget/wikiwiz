@@ -88,10 +88,11 @@ export function summarizeNodeBody(body: string, maxChars = 180): string {
   if (stripped.length === 0) {
     return "";
   }
-  const firstSentence = /^(.+?[.!?])(?:\s|$)/u.exec(stripped)?.[1] ?? stripped;
+  const firstSentence =
+    /^(.+?(?:[.!?।॥؟](?=\s|$)|[。！？]))/u.exec(stripped)?.[1] ?? stripped;
   const clipped =
     firstSentence.length > maxChars ? firstSentence.slice(0, maxChars).trimEnd() : firstSentence;
-  return /[.!?…]$/u.test(clipped) ? clipped : `${clipped}…`;
+  return /[.!?。！？।॥؟…]$/u.test(clipped) ? clipped : `${clipped}…`;
 }
 
 /**

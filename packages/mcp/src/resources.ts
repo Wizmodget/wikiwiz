@@ -23,6 +23,7 @@ import {
   MCP_HOME_RESOURCE_URI,
   MCP_NODE_RESOURCE_URI_PREFIX,
   MCP_NODE_RESOURCE_URI_TEMPLATE,
+  OPENAI_UI_META_KEY,
 } from "./contracts.js";
 import type {
   McpReadResourceResult,
@@ -34,6 +35,10 @@ import { invalidParams } from "./jsonrpc.js";
 const MCP_UI_WORKSPACE_RESOURCE_META = {
   ui: {
     prefersBorder: false,
+  },
+  [OPENAI_UI_META_KEY]: {
+    availableDisplayModes: ["inline", "fullscreen"],
+    preferredDisplayMode: "fullscreen",
   },
 } as const;
 

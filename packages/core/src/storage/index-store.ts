@@ -55,10 +55,14 @@ import { computeVaultSnapshotDigest } from "../contracts/validation.js";
 import type { VaultSnapshot } from "../contracts/validation.js";
 import { createNodeDigestRecord } from "./digest.js";
 import {
-  augmentCjkForFtsIndex,
+  augmentMultilingualForFtsIndex,
   buildGlossarySynonymMap,
+  containsArabic,
   containsCjk,
+  foldLatinToAscii,
   formatFts5TokenClause,
+  needsMultilingualFtsProjection,
+  normalizeArabicToken,
   resolveFts5QueryTerms,
 } from "./fts-query.js";
 import {
@@ -74,8 +78,11 @@ const FTS_LIMIT_MAX = 100;
 const FTS_LIMIT_DEFAULT = 10;
 /** `index_meta` key tracking the derived `nodes_fts` text projection version (`WOS-213`). */
 const FTS_PROJECTION_VERSION_META_KEY = "fts_projection_version";
-/** Current derived `nodes_fts` projection version (zero-DDL CJK bigram/unigram augmentation). */
-const FTS_PROJECTION_VERSION = "cjk-bigram-v1";
+/**
+ * Current derived `nodes_fts` projection version (zero-DDL CJK bigram/unigram, Arabic
+ * normalization, and Vietnamese/German/French Latin-extended folding).
+ */
+const FTS_PROJECTION_VERSION = "multilingual-v2";
 
 const NODE_COLUMNS = [
   "id",
@@ -386,9 +393,13 @@ function buildSearchMatchPair(
   };
 }
 
-/** Builds a clean prose snippet from canonical `nodes.body_markdown` for CJK documents so
- * synthetic FTS5 unigram/bigram projection tokens never leak into `FtsSearchHit.snippet`. */
-function buildCleanCjkSnippet(bodyMarkdown: string, queryText: string): string | null {
+/**
+ * Builds a clean prose snippet from canonical `nodes.body_markdown` for documents whose
+ * `nodes_fts` row carries synthetic multilingual projection terms (CJK unigrams/bigrams,
+ * normalized Arabic, or folded Vietnamese/German/French tokens) so projected tokens never leak
+ * into `FtsSearchHit.snippet`.
+ */
+function buildCleanCanonicalSnippet(bodyMarkdown: string, queryText: string): string | null {
   const flattened = bodyMarkdown
     .replace(/\r?\n/gu, " ")
     .replace(/\s+/gu, " ")
@@ -407,7 +418,7 @@ function buildCleanCjkSnippet(bodyMarkdown: string, queryText: string): string |
   if (trimmedQuery.length > 0) {
     candidates.push(trimmedQuery.toLowerCase());
   }
-  for (const match of trimmedQuery.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)) {
+  for (const match of trimmedQuery.normalize("NFKC").matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
     const term = match[0].toLowerCase();
     if (term.length > 0 && term !== trimmedQuery.toLowerCase()) {
       candidates.push(term);
@@ -420,6 +431,30 @@ function buildCleanCjkSnippet(bodyMarkdown: string, queryText: string): string |
     if (found >= 0) {
       matchIndex = found;
       break;
+    }
+  }
+
+  // Fallback for Arabic-normalized or unaccented Vietnamese/German/French queries: find the
+  // first canonical word in `flattened` whose normalized/folded form matches a query token.
+  if (matchIndex < 0 && candidates.length > 0) {
+    const foldedTargets = new Set<string>();
+    for (const candidate of candidates) {
+      if (containsArabic(candidate)) {
+        foldedTargets.add(normalizeArabicToken(candidate));
+      } else {
+        foldedTargets.add(foldLatinToAscii(candidate));
+      }
+    }
+    for (const bodyWord of flattened.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+      const word = bodyWord[0];
+      const lowerWord = word.toLowerCase();
+      const key = containsArabic(lowerWord)
+        ? normalizeArabicToken(lowerWord)
+        : foldLatinToAscii(lowerWord);
+      if (foldedTargets.has(key) && bodyWord.index !== undefined) {
+        matchIndex = bodyWord.index;
+        break;
+      }
     }
   }
 
@@ -554,8 +589,8 @@ function executeFtsMatch(
     const inboundBonus = computeInboundHubBonus(inboundCountById.get(nodeId) ?? 0);
     const lexicalScore = rawBm25 * authorityMultiplier * (1 + inboundBonus);
     const canonicalBody = bodyById.get(nodeId) ?? "";
-    const snippet = containsCjk(canonicalBody)
-      ? buildCleanCjkSnippet(canonicalBody, query.queryText)
+    const snippet = needsMultilingualFtsProjection(canonicalBody)
+      ? buildCleanCanonicalSnippet(canonicalBody, query.queryText)
       : asNullableString(row.snippet_text);
     return snippet !== null && snippet.length > 0
       ? { nodeId, lexicalScore, snippet }
@@ -869,11 +904,13 @@ function createIndexStoreWithClose(
 
             insertFts.run(
               node.id,
-              augmentCjkForFtsIndex([node.title, node.navTitle, node.topic].filter(Boolean).join(" ")),
-              augmentCjkForFtsIndex(node.scopes.join(" ")),
+              augmentMultilingualForFtsIndex(
+                [node.title, node.navTitle, node.topic].filter(Boolean).join(" "),
+              ),
+              augmentMultilingualForFtsIndex(node.scopes.join(" ")),
               renderInvariantsText(node.invariants),
-              augmentCjkForFtsIndex(digest.l1Digest),
-              augmentCjkForFtsIndex(node.body),
+              augmentMultilingualForFtsIndex(digest.l1Digest),
+              augmentMultilingualForFtsIndex(node.body),
             );
           }
 

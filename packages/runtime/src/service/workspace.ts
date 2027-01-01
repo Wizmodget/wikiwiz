@@ -94,7 +94,13 @@ import {
 } from "../onboarding.js";
 import { assertNotAborted } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
-import { hasWikiWizManifest, readStorageBindings, resolveCanonicalProjectRoot, resolveVaultLocation } from "../vault.js";
+import {
+  hasWikiWizManifest,
+  readStorageBindings,
+  resolveCanonicalProjectRoot,
+  resolveStorageHomeDir,
+  resolveVaultLocation,
+} from "../vault.js";
 import type { StorageBindingRecord } from "../vault.js";
 import {
   DEFAULT_SILO_ID,
@@ -110,6 +116,7 @@ import {
   readWorkspaceRegistry,
   resolveActiveSiloId,
   resolveManifestBoundaryMode,
+  resolveWikiWizHomeDir,
   upsertRegistryCollection,
   upsertRegistrySilo,
   upsertRegistryWorkspace,
@@ -780,6 +787,7 @@ function appendAdditionalWorkspaceSummaries(
   context: BoundaryContext,
   activeSiloId: string,
   observed: WorkspaceSummary[],
+  includeAllSilos = false,
 ): void {
   const discovered =
     typeof additionalWorkspacePaths === "function"
@@ -841,7 +849,7 @@ function appendAdditionalWorkspaceSummaries(
         boundaryMode: "walled-garden",
       };
       observed.push(summary);
-      if (siloId !== activeSiloId) {
+      if (!includeAllSilos && siloId !== activeSiloId) {
         continue;
       }
       seenPaths.add(seenKey);
@@ -856,7 +864,7 @@ function appendAdditionalWorkspaceSummaries(
         continue;
       }
       observed.push(summary);
-      if (summary.siloId !== activeSiloId) {
+      if (!includeAllSilos && summary.siloId !== activeSiloId) {
         continue;
       }
       seenPaths.add(seenKey);
@@ -881,6 +889,7 @@ export function workspaceStatus(
   const activeScopeMode = resolveScopeMode(params.scopeMode);
   const context = resolveBoundaryContext(options);
   const requestedSiloId = trimmedString(params.siloId);
+  const includeAllSilos = params.includeAllSilos === true && requestedSiloId === undefined;
 
   // `D011` calm brownfield branch: no manifest of its own means "not onboarded yet", not an error.
   // Nothing is prepared here, so a plain folder never grows `.wikiwiz/*.sqlite` sidecars.
@@ -912,6 +921,7 @@ export function workspaceStatus(
       context,
       siloId,
       observed,
+      includeAllSilos,
     );
     assertNotAborted(signal);
     return {
@@ -991,6 +1001,7 @@ export function workspaceStatus(
     context,
     activeSiloId,
     observed,
+    includeAllSilos,
   );
 
   assertNotAborted(signal);
@@ -1018,6 +1029,16 @@ export interface WorkspaceConfigureBoundaryHooks extends WorkspaceStatusOptions 
   readonly refreshRuntime?: (workspacePath: string) => WorkspaceRuntime;
   /** Discovery seed reused for the returned status (the Host's sibling workspaces). */
   readonly additionalWorkspacePaths?: readonly string[] | (() => readonly string[]);
+  /** Optional home directory override used for boundary-target safety validation (tests). */
+  readonly homeDir?: string;
+}
+
+/** Options controlling how {@link assertSafeBoundaryTarget} resolves home & WikiWiz vault roots. */
+export interface AssertSafeBoundaryTargetOptions {
+  /** Override for the user home directory (defaults to `os.homedir()`). */
+  readonly homeDir?: string;
+  /** Override for the WikiWiz home directory (defaults to `$WIKIWIZ_HOME` or `~/.wikiwiz`). */
+  readonly wikiwizHomeDir?: string;
 }
 
 /** Home-relative locations that must never be linked as a boundary (`D012` secret-path guard). */
@@ -1062,6 +1083,87 @@ function isPathAtOrInside(candidate: string, root: string): boolean {
   return isSameWorkspaceRoot(candidate, root) || isPathInside(candidate, root);
 }
 
+function canonicalizeForComparison(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent === resolved) {
+      return resolved;
+    }
+    return path.join(canonicalizeForComparison(parent), path.basename(resolved));
+  }
+}
+
+function isSingleSegmentChild(candidate: string, root: string): boolean {
+  const relative = path.relative(root, candidate);
+  return (
+    relative.length > 0 &&
+    relative !== "." &&
+    relative !== ".." &&
+    !relative.startsWith("..") &&
+    !path.isAbsolute(relative) &&
+    !relative.includes(path.sep) &&
+    !relative.includes("/") &&
+    !relative.includes("\\")
+  );
+}
+
+/**
+ * Returns `true` when `candidate` is a concrete direct single-segment vault directory
+ * strictly inside `vaultsRoot` (e.g. `~/.wikiwiz/vaults/<slug>-<hash>`).
+ *
+ * Rejects `vaultsRoot` itself, nested subpaths, traversal segments (`vaults/../registry.json`),
+ * regular files, dangling symlinks, and symlinks resolving outside `vaultsRoot`.
+ */
+function isDirectManagedVaultDirectory(candidate: string, vaultsRoot: string): boolean {
+  const resolvedCandidate = path.resolve(candidate);
+  const resolvedVaultsRoot = path.resolve(vaultsRoot);
+  try {
+    const lstat = fs.lstatSync(resolvedCandidate);
+    if (lstat.isSymbolicLink()) {
+      try {
+        const realCandidate = fs.realpathSync(resolvedCandidate);
+        const realVaultsRoot = fs.realpathSync(resolvedVaultsRoot);
+        if (!isSingleSegmentChild(realCandidate, realVaultsRoot)) {
+          return false;
+        }
+        return fs.statSync(realCandidate).isDirectory();
+      } catch {
+        // Dangling or unreadable symlink inside `vaults/` must never be permitted.
+        return false;
+      }
+    }
+    if (!lstat.isDirectory()) {
+      return false;
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      return false;
+    }
+  }
+  const canonicalCandidate = canonicalizeForComparison(resolvedCandidate);
+  const canonicalVaultsRoot = canonicalizeForComparison(resolvedVaultsRoot);
+  return isSingleSegmentChild(canonicalCandidate, canonicalVaultsRoot);
+}
+
+function resolveAllowedManagedVaultsRoots(
+  homeDir: string,
+  options: AssertSafeBoundaryTargetOptions,
+): readonly string[] {
+  const wikiwizHomeDir =
+    options.wikiwizHomeDir !== undefined
+      ? path.resolve(options.wikiwizHomeDir)
+      : path.resolve(resolveWikiWizHomeDir());
+  const roots = [
+    path.join(homeDir, ".wikiwiz", "vaults"),
+    path.join(wikiwizHomeDir, "vaults"),
+  ];
+  return [...new Set(roots)];
+}
+
 /**
  * Rejects secret/system locations for `inherits_from` / `peers` (`D012`).
  *
@@ -1070,24 +1172,49 @@ function isPathAtOrInside(candidate: string, root: string): boolean {
  * credential-disclosure surface. `/var` and `$TMPDIR` are deliberately *not* forbidden: they are
  * scratch trees, not credential stores, and forbidding them would make every throwaway fixture,
  * CI checkout, and containerized workspace unlinkable.
+ *
+ * Concrete direct `managed-separate` vault directories under `~/.wikiwiz/vaults/<vault-dir>` or
+ * `$WIKIWIZ_HOME/vaults/<vault-dir>` are explicitly permitted while keeping `~/.wikiwiz` itself,
+ * `~/.wikiwiz/vaults`, config/registry files, traversal escapes, and symlink escapes rejected.
  */
-function assertSafeBoundaryTarget(candidate: string, label: string): void {
+export function assertSafeBoundaryTarget(
+  candidate: string,
+  label: string,
+  options: AssertSafeBoundaryTargetOptions = {},
+): void {
   const resolved = path.resolve(candidate);
+  const canonicalResolved = canonicalizeForComparison(resolved);
   const filesystemRoot = path.parse(resolved).root;
-  if (resolved === filesystemRoot) {
+  if (resolved === filesystemRoot || canonicalResolved === filesystemRoot) {
     throw validationError(`${label} must not point at the filesystem root (${filesystemRoot}).`, {
       [label]: candidate,
     });
   }
-  const homeDir = path.resolve(os.homedir());
-  if (resolved === homeDir) {
+  const homeDir =
+    options.homeDir !== undefined ? path.resolve(options.homeDir) : path.resolve(os.homedir());
+  const canonicalHomeDir = canonicalizeForComparison(homeDir);
+  if (resolved === homeDir || canonicalResolved === canonicalHomeDir) {
     throw validationError(
       `${label} must not point at the user home directory itself; choose a profile or organization folder inside it.`,
       { [label]: candidate },
     );
   }
+  const allowedVaultsRoots = resolveAllowedManagedVaultsRoots(homeDir, options);
   for (const relative of FORBIDDEN_HOME_SUBTREES) {
-    if (isPathAtOrInside(resolved, path.join(homeDir, relative))) {
+    const forbiddenPath = path.join(homeDir, relative);
+    const canonicalForbiddenPath = canonicalizeForComparison(forbiddenPath);
+    if (
+      isPathAtOrInside(resolved, forbiddenPath) ||
+      isPathAtOrInside(canonicalResolved, canonicalForbiddenPath)
+    ) {
+      if (
+        relative === ".wikiwiz" &&
+        allowedVaultsRoots.some((vaultsRoot) =>
+          isDirectManagedVaultDirectory(resolved, vaultsRoot),
+        )
+      ) {
+        continue;
+      }
       throw validationError(`${label} must not point inside a secret/configuration directory.`, {
         [label]: candidate,
         forbidden: `~/${relative}`,
@@ -1095,7 +1222,7 @@ function assertSafeBoundaryTarget(candidate: string, label: string): void {
     }
   }
   for (const subtree of FORBIDDEN_SYSTEM_SUBTREES) {
-    if (isPathAtOrInside(resolved, subtree)) {
+    if (isPathAtOrInside(resolved, subtree) || isPathAtOrInside(canonicalResolved, subtree)) {
       throw validationError(`${label} must not point inside a system directory.`, {
         [label]: candidate,
         forbidden: subtree,
@@ -1226,6 +1353,7 @@ function resolveRequestedBoundaryMode(value: WorkspaceBoundaryMode): WorkspaceBo
 function resolveInheritsFromTarget(
   workspacePath: string,
   value: string | undefined,
+  boundaryOptions?: AssertSafeBoundaryTargetOptions,
 ): string | undefined {
   const raw = trimmedString(value);
   if (raw === undefined) {
@@ -1238,7 +1366,7 @@ function resolveInheritsFromTarget(
       { workspacePath, inheritsFrom: raw },
     );
   }
-  assertSafeBoundaryTarget(resolved, "inheritsFrom");
+  assertSafeBoundaryTarget(resolved, "inheritsFrom", boundaryOptions);
   if (fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()) {
     throw validationError("workspace.configureBoundary `inheritsFrom` must be a directory.", {
       inheritsFrom: resolved,
@@ -1251,6 +1379,7 @@ function resolveInheritsFromTarget(
 function resolvePeerTargets(
   workspacePath: string,
   values: readonly string[] | undefined,
+  boundaryOptions?: AssertSafeBoundaryTargetOptions,
 ): readonly string[] {
   if (values === undefined) {
     return [];
@@ -1274,7 +1403,7 @@ function resolvePeerTargets(
         { workspacePath, peerPath: raw },
       );
     }
-    assertSafeBoundaryTarget(target, "peerPaths");
+    assertSafeBoundaryTarget(target, "peerPaths", boundaryOptions);
     if (fs.existsSync(target) && !fs.statSync(target).isDirectory()) {
       throw validationError("workspace.configureBoundary `peerPaths` entries must be directories.", {
         peerPath: target,
@@ -1340,8 +1469,18 @@ export function workspaceConfigureBoundary(
   const currentManifest = prepared.snapshot.manifest;
 
   // ---- path validation -------------------------------------------------------------------
-  const inheritsTarget = resolveInheritsFromTarget(workspacePath, params.inheritsFrom);
-  const peerTargets = resolvePeerTargets(workspacePath, params.peerPaths);
+  const boundaryOptions: AssertSafeBoundaryTargetOptions = {
+    ...(hooks.homeDir !== undefined ? { homeDir: hooks.homeDir } : {}),
+    ...(hooks.registryPath !== undefined
+      ? { wikiwizHomeDir: resolveStorageHomeDir({ registryPath: hooks.registryPath }) }
+      : {}),
+  };
+  const inheritsTarget = resolveInheritsFromTarget(
+    workspacePath,
+    params.inheritsFrom,
+    boundaryOptions,
+  );
+  const peerTargets = resolvePeerTargets(workspacePath, params.peerPaths, boundaryOptions);
   if (boundaryMode === "inherits" && inheritsTarget === undefined) {
     throw validationError(
       'workspace.configureBoundary requires `inheritsFrom` when `boundaryMode` is "inherits".',
@@ -1846,6 +1985,13 @@ export function workspaceSetConnectionEdge(
       params.peerReadsActive !== existingRef.peerReadsActive ||
       (!params.activeReadsPeer && !params.peerReadsActive));
 
+  const boundaryOptions: AssertSafeBoundaryTargetOptions = {
+    ...(hooks.homeDir !== undefined ? { homeDir: hooks.homeDir } : {}),
+    ...(hooks.registryPath !== undefined
+      ? { wikiwizHomeDir: resolveStorageHomeDir({ registryPath: hooks.registryPath }) }
+      : {}),
+  };
+
   if (!peerHasManifest && !isReducingExistingEdge) {
     if (peerPath === undefined) {
       throw notFound(`Target workspace "${targetWorkspaceId}" could not be located.`, {
@@ -1858,7 +2004,7 @@ export function workspaceSetConnectionEdge(
         targetWorkspacePath: peerPath,
       });
     }
-    assertSafeBoundaryTarget(peerPath, "targetWorkspacePath");
+    assertSafeBoundaryTarget(peerPath, "targetWorkspacePath", boundaryOptions);
     if (
       isSameWorkspaceRoot(activePath, peerPath) ||
       targetWorkspaceId === activeManifest.workspace.id
@@ -1873,7 +2019,7 @@ export function workspaceSetConnectionEdge(
 
   let peerEntry: { readonly path: string; readonly manifest: WorkspaceManifest } | null = null;
   if (peerHasManifest && peerPath !== undefined) {
-    assertSafeBoundaryTarget(peerPath, "targetWorkspacePath");
+    assertSafeBoundaryTarget(peerPath, "targetWorkspacePath", boundaryOptions);
     if (
       isSameWorkspaceRoot(activePath, peerPath) ||
       targetWorkspaceId === activeManifest.workspace.id
@@ -1956,7 +2102,7 @@ export function workspaceSetConnectionEdge(
 
   const status = workspaceStatus(
     refreshed,
-    { workspacePath: activePath },
+    { workspacePath: activePath, includeAllSilos: true },
     signal,
     hooks.additionalWorkspacePaths,
     {

@@ -23,10 +23,12 @@ import {
   UPDATE_CHECK_TTL_MS,
   WikiWizHostError,
   applySelfUpdate,
+  buildExecEnvWithNodePath,
   checkForUpdates,
   compareSemver,
   createWikiWizHostService,
   detectInstallProvenance,
+  detectInstalledHarnessTargets,
   detectUpdateCheckOptOutEnvVar,
   getUpdateCheckSettings,
   isNewerVersion,
@@ -712,5 +714,255 @@ test("app.checkUpdate and app.updateSettings RPC handlers round-trip and validat
         {},
       ),
     (error: unknown) => error instanceof WikiWizHostError && error.code === "VALIDATION_ERROR",
+  );
+});
+
+test("nvm global install under ~/.nvm/.git and stripped GUI PATH enables 1-click self-update and harness refresh", async (t) => {
+  const homeDir = makeTempHome(t);
+  const nvmNodeBin = "/Users/dev/.nvm/versions/node/v24.22.3/bin/node";
+  const nvmNpmBin = "/Users/dev/.nvm/versions/node/v24.22.3/bin/npm";
+  const nvmEntry =
+    "/Users/dev/.nvm/versions/node/v24.22.3/lib/node_modules/wikiwiz/dist/index.js";
+  const strippedGuiEnv: NodeJS.ProcessEnv = {
+    HOME: "/Users/dev",
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  };
+  const existingPaths = new Set<string>([
+    "/Users/dev/.nvm/.git",
+    nvmNpmBin,
+    nvmEntry,
+    "/Users/dev/.gemini/config/plugins/wikiwiz/mcp_config.json",
+    "/Users/dev/.claude/skills/wikiwiz/SKILL.md",
+    "/Users/dev/.cursor/skills/wikiwiz/SKILL.md",
+  ]);
+  const fakeFiles: Readonly<Record<string, string>> = {
+    "/Users/dev/.gemini/config/plugins/wikiwiz/mcp_config.json": JSON.stringify({
+      mcpServers: { wikiwiz: { command: nvmNodeBin, args: [nvmEntry, "mcp", "--ui-apps"] } },
+    }),
+    "/Users/dev/.claude.json": JSON.stringify({
+      mcpServers: { wikiwiz: { command: nvmNodeBin, args: [nvmEntry, "mcp"] } },
+    }),
+    // Cursor explicitly points to a local source checkout -> must NOT be overwritten by global update.
+    "/Users/dev/.cursor/mcp.json": JSON.stringify({
+      mcpServers: {
+        wikiwiz: {
+          command: nvmNodeBin,
+          args: ["/Users/dev/WikiWiz/packages/cli/dist/index.js", "mcp"],
+        },
+      },
+    }),
+  };
+
+  // 1. Global npm install under ~/.nvm (where ~/.nvm/.git exists!) with minimal GUI PATH is writable npm-global.
+  const nvmProvenance = detectInstallProvenance({
+    hostChannel: "antigravity",
+    entryPath: nvmEntry,
+    execPath: nvmNodeBin,
+    env: strippedGuiEnv,
+    realpathSync: (p) => p,
+    existsSync: (p) => existingPaths.has(p),
+    accessSync: () => undefined,
+  });
+  assert.deepEqual(nvmProvenance, {
+    installProvenance: "npm-global",
+    canSelfUpdate: true,
+    selfUpdateUnsupportedReason: null,
+    manualUpgradeCommand: "npm install -g wikiwiz",
+  });
+
+  // 2. Custom npm prefix (~/.npm-global) with stripped GUI PATH still finds npm sibling to execPath.
+  const customPrefixEntry = "/Users/dev/.npm-global/lib/node_modules/wikiwiz/dist/index.js";
+  const customPrefixProvenance = detectInstallProvenance({
+    hostChannel: "antigravity",
+    entryPath: customPrefixEntry,
+    execPath: nvmNodeBin,
+    env: strippedGuiEnv,
+    realpathSync: (p) => p,
+    existsSync: (p) => p === nvmNpmBin,
+    accessSync: () => undefined,
+  });
+  assert.equal(customPrefixProvenance.installProvenance, "npm-global");
+  assert.equal(customPrefixProvenance.canSelfUpdate, true);
+
+  // 3. Symlinked `npm link` checkout inside nvm still resolves outside node_modules and stays source-checkout.
+  const npmLinkProvenance = detectInstallProvenance({
+    hostChannel: "antigravity",
+    entryPath: nvmEntry,
+    execPath: nvmNodeBin,
+    env: strippedGuiEnv,
+    realpathSync: () => "/Users/dev/WikiWiz/packages/cli/dist/index.js",
+    existsSync: (p) => p === "/Users/dev/WikiWiz/.git" || p === nvmNpmBin,
+    accessSync: () => undefined,
+  });
+  assert.deepEqual(npmLinkProvenance, {
+    installProvenance: "source-checkout",
+    canSelfUpdate: false,
+    selfUpdateUnsupportedReason: "Installed from local source.",
+    manualUpgradeCommand: null,
+  });
+
+  // 4. A literal `.git` directly inside node_modules/wikiwiz/.git still counts as source-checkout.
+  const directGitPkg = detectInstallProvenance({
+    hostChannel: "antigravity",
+    entryPath: nvmEntry,
+    execPath: nvmNodeBin,
+    env: strippedGuiEnv,
+    realpathSync: (p) => p,
+    existsSync: (p) =>
+      p === "/Users/dev/.nvm/versions/node/v24.22.3/lib/node_modules/wikiwiz/.git" ||
+      p === nvmNpmBin,
+    accessSync: () => undefined,
+  });
+  assert.equal(directGitPkg.installProvenance, "source-checkout");
+  assert.equal(directGitPkg.canSelfUpdate, false);
+
+  // 5. detectInstalledHarnessTargets finds antigravity + claude-code, skips local-source cursor, and respects isolated env.
+  assert.deepEqual(
+    detectInstalledHarnessTargets({
+      env: strippedGuiEnv,
+      existsSync: (p) => existingPaths.has(p),
+      readFileSync: (p) => {
+        const content = fakeFiles[p];
+        if (content === undefined) {
+          throw new Error("ENOENT");
+        }
+        return content;
+      },
+    }),
+    ["antigravity", "claude-code"],
+  );
+  assert.deepEqual(
+    detectInstalledHarnessTargets({
+      env: {},
+      existsSync: () => true,
+    }),
+    [],
+  );
+
+  // 6. applySelfUpdate prepends node/npm bin to PATH and refreshes installed harnesses using updated CLI.
+  const calls: Array<{
+    readonly file: string;
+    readonly args: readonly string[];
+    readonly pathEnv: string | undefined;
+    readonly wikiwizHome: string | undefined;
+  }> = [];
+  const applied = await applySelfUpdate({
+    homeDir,
+    env: strippedGuiEnv,
+    hostChannel: "antigravity",
+    currentVersion: "1.1.0",
+    targetVersion: "1.1.1",
+    entryPath: nvmEntry,
+    execPath: nvmNodeBin,
+    realpathSync: (p) => p,
+    existsSync: (p) => existingPaths.has(p),
+    readFileSync: (p) => {
+      const content = fakeFiles[p];
+      if (content === undefined) {
+        throw new Error("ENOENT");
+      }
+      return content;
+    },
+    accessSync: () => undefined,
+    execFileImpl: async (file, args, opts) => {
+      calls.push({
+        file,
+        args,
+        pathEnv: opts.env?.["PATH"],
+        wikiwizHome: opts.env?.["WIKIWIZ_HOME"],
+      });
+      return { stdout: "{}", stderr: "" };
+    },
+  });
+  assert.equal(applied.applied, true);
+  assert.equal(applied.installProvenance, "npm-global");
+  assert.deepEqual(applied.refreshedHarnesses, ["antigravity", "claude-code"]);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0]?.file, nvmNpmBin);
+  assert.deepEqual(calls[0]?.args, ["install", "-g", "wikiwiz@latest", "--no-audit", "--no-fund"]);
+  assert.equal(
+    calls[0]?.pathEnv?.startsWith(`/Users/dev/.nvm/versions/node/v24.22.3/bin${path.delimiter}`),
+    true,
+    "execEnv PATH must prepend nvm bin dir so #!/usr/bin/env node works under GUI PATH",
+  );
+  assert.equal(calls[1]?.file, nvmNodeBin);
+  assert.deepEqual(calls[1]?.args, [nvmEntry, "install", "antigravity", "--json"]);
+  assert.equal(calls[1]?.wikiwizHome, path.resolve(homeDir));
+  assert.equal(calls[2]?.file, nvmNodeBin);
+  assert.deepEqual(calls[2]?.args, [nvmEntry, "install", "claude-code", "--json"]);
+
+  // 7. buildExecEnvWithNodePath deduplicates PATH entries cleanly.
+  const builtEnv = buildExecEnvWithNodePath(
+    { PATH: `/Users/dev/.nvm/versions/node/v24.22.3/bin${path.delimiter}/usr/bin` },
+    nvmNpmBin,
+    nvmNodeBin,
+  );
+  assert.equal(
+    builtEnv["PATH"],
+    `/Users/dev/.nvm/versions/node/v24.22.3/bin${path.delimiter}/usr/bin`,
+  );
+
+  // 8. checkForUpdates propagates pnpm global manualUpgradeCommand onto upgradeCommand.
+  const pnpmCheck = await checkForUpdates({
+    homeDir: makeTempHome(t),
+    env: {},
+    hostChannel: "antigravity",
+    currentVersion: "1.1.0",
+    entryPath: "/Users/dev/Library/pnpm/global/5/node_modules/wikiwiz/dist/index.js",
+    realpathSync: (p) => p,
+    existsSync: () => false,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ version: "1.1.1" }),
+    }),
+  });
+  assert.equal(pnpmCheck.installProvenance, "npm-global");
+  assert.equal(pnpmCheck.canSelfUpdate, false);
+  assert.equal(pnpmCheck.manualUpgradeCommand, "pnpm add -g wikiwiz");
+  assert.equal(pnpmCheck.upgradeCommand, "pnpm add -g wikiwiz");
+
+  // 9. detectInstalledHarnessTargets detects claude-desktop when mcpServers.WikiWiz (or legacy
+  //    mcpServers.wikiwiz) exists, and skips local source checkouts or configs without WikiWiz.
+  const cdConfigPath = "/Users/dev/Library/Application Support/Claude/claude_desktop_config.json";
+  for (const serverKey of ["WikiWiz", "wikiwiz"] as const) {
+    assert.deepEqual(
+      detectInstalledHarnessTargets({
+        platform: "darwin",
+        env: strippedGuiEnv,
+        existsSync: (p) => p === cdConfigPath,
+        readFileSync: (p) => {
+          if (p !== cdConfigPath) throw new Error("ENOENT");
+          return JSON.stringify({
+            preferences: { chromeExtensionEnabled: true },
+            mcpServers: { [serverKey]: { command: nvmNodeBin, args: [nvmEntry, "mcp", "--ui-apps"] } },
+          });
+        },
+      }),
+      ["claude-desktop"],
+    );
+  }
+  assert.deepEqual(
+    detectInstalledHarnessTargets({
+      platform: "darwin",
+      env: strippedGuiEnv,
+      existsSync: (p) => p === cdConfigPath,
+      readFileSync: () => JSON.stringify({ preferences: { chromeExtensionEnabled: true } }),
+    }),
+    [],
+  );
+  assert.deepEqual(
+    detectInstalledHarnessTargets({
+      platform: "darwin",
+      env: strippedGuiEnv,
+      existsSync: (p) => p === cdConfigPath,
+      readFileSync: () =>
+        JSON.stringify({
+          mcpServers: {
+            wikiwiz: { command: nvmNodeBin, args: ["/Users/dev/WikiWiz/packages/cli/dist/index.js", "mcp"] },
+          },
+        }),
+    }),
+    [],
   );
 });

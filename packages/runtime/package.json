@@ -1,6 +1,6 @@
 {
   "name": "@wikiwiz/runtime",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -8,7 +8,7 @@
     "url": "https://github.com/Wizmodget/wikiwiz.git",
     "directory": "packages/runtime"
   },
-  "description": "Host-neutral WikiWiz workspace runtime, RPC service, 7 pull-first tools, cross-harness PreToolUse guardrail evaluator, and LLM adapter contracts (D013)",
+  "description": "Host-neutral WikiWiz workspace runtime, RPC service, 6 pull-first tools, cross-harness PreToolUse guardrail evaluator, and LLM adapter contracts (D013)",
   "type": "module",
   "engines": {
     "node": ">=22.16.0"

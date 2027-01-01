@@ -31,7 +31,7 @@ async function readCliVersion(): Promise<string> {
   } catch {
     // Fall back to the release version if package.json is unavailable.
   }
-  return "1.1.1";
+  return "1.2.0";
 }
 
 export const USAGE = `WikiWiz by Wizmodget
@@ -43,6 +43,7 @@ Commands:
   verify    Verify the canonical knowledge graph (exit 0 valid / 1 errors / 2 bad args)
   index     Rebuild the disposable .wikiwiz/index.sqlite derived index
   compile   Compile a deterministic scope-bound ContextPack
+  sweep     Run the full Sweeper (transcripts, commits, corpus audits, Home drift, D023 AI)
   harvest   Run the Speed 1 daily receipt/session harvester (stages Context Diffs)
   garden    Run the Speed 2 weekly epistemic gardener (drift, formalization, meta-learning)
   mcp       Serve WikiWiz tools and MCP Apps UI over MCP JSON-RPC 2.0 on stdin/stdout
@@ -50,8 +51,8 @@ Commands:
   distill   Run out-of-band Engine 2 distillation over harness transcripts (SessionEnd / manual)
   sync      Commit only uncommitted wiki/ changes with an isolated Git index
   doctor    Inspect installed hooks, MCP wiring, skill parity, and the 7-pillar capture matrix
-  install   Install a harness integration (full: antigravity, vscode; headless: claude-code, codex, cursor, grok-build, kiro; deprecated: windsurf, cline)
-  update    Check for a newer WikiWiz release (zero-identifier, 24h local cache)
+  install   Install a harness integration (full: antigravity, codex, vscode; headless: claude-code, claude-desktop, cursor, grok-build, kiro; deprecated: windsurf, cline)
+  update    Check for or apply a newer WikiWiz release (zero-identifier, 4h local cache; --apply updates in place)
   workspace Manage registered workspaces in ~/.wikiwiz/registry.json (subcommands: add, list, rename, remove)
 
 Run "wikiwiz <command> --help" for command-specific options.
@@ -85,6 +86,10 @@ async function dispatch(argv: readonly string[], io: CliStreams): Promise<number
     case "compile": {
       const { runCompileCommand } = await import("./commands/compile.js");
       return runCompileCommand(rest, io);
+    }
+    case "sweep": {
+      const { runSweepCommand } = await import("./commands/sweep.js");
+      return runSweepCommand(rest, io);
     }
     case "harvest": {
       const { runHarvestCommand } = await import("./commands/harvest.js");

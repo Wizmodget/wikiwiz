@@ -1340,7 +1340,7 @@ test("WOS-213: CJK FTS5 search, multi-word glossary expansion, and v1.1.0 index 
   try {
     const initial = store.rebuildFromSnapshot(snapshot);
     assert.equal(initial.skippedUnchanged, false);
-    assert.equal(readIndexMeta(store).get("fts_projection_version"), "cjk-bigram-v1");
+    assert.equal(readIndexMeta(store).get("fts_projection_version"), "multilingual-v2");
 
     // Canonical `nodes` table content stays untouched.
     assert.equal(store.getNode("spec-db-pool-cjk")?.body, cjkBody);
@@ -1387,8 +1387,87 @@ test("WOS-213: CJK FTS5 search, multi-word glossary expansion, and v1.1.0 index 
     assert.equal(refreshed.skippedUnchanged, false);
     assert.equal(refreshed.reusedDigests, snapshot.nodes.length);
     assert.equal(refreshed.computedDigests, 0);
-    assert.equal(readIndexMeta(store).get("fts_projection_version"), "cjk-bigram-v1");
+    assert.equal(readIndexMeta(store).get("fts_projection_version"), "multilingual-v2");
     assert.deepEqual(searchIds(store, { queryText: "超时策略" }), ["spec-db-pool-cjk"]);
+
+    // Simulate a pre-existing v1.1.1 (`cjk-bigram-v1`) index sidecar upgrading to `multilingual-v2`.
+    store.database
+      .prepare("UPDATE index_meta SET value = 'cjk-bigram-v1' WHERE key = 'fts_projection_version'")
+      .run();
+    const upgraded = store.rebuildFromSnapshot(snapshot);
+    assert.equal(upgraded.skippedUnchanged, false);
+    assert.equal(upgraded.reusedDigests, snapshot.nodes.length);
+    assert.equal(upgraded.computedDigests, 0);
+    assert.equal(readIndexMeta(store).get("fts_projection_version"), "multilingual-v2");
+  } finally {
+    store.close();
+  }
+});
+
+test("Multilingual IndexStore: Arabic/Vietnamese/German/Hindi snippets stay clean and never leak projected tokens", () => {
+  const base = fixtureNode("D116-ad-block-sizing");
+  const makeNode = (id: string, title: string, body: string): WikiNode => {
+    const rawMarkdown = `---\nid: ${id}\ntype: spec\nstatus: active-truth\n---\n\n${body}`;
+    return {
+      ...base,
+      id,
+      title,
+      type: "spec",
+      status: "active-truth",
+      scopes: ["domain:i18n"],
+      invariants: {},
+      links: {},
+      wikilinks: [],
+      body,
+      rawMarkdown,
+      provenance: {
+        ...base.provenance,
+        relativePath: `wiki/specs/${id}.md`,
+        contentSha256: sha256Hex(rawMarkdown),
+      },
+    };
+  };
+
+  const arBody = "تحدد هذه الوثيقة الإعدادات الأولية لمُجَمَّع اتصالات قاعدة البيانات المحلية.";
+  const viBody = "Tài liệu này định nghĩa nhóm kết nối cơ sở dữ liệu bằng tiếng Việt cho kho cục bộ.";
+  const deBody = "Diese Übersicht beschreibt die maximale Größe für den lokalen Verbindungspool.";
+  const hiBody = "यह दस्तावेज़ डेटाबेस कनेक्शन पूल और कैश कॉन्फ़िगरेशन का वर्णन करता है।";
+
+  const snapshot: VaultSnapshot = {
+    ...CUT1_FIXTURE_SNAPSHOT,
+    nodes: [
+      ...CUT1_FIXTURE_SNAPSHOT.nodes,
+      makeNode("spec-ar-pool", "الإعدادات الأولية", arBody),
+      makeNode("spec-vi-pool", "Cơ sở dữ liệu", viBody),
+      makeNode("spec-de-pool", "Pool-Übersicht", deBody),
+      makeNode("spec-hi-pool", "हिंदी डेटाबेस पूल", hiBody),
+    ],
+  };
+
+  const store = openIndexStoreInMemory();
+  try {
+    store.rebuildFromSnapshot(snapshot);
+
+    const arHits = store.searchFts({ queryText: "الاعدادات الاوليه" });
+    const arHit = arHits.find((hit) => hit.nodeId === "spec-ar-pool");
+    assert.ok(arHit?.snippet !== undefined);
+    assert.ok(arHit.snippet.includes("الإعدادات الأولية"));
+    assert.equal(arHit.snippet.includes("الاعدادات"), false, "projected normalized Arabic must not leak into snippet");
+
+    const viHits = store.searchFts({ queryText: "dinh nghia du lieu" });
+    const viHit = viHits.find((hit) => hit.nodeId === "spec-vi-pool");
+    assert.ok(viHit?.snippet !== undefined);
+    assert.ok(viHit.snippet.includes("định nghĩa"));
+    assert.equal(viHit.snippet.includes("dinh nghia"), false, "projected ASCII Vietnamese must not leak into snippet");
+
+    const deHits = store.searchFts({ queryText: "Groesse Uebersicht" });
+    const deHit = deHits.find((hit) => hit.nodeId === "spec-de-pool");
+    assert.ok(deHit?.snippet !== undefined);
+    assert.ok(deHit.snippet.includes("Übersicht"));
+    assert.equal(deHit.snippet.includes("Uebersicht"), false, "projected German digraph must not leak into snippet");
+
+    const hiHits = store.searchFts({ queryText: "डेटाबेस कनेक्शन कॉन्फ़िगरेशन" });
+    assert.ok(hiHits.some((hit) => hit.nodeId === "spec-hi-pool"));
   } finally {
     store.close();
   }

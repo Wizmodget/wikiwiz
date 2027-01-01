@@ -1,24 +1,26 @@
 /**
  * MCP prompts (`D007`, `D013`).
  *
- * Two prompts, both zero-argument so a client can select them by name with no model-authored
- * parameters:
+ * All prompts are zero-argument so a client or user can pick them directly from the host's prompt
+ * menu (such as Claude Desktop's `+ → Plugins`) with no model-authored parameters:
  *
+ * - `open-wikiwiz` / `review-inbox` (advertised when SEP-1865 MCP Apps UI is negotiated) — one-click
+ *   plain-English UI launchers instructing the model to invoke `wikiwiz_open`.
  * - `wikiwiz-tripwire` — the **live** `<= 250`-token Turn-1 Tripwire Map for the workspace the
  *   server was started in. Re-resolved on every `prompts/get` (never cached across calls), so a
  *   client that pulls it mid-session sees landmines added since the handshake.
  * - `wikiwiz-protocol` — the pull-first workflow: search → read → verify → capture → propose.
  *
- * Both return a single `user`-role message, which is what every MCP client renders into the
+ * Every prompt returns a single `user`-role message, which is what every MCP client renders into the
  * conversation; a prompt that silently returned `assistant` content would be dropped by most hosts.
  */
 
-import { MCP_CANONICAL_PROMPT_NAMES } from "./contracts.js";
+import { MCP_ALL_PROMPT_NAMES } from "./contracts.js";
 import type {
-  McpCanonicalPromptName,
   McpGetPromptResult,
   McpPromptDescriptor,
   McpPromptMessage,
+  McpPromptName,
 } from "./contracts.js";
 import { invalidParams } from "./jsonrpc.js";
 import { WIKIWIZ_PROTOCOL_INSTRUCTIONS } from "./tripwire.js";
@@ -27,16 +29,42 @@ import type { McpTripwireMap } from "./tripwire.js";
 /** Supplies the live tripwire map, or `null` when the server is not inside a WikiWiz vault. */
 export type McpTripwireProvider = () => McpTripwireMap | null;
 
+export interface ListMcpPromptsOptions {
+  /** Include SEP-1865 UI launcher prompts (`open-wikiwiz`, `review-inbox`) ahead of protocol prompts. */
+  readonly includeUiApps?: boolean;
+}
+
 /** The `prompts/list` payload, in locked name order. */
-export function listMcpPrompts(): readonly McpPromptDescriptor[] {
+export function listMcpPrompts(options: ListMcpPromptsOptions = {}): readonly McpPromptDescriptor[] {
+  const uiPrompts: readonly McpPromptDescriptor[] =
+    options.includeUiApps === true
+      ? [
+          {
+            name: "open-wikiwiz",
+            title: "Open WikiWiz",
+            description:
+              "Open your project's interactive WikiWiz workspace (Home, docs, Inbox, and System flow).",
+          },
+          {
+            name: "review-inbox",
+            title: "Review WikiWiz Inbox",
+            description:
+              "Open the WikiWiz Ratification Inbox to review and approve pending Context Diff drafts.",
+          },
+        ]
+      : [];
+
   return [
+    ...uiPrompts,
     {
       name: "wikiwiz-tripwire",
+      title: "WikiWiz Tripwire Map",
       description:
         "Live Turn-1 WikiWiz Tripwire Map for this workspace (<= 250 tokens): zero preloaded docs, the three pull-first moves, governing guardrail IDs, and guarded areas.",
     },
     {
       name: "wikiwiz-protocol",
+      title: "WikiWiz Pull-First Protocol",
       description:
         "The WikiWiz pull-first workflow: search, read at L0/L1, verify guardrails before editing, capture live steering, and stage proposals for human ratification.",
     },
@@ -62,14 +90,34 @@ export function getMcpPrompt(
   if (promptName.length === 0) {
     throw invalidParams(`"prompts/get" requires a non-empty "name"`);
   }
-  if (!(MCP_CANONICAL_PROMPT_NAMES as readonly string[]).includes(promptName)) {
+  if (!(MCP_ALL_PROMPT_NAMES as readonly string[]).includes(promptName)) {
     throw invalidParams(
       `unknown prompt "${promptName}"`,
-      { name: promptName, available: [...MCP_CANONICAL_PROMPT_NAMES] },
+      { name: promptName, available: [...MCP_ALL_PROMPT_NAMES] },
     );
   }
 
-  const canonical = promptName as McpCanonicalPromptName;
+  const canonical = promptName as McpPromptName;
+  if (canonical === "open-wikiwiz") {
+    return {
+      description: "Open the interactive WikiWiz workspace.",
+      messages: [
+        userMessage(
+          'Open the WikiWiz workspace now by calling `wikiwiz_open` with `{ "target": "home" }`. Keep any text reply brief.',
+        ),
+      ],
+    };
+  }
+  if (canonical === "review-inbox") {
+    return {
+      description: "Open the WikiWiz Ratification Inbox to review pending drafts.",
+      messages: [
+        userMessage(
+          'Open the WikiWiz Ratification Inbox now by calling `wikiwiz_open` with `{ "target": "inbox" }`. Keep any text reply brief.',
+        ),
+      ],
+    };
+  }
   if (canonical === "wikiwiz-protocol") {
     return {
       description: "The WikiWiz pull-first protocol for this workspace.",

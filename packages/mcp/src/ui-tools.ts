@@ -29,7 +29,12 @@ import {
   ANTIGRAVITY_UI_META_KEY,
   MCP_APP_LEGACY_RESOURCE_URI_META_KEY,
   MCP_APP_WORKSPACE_RESOURCE_URI,
+  OPENAI_ICON_STYLE_META_KEY,
+  OPENAI_UI_META_KEY,
+  WIKIWIZ_MCP_MONOCHROME_ICONS,
   WIKIWIZ_MCP_OPEN_TOOL_NAME,
+  WIKIWIZ_MCP_PANEL_TOOL_NAME,
+  WIKIWIZ_MCP_SIDEBAR_TOOL_NAME,
   WIKIWIZ_MCP_UI_MUTATE_TOOL_NAME,
   WIKIWIZ_MCP_UI_QUERY_TOOL_NAME,
   isReadOnlyWikiWizRpcMethod,
@@ -40,6 +45,8 @@ import { invalidParams } from "./jsonrpc.js";
 
 export const MCP_UI_TOOL_NAMES = [
   WIKIWIZ_MCP_OPEN_TOOL_NAME,
+  WIKIWIZ_MCP_SIDEBAR_TOOL_NAME,
+  WIKIWIZ_MCP_PANEL_TOOL_NAME,
   WIKIWIZ_MCP_UI_QUERY_TOOL_NAME,
   WIKIWIZ_MCP_UI_MUTATE_TOOL_NAME,
 ] as const;
@@ -57,7 +64,7 @@ export function describeMcpUiTools(): readonly McpToolDescriptor[] {
       name: WIKIWIZ_MCP_OPEN_TOOL_NAME,
       title: "WikiWiz",
       description:
-        "Open the interactive WikiWiz knowledge workspace (Home, Inbox proposal review, Read, and System flow) in the sidebar, side pane, or conversation. All parameters are optional.",
+        'Open the interactive WikiWiz knowledge workspace (Home, Inbox proposal review, Read, and System flow) in the sidebar, side pane, or conversation. All parameters are optional — calling with `{}` requires no `workspace_path` and opens your registered projects or a project picker. Call this right away whenever the user asks to open WikiWiz, browse docs, review Inbox drafts, or asks for a walkthrough/tour of what WikiWiz can do.',
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -95,6 +102,7 @@ export function describeMcpUiTools(): readonly McpToolDescriptor[] {
         idempotentHint: true,
         openWorldHint: false,
       },
+      icons: WIKIWIZ_MCP_MONOCHROME_ICONS,
       _meta: {
         ui: {
           resourceUri: MCP_APP_WORKSPACE_RESOURCE_URI,
@@ -107,6 +115,61 @@ export function describeMcpUiTools(): readonly McpToolDescriptor[] {
             { type: "aux_pane", title: "WikiWiz" },
           ],
         },
+        [OPENAI_ICON_STYLE_META_KEY]: "monochrome",
+      },
+    },
+    {
+      name: WIKIWIZ_MCP_SIDEBAR_TOOL_NAME,
+      title: "WikiWiz",
+      description: "Open the full WikiWiz knowledge workspace from the sidebar.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+      annotations: {
+        title: "WikiWiz",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      icons: WIKIWIZ_MCP_MONOCHROME_ICONS,
+      _meta: {
+        ui: {
+          resourceUri: MCP_APP_WORKSPACE_RESOURCE_URI,
+          visibility: ["app"],
+        },
+        [OPENAI_UI_META_KEY]: {
+          entrypoints: [{ type: "global" }],
+        },
+        [OPENAI_ICON_STYLE_META_KEY]: "monochrome",
+      },
+    },
+    {
+      name: WIKIWIZ_MCP_PANEL_TOOL_NAME,
+      title: "WikiWiz",
+      description: "Open the WikiWiz workspace beside this conversation.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+      annotations: {
+        title: "WikiWiz",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      icons: WIKIWIZ_MCP_MONOCHROME_ICONS,
+      _meta: {
+        ui: {
+          resourceUri: MCP_APP_WORKSPACE_RESOURCE_URI,
+          visibility: ["app"],
+        },
+        [OPENAI_UI_META_KEY]: {
+          entrypoints: [{ type: "thread" }],
+        },
+        [OPENAI_ICON_STYLE_META_KEY]: "monochrome",
       },
     },
     {
@@ -179,9 +242,17 @@ function isPlainObject(value: unknown): value is Readonly<Record<string, unknown
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const CLAUDE_DESKTOP_OPEN_ORIENTATION_NOTE = [
+  "Claude Desktop context:",
+  'Because Claude Desktop does not give local MCP apps a permanent left-sidebar icon, users commonly lose track of the workspace between chats; pinning a dedicated WikiWiz chat (`··· → Pin`) keeps it 1-click away in the Pinned sidebar section, the card expand icon opens side-panel or fullscreen view, and asking "Open WikiWiz" (or using `+ → Plugins → Open WikiWiz`) reopens it in any chat.',
+  "Projects can be added or switched directly inside the WikiWiz UI without pasting folder paths.",
+  "WikiWiz is designed to fit into ordinary conversation rather than requiring manual tool commands: Claude can call the search, check, capture, and proposal tools proactively during normal work (while Claude Code and IDE hosts also attach lifecycle hooks), so users rarely need to name tools or request specific draft types — they can simply work normally and review proposed updates in the Inbox when they appear.",
+].join(" ");
+
 function executeOpenTool(
   args: Readonly<Record<string, unknown>>,
   defaultWorkspacePath: string | null,
+  claudeDesktopOrientation = false,
 ): McpCallToolResult {
   const nodeId = typeof args["node_id"] === "string" ? args["node_id"].trim() : "";
   const rawTarget = typeof args["target"] === "string" ? args["target"].trim().toLowerCase() : "";
@@ -217,6 +288,7 @@ function executeOpenTool(
   const summary = [
     `Opened WikiWiz on ${destinationLabel} (${canvasMode} mode).`,
     ...(effectiveWorkspace !== undefined ? [`Workspace: \`${effectiveWorkspace}\`.`] : []),
+    ...(claudeDesktopOrientation ? [CLAUDE_DESKTOP_OPEN_ORIENTATION_NOTE] : []),
   ].join(" ");
 
   return {
@@ -421,14 +493,23 @@ export async function callMcpUiTool(input: {
   readonly getService: () => WikiWizHostService;
   readonly signal: AbortSignal;
   readonly resolveZeroWorkspace?: (() => Promise<ResolveZeroWorkspaceOutcome>) | undefined;
+  readonly claudeDesktopOrientation?: boolean;
 }): Promise<McpCallToolResult> {
   if (input.rawArguments !== undefined && !isPlainObject(input.rawArguments)) {
     throw invalidParams(`"arguments" must be an object when present`, { name: input.name });
   }
   const args = (input.rawArguments ?? {}) as Readonly<Record<string, unknown>>;
 
-  if (input.name === WIKIWIZ_MCP_OPEN_TOOL_NAME) {
-    return executeOpenTool(args, input.defaultWorkspacePath);
+  if (
+    input.name === WIKIWIZ_MCP_OPEN_TOOL_NAME ||
+    input.name === WIKIWIZ_MCP_SIDEBAR_TOOL_NAME ||
+    input.name === WIKIWIZ_MCP_PANEL_TOOL_NAME
+  ) {
+    return executeOpenTool(
+      args,
+      input.defaultWorkspacePath,
+      input.name === WIKIWIZ_MCP_OPEN_TOOL_NAME && input.claudeDesktopOrientation === true,
+    );
   }
   return executeUiRpcTool(
     input.name,

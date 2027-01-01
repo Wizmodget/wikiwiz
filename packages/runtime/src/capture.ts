@@ -24,6 +24,7 @@
  */
 
 import fs from "node:fs";
+import path from "node:path";
 
 import type {
   ApprovalSettingsConfig,
@@ -36,9 +37,11 @@ import type {
   ScopeSelector,
   VaultSnapshot,
   WikiNode,
+  WorkspaceManifest,
 } from "@wikiwiz/core";
 
 import { evaluateApprovalRouting, readApprovalSettings } from "./approvals.js";
+import type { QuietBackgroundCommitQueue } from "./git-sync.js";
 
 import {
   defaultNodeTypeForCaptureKind,
@@ -53,8 +56,13 @@ import type { WikiWizCaptureKind, WikiWizCaptureToolOutput } from "./contracts.j
 import { badRequest } from "./errors.js";
 import type { PreparedWorkspace, WorkspaceRuntime } from "./runtime.js";
 import { formatSecretRedactionNotice, scrubInlineSecrets } from "./secret-scrubber.js";
+import { readManifestExtendedFields, resolveVaultLocation } from "./vault.js";
 import { resolveVaultWriteTarget, writeVaultMarkdown } from "./write.js";
-import { recordVaultWriteAndQueueBackgroundSync } from "./service/recent-changes.js";
+import {
+  recordVaultWriteAndQueueBackgroundSync,
+  type RecentChangesServiceOptions,
+} from "./service/recent-changes.js";
+import { getSharedBackgroundCommitQueue } from "./service/storage.js";
 
 /** Governance-safe capture request shared by the tool and the session distiller. */
 export interface CaptureKnowledgeInput {
@@ -88,6 +96,95 @@ export interface CaptureKnowledgeOptions {
   };
   readonly hostLabel?: string;
   readonly harness?: string;
+  /** Optional `recent_changes` / background commit queue options (`D018` / `D019`). */
+  readonly recentChangesOptions?: RecentChangesServiceOptions;
+}
+
+const activeCaptureQueues = new Map<
+  string,
+  { readonly queue: QuietBackgroundCommitQueue; count: number }
+>();
+
+function canonicalCaptureQueueKey(workspacePath: string): string {
+  const resolved = path.resolve(workspacePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Registers an active host service's backup-push `QuietBackgroundCommitQueue` for a workspace
+ * path so standalone `wikiwiz_capture` / `captureKnowledge` calls in the same process flush
+ * through that queue instead of the shared fallback (`D018` §4.2 & §5.1).
+ */
+export function registerCaptureBackgroundCommitQueue(
+  workspacePath: string,
+  queue: QuietBackgroundCommitQueue,
+): () => void {
+  const key = canonicalCaptureQueueKey(workspacePath);
+  const existing = activeCaptureQueues.get(key);
+  if (existing !== undefined && existing.queue === queue) {
+    existing.count += 1;
+  } else {
+    activeCaptureQueues.set(key, { queue, count: 1 });
+  }
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    const current = activeCaptureQueues.get(key);
+    if (current !== undefined && current.queue === queue) {
+      current.count -= 1;
+      if (current.count <= 0) {
+        activeCaptureQueues.delete(key);
+      }
+    }
+  };
+}
+
+function resolveCaptureRecentChangesOptions(
+  workspacePath: string,
+  explicit?: RecentChangesServiceOptions,
+): RecentChangesServiceOptions | undefined {
+  if (explicit?.queue !== undefined) {
+    return explicit;
+  }
+  const entry = activeCaptureQueues.get(canonicalCaptureQueueKey(workspacePath));
+  if (entry === undefined) {
+    return explicit;
+  }
+  return { ...(explicit ?? {}), queue: entry.queue };
+}
+
+function enqueueCaptureBackgroundSyncIfNeeded(
+  workspacePath: string,
+  manifest: WorkspaceManifest,
+  relativePath: string,
+  recentChangesOptions?: RecentChangesServiceOptions,
+): void {
+  try {
+    const location = resolveVaultLocation(workspacePath, recentChangesOptions);
+    const inRepoHistoryMode =
+      location.binding?.inRepoHistoryMode ??
+      readManifestExtendedFields(location.vaultRoot).storageConfig?.inRepoHistoryMode;
+    if (location.mode === "managed-separate" || inRepoHistoryMode === "auto-background") {
+      const queue = recentChangesOptions?.queue ?? getSharedBackgroundCommitQueue();
+      queue.enqueue({
+        vaultPath: location.vaultRoot,
+        manifest,
+        relativePath,
+        ...(recentChangesOptions?.author !== undefined
+          ? { author: recentChangesOptions.author }
+          : {}),
+      });
+    }
+  } catch {
+    // Best-effort background sync enqueue for exploratory working notes.
+  }
 }
 
 /** Directory (inside `workspace.nodes_dir`) used for captured autonomous notes. */
@@ -414,6 +511,10 @@ export function captureKnowledge(
   const workspaceId = snapshot.manifest.workspace.id;
   const approvalSettings =
     options.approvalSettings ?? readApprovalSettings(runtime.workspacePath, snapshot.manifest);
+  const captureRecentChangesOptions = resolveCaptureRecentChangesOptions(
+    runtime.workspacePath,
+    options.recentChangesOptions,
+  );
   const nodesById = new Map<string, WikiNode>();
   for (const node of snapshot.nodes) {
     nodesById.set(node.id, node);
@@ -486,6 +587,9 @@ export function captureKnowledge(
           transcriptVerified: routing.transcriptVerified ?? null,
           proposalId: null,
         },
+        ...(captureRecentChangesOptions !== undefined
+          ? { options: captureRecentChangesOptions }
+          : {}),
       });
       if (options.recentChangesStore.getChange(receipt.changeId) === null) {
         options.recentChangesStore.recordChange({
@@ -641,6 +745,12 @@ export function captureKnowledge(
       incomingScopes: scopes,
     });
     writeVaultMarkdown(target, mergedMarkdown);
+    enqueueCaptureBackgroundSyncIfNeeded(
+      runtime.workspacePath,
+      snapshot.manifest,
+      target.relativePath,
+      captureRecentChangesOptions,
+    );
     if (passMemory !== undefined) {
       const mergedScopes: ScopeSelector[] = [...(existing.scopes ?? [])];
       for (const scope of scopes) {
@@ -735,6 +845,9 @@ export function captureKnowledge(
           transcriptVerified: routing.transcriptVerified ?? null,
           proposalId: null,
         },
+        ...(captureRecentChangesOptions !== undefined
+          ? { options: captureRecentChangesOptions }
+          : {}),
       });
       if (options.recentChangesStore.getChange(receipt.changeId) === null) {
         options.recentChangesStore.recordChange({
@@ -827,6 +940,12 @@ export function captureKnowledge(
   });
   const target = resolveVaultWriteTarget(runtime.workspacePath, snapshot.manifest, located.relativePath);
   writeVaultMarkdown(target, markdown);
+  enqueueCaptureBackgroundSyncIfNeeded(
+    runtime.workspacePath,
+    snapshot.manifest,
+    target.relativePath,
+    captureRecentChangesOptions,
+  );
   passMemory?.push({
     id: located.nodeId,
     title,

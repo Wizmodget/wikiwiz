@@ -1407,8 +1407,8 @@ describe("CmdkPalette — Cross-vault provenance & Plane B handoff (`WOS-141`)",
 
     assert.deepEqual(handoffs, [handoff]);
     assert.equal(
-      mounted.textContent(mounted.findByAttr("data-cmdk-ask-handoff-status", "sent")!),
-      "Sent to chat",
+      mounted.textContent(mounted.findByAttr("data-cmdk-ask-handoff", "true")!),
+      "Started in chat",
     );
     mounted.unmount();
 

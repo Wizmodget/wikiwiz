@@ -1,12 +1,18 @@
 # `wikiwiz-dsh-plugin` — WikiWiz by Wizmodget
 
-[English](README.md) | **简体中文** | [完整项目 README（中文）](../../README.zh-CN.md)
+**简体中文** | [English](README.md) | [完整项目 README（中文）](../../README.zh-CN.md)
 
 **无云端同步。零遥测。本地 100% 免费（Paid Tier: None）。**
 
 面向 **DeepSeek Harness (DSH)**（`>=0.2.2-rc.1 <1.0.0`，需 [Node.js](https://nodejs.org/en/download) `>= 22.16.0`，内置 `node:sqlite` 与 FTS5）的编译型 Git 组织上下文图谱（`wiki/`）、首轮按需拉取技能与原生左侧边栏 WikiWiz 工作区界面。
 
 本插件以独立、零运行时外部依赖的单包形式发布，不含任何 `postinstall` 脚本或网络信标。
+
+## 安装
+
+在 DeepSeek Harness (DSH) 中安装 **`wikiwiz-dsh-plugin`**（例如通过插件管理或 `dsh plugin add wikiwiz-dsh-plugin`）。
+
+> **中国大陆镜像提示：** 通过 npm 安装相关 CLI 或插件包时，可附加 `--registry=https://registry.npmmirror.com` 加速下载。
 
 ## 支持层级与能力矩阵（`D016`）
 
@@ -18,14 +24,15 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | **DeepSeek Harness (DSH)**（`dsh`） | 进程内集成 | 原生钩子 | 原生钩子 | 原生钩子 | 原生适配器 | 原生界面 |
 | **Google Antigravity 2.0**（`antigravity`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 原生钩子 | 原生适配器 | MCP App 界面 |
+| **ChatGPT / Codex (Desktop & CLI)**（`codex`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 原生钩子 | 原生适配器 | MCP App 界面 |
 | **VS Code (Copilot Agent Mode)**（`vscode`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 原生钩子 | 宿主未开放 | VS Code 扩展（`.vsix`） |
 
-### 无界面模式（MCP + 钩子，无内置界面）
+### 无界面模式（MCP + 钩子，或不支持侧边栏固定的对话内界面）
 
 | 宿主 | MCP 工具 | 首轮上下文 | 编辑前护栏 | 自动捕获 / 结束钩子 | 对话记录提炼 | 原生界面 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Claude Code (CLI)**（`claude-code`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 原生钩子 | 原生适配器 | 宿主未开放 |
-| **Codex (CLI & Desktop)**（`codex`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 原生钩子 | 原生适配器 | 宿主未开放 |
+| **Claude Desktop (Chat & Code)**（`claude-desktop`） | 6 个 MCP 工具 | MCP 回退 | 宿主未开放 | MCP 回退 | 宿主未开放 | MCP App 界面（对话内 / 侧边面板） |
 | **Grok Build Desktop（原 Cursor）**（`cursor`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 原生钩子 | 原生适配器 | 宿主未开放 |
 | **Grok Build CLI**（`grok-build`） | 6 个 MCP 工具 | 原生钩子 | 原生钩子 | 技能回退 | 宿主未开放 | 宿主未开放 |
 | **AWS Kiro**（`kiro`） | 6 个 MCP 工具 | MCP 回退 | 原生钩子 | 原生钩子 | 宿主未开放 | 宿主未开放 |
@@ -43,3 +50,7 @@
 - 官方网站：https://wizmodget.com/wikiwiz （短链接：https://wikiwiz.ai）
 - 源码仓库：https://github.com/Wizmodget/wikiwiz
 - 开源协议：**Apache-2.0**（`LICENSE`、`NOTICE`）
+
+## 反馈与交流
+
+欢迎直接在 [GitHub Issues](https://github.com/Wizmodget/wikiwiz/issues) 或 [GitHub Discussions](https://github.com/Wizmodget/wikiwiz/discussions) 中使用中文提交问题与建议，或添加微信 **`wizmodget`**（备注 `WikiWiz`）分享反馈、截图及加入中文用户交流小群。

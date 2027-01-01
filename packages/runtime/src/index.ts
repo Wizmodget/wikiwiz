@@ -67,9 +67,11 @@ export * from "./metabolism/types.js";
 export * from "./metabolism/validate.js";
 
 // ---------------------------------------------------------------------------
-// RPC service (50 locked methods)
+// RPC service (52 locked methods)
 // ---------------------------------------------------------------------------
 export * from "./service/index.js";
+export * from "./service/auto-sweep.js";
+export { draftCombinedProposals, restoreSupersededProposals } from "./service/proposals.js";
 export * from "./service/clipboard.js";
 export * from "./service/approvals.js";
 export * from "./service/recent-changes.js";

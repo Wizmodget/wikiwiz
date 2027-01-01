@@ -984,7 +984,7 @@ export interface ProposalStaleBannerProps {
 export function normalizeProseForDedup(raw: string): string {
   return toPlainSummaryText(stripCaptureProvenanceFooter(raw))
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
 }
 

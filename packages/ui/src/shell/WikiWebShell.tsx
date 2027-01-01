@@ -98,7 +98,6 @@ import {
 import { WorkspaceSwitcherControls } from "../design-system/boundary-controls.js";
 import { SettingsModal } from "../design-system/settings-modal.js";
 import { HelpMenuButton, HelpMenuPopover } from "../design-system/help-menu.js";
-import { copyTextToClipboard } from "../design-system/clipboard.js";
 import { UpdateBanner, type UpdateLifecyclePhase } from "../design-system/update-banner.js";
 import {
   describeWorkspaceConnectionIndicator,
@@ -130,6 +129,9 @@ import {
   InlineDocumentProposals,
   RecentChangesView,
   WIKIWEB_INBOX_REVIEWER,
+  type InboxCombineMode,
+  type InboxCombineOutcome,
+  type InboxProposalGroup,
 } from "../views/inbox/index.js";
 import { mountInboxStyles } from "../views/inbox/styles.js";
 import { buildKeepBothFallbackMarkdown } from "../views/inbox/readable.js";
@@ -325,22 +327,30 @@ export function dedupeAvailableWorkspaces(
     return workspaces;
   }
   const preferredPath = selectedWorkspacePath ?? activeWorkspace?.workspacePath ?? null;
-  const byId = new Map<string, WorkspaceSummary>();
+  // Collect the first non-worktree path per `workspaceId` so linked `.worktrees/*` checkouts
+  // collapse onto their primary repository without ever merging two distinct non-worktree vaults
+  // that happen to share a `workspaceId` or display name.
+  const primaryPathById = new Map<string, string>();
   for (const candidate of workspaces) {
-    const isSyntheticUninitialized =
-      candidate.commitSha === null &&
-      candidate.nodeCount === 0 &&
-      candidate.inheritedNodeCount === 0 &&
-      candidate.pendingProposalCount === 0 &&
-      !GIT_WORKTREE_PATH_SEGMENT.test(candidate.workspacePath);
-    const key = isSyntheticUninitialized
-      ? `uninit:${candidate.workspacePath}`
-      : candidate.workspaceId.trim().length > 0
-        ? candidate.workspaceId.trim()
-        : candidate.workspacePath;
-    const existing = byId.get(key);
+    const isWorktree = GIT_WORKTREE_PATH_SEGMENT.test(candidate.workspacePath);
+    const id = candidate.workspaceId.trim();
+    if (!isWorktree && id.length > 0 && !primaryPathById.has(id)) {
+      primaryPathById.set(id, candidate.workspacePath);
+    }
+  }
+  const byKey = new Map<string, WorkspaceSummary>();
+  for (const candidate of workspaces) {
+    const isWorktree = GIT_WORKTREE_PATH_SEGMENT.test(candidate.workspacePath);
+    const id = candidate.workspaceId.trim();
+    const key =
+      isWorktree && id.length > 0
+        ? `worktree-or-primary:${id}`
+        : !isWorktree && id.length > 0 && primaryPathById.get(id) === candidate.workspacePath
+          ? `worktree-or-primary:${id}`
+          : `path:${candidate.workspacePath}`;
+    const existing = byKey.get(key);
     if (!existing) {
-      byId.set(key, candidate);
+      byKey.set(key, candidate);
       continue;
     }
     const candidateIsPreferred =
@@ -348,18 +358,17 @@ export function dedupeAvailableWorkspaces(
     const existingIsPreferred =
       preferredPath !== null && existing.workspacePath === preferredPath;
     if (candidateIsPreferred && !existingIsPreferred) {
-      byId.set(key, candidate);
+      byKey.set(key, candidate);
       continue;
     }
     if (!existingIsPreferred) {
       const existingIsWorktree = GIT_WORKTREE_PATH_SEGMENT.test(existing.workspacePath);
-      const candidateIsWorktree = GIT_WORKTREE_PATH_SEGMENT.test(candidate.workspacePath);
-      if (existingIsWorktree && !candidateIsWorktree) {
-        byId.set(key, candidate);
+      if (existingIsWorktree && !isWorktree) {
+        byKey.set(key, candidate);
       }
     }
   }
-  return [...byId.values()];
+  return [...byKey.values()];
 }
 
 /**
@@ -492,6 +501,92 @@ function isRemoteBackupConfigured(status: StorageGetStatusResult | null): boolea
     typeof status.backup.remoteUrl === "string" &&
     status.backup.remoteUrl.trim().length > 0
   );
+}
+
+function areCatalogItemsEquivalent(
+  a: readonly NodeCatalogItem[],
+  b: readonly NodeCatalogItem[],
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (!left || !right) {
+      return false;
+    }
+    if (
+      left.id !== right.id ||
+      left.title !== right.title ||
+      (left.navTitle ?? null) !== (right.navTitle ?? null) ||
+      (left.topic ?? null) !== (right.topic ?? null) ||
+      left.type !== right.type ||
+      left.status !== right.status ||
+      (left.delivery ?? null) !== (right.delivery ?? null) ||
+      left.needsReview !== right.needsReview ||
+      left.contentSha256 !== right.contentSha256 ||
+      left.relativePath !== right.relativePath ||
+      (left.owningWorkspacePath ?? null) !== (right.owningWorkspacePath ?? null) ||
+      (left.isLocal ?? true) !== (right.isLocal ?? true)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areCatchUpResultsEquivalent(
+  a: TelemetryCatchUpResult | null,
+  b: TelemetryCatchUpResult | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  if (
+    a.workspaceId !== b.workspaceId ||
+    (a.attentionCount ?? null) !== (b.attentionCount ?? null) ||
+    (a.autoSavedTodayCount ?? 0) !== (b.autoSavedTodayCount ?? 0) ||
+    (a.unresolvedMissCount ?? 0) !== (b.unresolvedMissCount ?? 0)
+  ) {
+    return false;
+  }
+  const aTargets = Array.isArray(a.pendingTargetNodeIds) ? a.pendingTargetNodeIds : [];
+  const bTargets = Array.isArray(b.pendingTargetNodeIds) ? b.pendingTargetNodeIds : [];
+  if (aTargets.length !== bTargets.length) {
+    return false;
+  }
+  for (let i = 0; i < aTargets.length; i += 1) {
+    if (aTargets[i] !== bTargets[i]) {
+      return false;
+    }
+  }
+  const aPending = Array.isArray(a.pendingProposals) ? a.pendingProposals : [];
+  const bPending = Array.isArray(b.pendingProposals) ? b.pendingProposals : [];
+  if (aPending.length !== bPending.length) {
+    return false;
+  }
+  for (let i = 0; i < aPending.length; i += 1) {
+    const left = aPending[i];
+    const right = bPending[i];
+    if (
+      !left ||
+      !right ||
+      left.proposalId !== right.proposalId ||
+      left.targetNodeId !== right.targetNodeId ||
+      left.updatedAt !== right.updatedAt ||
+      left.rationale !== right.rationale
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function WikiWebShell({
@@ -680,6 +775,10 @@ export function WikiWebShell({
   const refreshSeqRef = useRef<number>(0);
   const catchUpSeqRef = useRef<number>(0);
   const vaultCacheRef = useRef<Map<string, PerVaultSnapshotCache>>(new Map());
+  const statusResultRef = useRef<WorkspaceStatusResult | null>(statusResult);
+  statusResultRef.current = statusResult;
+  const catalogItemsRef = useRef<readonly NodeCatalogItem[]>(catalogItems);
+  catalogItemsRef.current = catalogItems;
   const catchUpDataRef = useRef<TelemetryCatchUpResult | null>(catchUpData);
   catchUpDataRef.current = catchUpData;
   const catchUpResolvedRef = useRef<boolean>(catchUpResolved);
@@ -1069,16 +1168,25 @@ export function WikiWebShell({
       scopeMode: shellState.scopeMode,
       ...(scopePath !== undefined ? { workspacePath: scopePath } : {}),
     };
+    // `D021` (`spaces_and_groups_deferred_post_v1=true`): Spaces UI is hidden in v1.0, so request
+    // workspaces across all silos instead of filtering by `activeSiloId` and stranding any vault
+    // registered under a non-default `siloId`.
     const statusParams = {
       ...scopeParams,
-      ...(shellState.activeSiloId !== undefined
-        ? { siloId: shellState.activeSiloId }
-        : {}),
+      includeAllSilos: true,
     };
+
+    const existingStatus = statusResultRef.current;
+    const isBackgroundRefresh =
+      existingStatus !== null &&
+      (scopePath === undefined ||
+        existingStatus.currentWorkspace?.workspacePath === scopePath);
 
     let resolvedInitialized = true;
     let resolvedNoWorkspace = false;
     let resolvedWorkspacePath = scopePath ?? "";
+    let settledStatus: WorkspaceStatusResult | undefined;
+    let settledStatusError: string | null | undefined;
     let settledCatalog: readonly NodeCatalogItem[] | undefined;
     let settledCatchUp: TelemetryCatchUpResult | null | undefined;
     let settledCatchUpResolved = false;
@@ -1094,28 +1202,36 @@ export function WikiWebShell({
         if (resolvedWorkspacePath.length === 0 && res.currentWorkspace?.workspacePath) {
           resolvedWorkspacePath = res.currentWorkspace.workspacePath;
         }
-        setStatusResult(res);
-        setStatusNotice(null);
-        if (!resolvedInitialized || resolvedNoWorkspace) {
-          setCatchUpData(null);
-          setCatchUpResolved(true);
-          settledCatchUp = null;
-          settledCatchUpResolved = true;
-          if (initialCatalog === undefined) {
-            setCatalogItems([]);
-            setCatalogLoading(false);
-            settledCatalog = [];
+        settledStatus = res;
+        settledStatusError = null;
+        if (!isBackgroundRefresh) {
+          setStatusResult(res);
+          setStatusNotice(null);
+          if (!resolvedInitialized || resolvedNoWorkspace) {
+            setCatchUpData(null);
+            setCatchUpResolved(true);
+            settledCatchUp = null;
+            settledCatchUpResolved = true;
+            if (initialCatalog === undefined) {
+              setCatalogItems([]);
+              setCatalogLoading(false);
+              settledCatalog = [];
+            }
           }
         }
       } catch (err) {
         if (!mountedRef.current || refreshSeqRef.current !== seq) {
           return;
         }
-        if (err instanceof WikiWizRpcClientError && err.code === "UNIMPLEMENTED") {
-          setStatusNotice(t("statusHostPendingEngine"));
-        } else {
-          const message = err instanceof Error ? err.message : String(err);
-          setStatusNotice(`${t("statusHostErrorPrefix")} ${sanitizeChromeText(message)}`);
+        const message =
+          err instanceof WikiWizRpcClientError && err.code === "UNIMPLEMENTED"
+            ? t("statusHostPendingEngine")
+            : `${t("statusHostErrorPrefix")} ${sanitizeChromeText(
+                err instanceof Error ? err.message : String(err),
+              )}`;
+        settledStatusError = message;
+        if (!isBackgroundRefresh) {
+          setStatusNotice(message);
         }
       }
     })();
@@ -1131,16 +1247,23 @@ export function WikiWebShell({
       try {
         const res = await callTelemetryCatchUp(rpcClient, scopeParams);
         if (mountedRef.current && refreshSeqRef.current === seq) {
-          setCatchUpData(res);
-          setCatchUpResolved(true);
           settledCatchUp = res;
           settledCatchUpResolved = true;
+          if (!isBackgroundRefresh) {
+            if (!areCatchUpResultsEquivalent(catchUpDataRef.current, res)) {
+              catchUpDataRef.current = res;
+              setCatchUpData(res);
+            }
+            setCatchUpResolved(true);
+          }
         }
       } catch {
         // Optional Sprint 2 telemetry hydration: degrade calmly when unmocked or offline.
         if (mountedRef.current && refreshSeqRef.current === seq) {
-          setCatchUpResolved(true);
           settledCatchUpResolved = true;
+          if (!isBackgroundRefresh) {
+            setCatchUpResolved(true);
+          }
         }
       }
     })();
@@ -1149,8 +1272,10 @@ export function WikiWebShell({
       if (initialCatalog !== undefined) {
         return;
       }
+      const cacheKey = scopePath ?? activeWorkspacePathRef.current;
       const hasCachedCatalog =
-        scopePath !== undefined && scopePath.length > 0 && vaultCacheRef.current.has(scopePath);
+        catalogItemsRef.current.length > 0 ||
+        (cacheKey.length > 0 && vaultCacheRef.current.has(cacheKey));
       if (!hasCachedCatalog) {
         setCatalogLoading(true);
       }
@@ -1160,13 +1285,18 @@ export function WikiWebShell({
           limit: 500,
         });
         if (mountedRef.current && refreshSeqRef.current === seq) {
-          setCatalogItems(catalogRes.items);
           settledCatalog = catalogRes.items;
+          if (!isBackgroundRefresh) {
+            if (!areCatalogItemsEquivalent(catalogItemsRef.current, catalogRes.items)) {
+              catalogItemsRef.current = catalogRes.items;
+              setCatalogItems(catalogRes.items);
+            }
+          }
         }
       } catch {
         // Individual views surface their own RPC errors if needed.
       } finally {
-        if (mountedRef.current && refreshSeqRef.current === seq) {
+        if (!isBackgroundRefresh && mountedRef.current && refreshSeqRef.current === seq) {
           setCatalogLoading(false);
         }
       }
@@ -1176,13 +1306,57 @@ export function WikiWebShell({
     if (!mountedRef.current || refreshSeqRef.current !== seq) {
       return;
     }
-    if (!resolvedInitialized || resolvedNoWorkspace) {
+
+    if (isBackgroundRefresh) {
+      if (settledStatus !== undefined) {
+        setStatusResult(settledStatus);
+      }
+      if (settledStatusError !== undefined) {
+        setStatusNotice(settledStatusError);
+      }
+      if (!resolvedInitialized || resolvedNoWorkspace) {
+        if (catchUpDataRef.current !== null) {
+          catchUpDataRef.current = null;
+          setCatchUpData(null);
+        }
+        setCatchUpResolved(true);
+        if (initialCatalog === undefined) {
+          if (catalogItemsRef.current.length > 0) {
+            catalogItemsRef.current = [];
+            setCatalogItems([]);
+          }
+          setCatalogLoading(false);
+        }
+        return;
+      }
+      if (
+        settledCatchUp !== undefined &&
+        !areCatchUpResultsEquivalent(catchUpDataRef.current, settledCatchUp)
+      ) {
+        catchUpDataRef.current = settledCatchUp;
+        setCatchUpData(settledCatchUp);
+      }
+      if (settledCatchUpResolved) {
+        setCatchUpResolved(true);
+      }
+      if (initialCatalog === undefined) {
+        if (
+          settledCatalog !== undefined &&
+          !areCatalogItemsEquivalent(catalogItemsRef.current, settledCatalog)
+        ) {
+          catalogItemsRef.current = settledCatalog;
+          setCatalogItems(settledCatalog);
+        }
+        setCatalogLoading(false);
+      }
+    } else if (!resolvedInitialized || resolvedNoWorkspace) {
       setCatchUpData(null);
       if (initialCatalog === undefined) {
         setCatalogItems([]);
       }
       return;
     }
+
     if (resolvedWorkspacePath.length > 0) {
       const prevCached = vaultCacheRef.current.get(resolvedWorkspacePath);
       vaultCacheRef.current.set(resolvedWorkspacePath, {
@@ -1196,7 +1370,6 @@ export function WikiWebShell({
     rpcClient,
     shellState.scopeMode,
     shellState.workspacePath,
-    shellState.activeSiloId,
     t,
     initialCatalog,
     initialCatchUp,
@@ -1204,7 +1377,7 @@ export function WikiWebShell({
 
   useEffect(() => {
     void refreshWorkspaceStatus();
-  }, [shellState.scopeMode, shellState.workspacePath, shellState.activeSiloId, rpcClient]);
+  }, [shellState.scopeMode, shellState.workspacePath, rpcClient]);
 
   // Tesler's Law: refresh `workspace.status` + `telemetry.catchUp` quietly on window focus
   useEffect(() => {
@@ -1360,7 +1533,10 @@ export function WikiWebShell({
       if (!mountedRef.current || catchUpSeqRef.current !== seq) {
         return;
       }
-      setCatchUpData(res);
+      if (!areCatchUpResultsEquivalent(catchUpDataRef.current, res)) {
+        catchUpDataRef.current = res;
+        setCatchUpData(res);
+      }
       setCatchUpResolved(true);
       if (scopePath.length > 0) {
         const prevCached = vaultCacheRef.current.get(scopePath);
@@ -1517,6 +1693,9 @@ export function WikiWebShell({
     }
     return undefined;
   }, [globalAiSettings]);
+  const planeAAvailable =
+    globalAiSettings?.capabilities?.planeA === "direct" ||
+    globalAiSettings?.capabilities?.planeA === "host-agent";
   const supportsCodingAgentHandoff =
     host?.supportsCodingAgentHandoff === false
       ? false
@@ -1524,6 +1703,11 @@ export function WikiWebShell({
         ? true
         : globalAiSettings?.capabilities?.planeA === "coding-agent-handoff";
   const codingAgentHandoffMode = host?.codingAgentHandoffMode;
+  const inboxCombineMode: InboxCombineMode = planeAAvailable
+    ? "ai"
+    : codingAgentHandoffMode === "direct-chat"
+      ? "direct-chat"
+      : "manual-prompt";
 
   const boundaryRpc: WikiWizRpcClient = useMemo(() => {
     const configure = rpcClient.configureWorkspaceBoundary;
@@ -2475,9 +2659,15 @@ export function WikiWebShell({
     [refreshWorkspaceStatus],
   );
 
-  const handleGlobalAiUpdated = useCallback((nextSettings: AiGlobalSettings) => {
-    setGlobalAiSettings(nextSettings);
-  }, []);
+  const handleGlobalAiUpdated = useCallback(
+    (nextSettings: AiGlobalSettings) => {
+      setGlobalAiSettings(nextSettings);
+      if (workspaceInitialized && !noWorkspaceActive) {
+        void refreshCatchUpOnly();
+      }
+    },
+    [noWorkspaceActive, refreshCatchUpOnly, workspaceInitialized],
+  );
 
   const handlePlanningConfigured = useCallback(
     (result: WorkspaceConfigurePlanningResult) => {
@@ -2512,18 +2702,18 @@ export function WikiWebShell({
         }
         const matchPath = result.workspace.workspacePath;
         const updated = result.workspace;
+        const matchesWorkspace = (ws: WorkspaceSummary): boolean =>
+          matchPath.length > 0
+            ? ws.workspacePath === matchPath
+            : ws.workspaceId === result.workspaceId;
         return {
           ...prev,
           currentWorkspace:
-            prev.currentWorkspace &&
-            (prev.currentWorkspace.workspacePath === matchPath ||
-              prev.currentWorkspace.workspaceId === result.workspaceId)
+            prev.currentWorkspace && matchesWorkspace(prev.currentWorkspace)
               ? updated
               : prev.currentWorkspace,
           availableWorkspaces: prev.availableWorkspaces.map((ws) =>
-            ws.workspacePath === matchPath || ws.workspaceId === result.workspaceId
-              ? updated
-              : ws,
+            matchesWorkspace(ws) ? updated : ws,
           ),
         };
       });
@@ -2645,33 +2835,41 @@ export function WikiWebShell({
           ? { workspacePath: activeWorkspacePath }
           : {}),
       };
-      const result =
-        typeof rpcClient.handoffAiAction === "function"
-          ? await rpcClient.handoffAiAction(payload)
-          : ((await rpcClient.call(
-              "ai.handoffAction" as never,
-              payload as never,
-            )) as AiHandoffActionResult);
-      if (
-        result &&
-        (result.dispatched === false ||
-          result.mode === "unsupported" ||
-          result.mode === "clipboard-fallback")
-      ) {
-        setStatusNotice(
-          result.message && result.message.trim().length > 0
-            ? sanitizeChromeText(result.message)
-            : t("handoffFallbackNotice"),
-        );
-      }
-      return result;
+      // Each triggering surface (Inbox inline tray, Cmd+K palette, Home onboarding) owns its own
+      // explicit inline feedback; never leak a global shell `statusNotice` banner across views.
+      return typeof rpcClient.handoffAiAction === "function"
+        ? await rpcClient.handoffAiAction(payload)
+        : ((await rpcClient.call(
+            "ai.handoffAction" as never,
+            payload as never,
+          )) as AiHandoffActionResult);
     },
-    [activeWorkspacePath, rpcClient, t],
+    [activeWorkspacePath, rpcClient],
+  );
+
+  const handleSweeperHandoff = useCallback(
+    async (params: AiHandoffActionParams): Promise<AiHandoffActionResult> => {
+      const payload: AiHandoffActionParams = {
+        ...params,
+        ...(params.workspacePath === undefined && activeWorkspacePath.length > 0
+          ? { workspacePath: activeWorkspacePath }
+          : {}),
+      };
+      return typeof rpcClient.handoffAiAction === "function"
+        ? await rpcClient.handoffAiAction(payload)
+        : ((await rpcClient.call(
+            "ai.handoffAction" as never,
+            payload as never,
+          )) as AiHandoffActionResult);
+    },
+    [activeWorkspacePath, rpcClient],
   );
 
   const handleCmdkHandoffAction = useCallback(
     async (handoff: AiChatHandoffPayload): Promise<AiHandoffActionResult | void> => {
-      const result = await callHandoffAiAction({
+      // Never write to the clipboard silently; CmdkPalette exposes explicit Copy + View controls
+      // whenever direct dispatch is unavailable or declines.
+      return callHandoffAiAction({
         action: handoff.action,
         prompt: handoff.prompt,
         ...(handoff.workspacePath !== undefined ? { workspacePath: handoff.workspacePath } : {}),
@@ -2680,46 +2878,155 @@ export function WikiWebShell({
           ? { contextMarkdown: handoff.contextMarkdown }
           : {}),
         ...(handoff.citedNodeIds !== undefined ? { citedNodeIds: handoff.citedNodeIds } : {}),
+        target: "new",
       });
-      if (result && (result.mode === "clipboard-fallback" || !result.dispatched)) {
-        const promptText = result.copyablePrompt ?? handoff.prompt;
-        await copyTextToClipboard(promptText, {
-          hostCopyText,
-          preferHostFirst: preferHostCopyFirst,
-        });
-      }
-      return result;
     },
-    [callHandoffAiAction, hostCopyText, preferHostCopyFirst],
+    [callHandoffAiAction],
   );
 
   const handleInboxDraftCombined = useCallback(
-    (item: InboxProposalItem) => {
+    async (
+      item: InboxProposalItem,
+      siblingConflictingItems?: readonly InboxProposalItem[],
+    ): Promise<InboxCombineOutcome> => {
+      const bundledMap = new Map<string, InboxProposalItem>();
+      if (Array.isArray(siblingConflictingItems)) {
+        for (const entry of siblingConflictingItems) {
+          if (entry.proposal.targetNodeId === item.proposal.targetNodeId) {
+            bundledMap.set(entry.proposal.proposalId, entry);
+          }
+        }
+      }
+      bundledMap.set(item.proposal.proposalId, item);
+      const targets = [...bundledMap.values()];
+      const proposalIds = targets.map((entry) => entry.proposal.proposalId);
+      const targetNodeId = item.proposal.targetNodeId;
+      const projectName = activeWorkspaceSummary?.name?.trim() || "this project";
+
+      // 1. Background AI ready: run Plane A direct combine & auto-retire replaced conflicting drafts.
+      if (planeAAvailable) {
+        try {
+          const aiParams = {
+            ...(activeWorkspacePath.length > 0 ? { workspacePath: activeWorkspacePath } : {}),
+            proposalIds,
+            targetNodeId,
+          };
+          const aiResult =
+            typeof rpcClient.draftCombinedProposals === "function"
+              ? await rpcClient.draftCombinedProposals(aiParams)
+              : ((await rpcClient.call(
+                  "proposals.draftCombined" as never,
+                  aiParams as never,
+                )) as {
+                  readonly mode: "ai-combined" | "fallback";
+                  readonly supersededProposalIds?: readonly string[];
+                });
+          if (aiResult && aiResult.mode === "ai-combined") {
+            if (mountedRef.current) {
+              proposalListCacheRef.current.clear();
+              setProposalMutationNonce((prev) => prev + 1);
+            }
+            void refreshWorkspaceStatus();
+            return {
+              kind: "ai-combined",
+              supersededCount: aiResult.supersededProposalIds?.length ?? proposalIds.length,
+            };
+          }
+        } catch {
+          // Fall through cleanly to chat session / manual merge-prompt fallback.
+        }
+      }
+
+      // 2. Direct chat session or explicit manual merge-prompt tray (never stealth-copying).
       const targetTitle =
-        item.currentTargetNode?.title ?? resolveNodeTitle(item.proposal.targetNodeId, catalogIndex);
+        item.currentTargetNode?.title ?? resolveNodeTitle(targetNodeId, catalogIndex);
       const currentBody = item.currentTargetNode?.rawMarkdown ?? "";
-      const proposedBody = item.proposal.proposedMarkdown ?? "";
+      const replacesArg = JSON.stringify(proposalIds);
       const prompt = [
-        `Combine the conflicting updates for "${targetTitle}" (${item.proposal.targetNodeId}) into a single coherent draft.`,
-        item.proposal.rationale ? `Rationale: ${item.proposal.rationale}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+        targets.length > 1
+          ? `Combine the ${targets.length} conflicting pending drafts for "${targetTitle}" (${targetNodeId}) with the current document into a single coherent draft.`
+          : `Combine the conflicting update for "${targetTitle}" (${targetNodeId}) with the current document into a single coherent draft.`,
+        `Stage the result via proposals_submit on "${targetNodeId}" with replaces_proposal_ids: ${replacesArg} so the earlier conflicting ${targets.length > 1 ? "drafts retire" : "draft retires"} automatically.`,
+      ].join("\n\n");
+
+      const draftBlocks = targets.map((entry, idx) => {
+        const heading =
+          targets.length > 1
+            ? `### Conflicting draft ${idx + 1} (${entry.proposal.proposalId})`
+            : `### Proposed (${entry.proposal.proposalId})`;
+        const note = entry.proposal.rationale ? `Rationale: ${entry.proposal.rationale}\n\n` : "";
+        return `${heading}\n\n${note}${entry.proposal.proposedMarkdown ?? ""}`;
+      });
       const contextMarkdown = [
         currentBody ? `### Current\n\n${currentBody}` : "",
-        proposedBody ? `### Proposed\n\n${proposedBody}` : "",
+        ...draftBlocks,
       ]
         .filter(Boolean)
         .join("\n\n");
-      void handleCmdkHandoffAction({
-        action: "combine-conflict",
-        prompt,
-        ...(activeWorkspacePath.length > 0 ? { workspacePath: activeWorkspacePath } : {}),
-        ...(contextMarkdown.length > 0 ? { contextMarkdown } : {}),
-        citedNodeIds: [item.proposal.targetNodeId],
-      });
+
+      const fallbackPrompt = contextMarkdown.length > 0 ? `${prompt}\n\n${contextMarkdown}` : prompt;
+
+      try {
+        const result = await callHandoffAiAction({
+          action: "combine-conflict",
+          prompt,
+          ...(activeWorkspacePath.length > 0 ? { workspacePath: activeWorkspacePath } : {}),
+          ...(contextMarkdown.length > 0 ? { contextMarkdown } : {}),
+          citedNodeIds: [targetNodeId],
+          target: "new",
+        });
+        if (result && result.dispatched === true && result.mode !== "clipboard-fallback") {
+          return {
+            kind: "chat-started",
+            draftCount: targets.length,
+            projectName,
+          };
+        }
+        return {
+          kind: "manual-prompt",
+          copyablePrompt: result?.copyablePrompt?.trim() || fallbackPrompt,
+          draftCount: targets.length,
+          projectName,
+        };
+      } catch {
+        return {
+          kind: "manual-prompt",
+          copyablePrompt: fallbackPrompt,
+          draftCount: targets.length,
+          projectName,
+        };
+      }
     },
-    [activeWorkspacePath, catalogIndex, handleCmdkHandoffAction],
+    [
+      activeWorkspacePath,
+      activeWorkspaceSummary?.name,
+      callHandoffAiAction,
+      catalogIndex,
+      planeAAvailable,
+      refreshWorkspaceStatus,
+      rpcClient,
+    ],
+  );
+
+  const handleInboxRestoreSuperseded = useCallback(
+    async (combinedProposalId: string): Promise<void> => {
+      const params = {
+        ...(activeWorkspacePath.length > 0 ? { workspacePath: activeWorkspacePath } : {}),
+        combinedProposalId,
+        reviewer: WIKIWEB_INBOX_REVIEWER,
+      };
+      if (typeof rpcClient.restoreSupersededProposals === "function") {
+        await rpcClient.restoreSupersededProposals(params);
+      } else {
+        await rpcClient.call("proposals.restoreSuperseded" as never, params as never);
+      }
+      if (mountedRef.current) {
+        proposalListCacheRef.current.clear();
+        setProposalMutationNonce((prev) => prev + 1);
+      }
+      void refreshWorkspaceStatus();
+    },
+    [activeWorkspacePath, refreshWorkspaceStatus, rpcClient],
   );
 
   const undoChangeById = useCallback(
@@ -2859,6 +3166,77 @@ export function WikiWebShell({
     }
   }, [handleWorkspacePathChange, refreshWorkspaceStatus, rpcClient, t, undoChangeById, undoToast]);
 
+  const removeProposalsFromCatchUpOptimistically = useCallback(
+    (removedIds: ReadonlySet<string>): void => {
+      if (removedIds.size === 0) {
+        return;
+      }
+      // Invalidate any stale in-flight `telemetry.catchUp` response so it cannot
+      // momentarily restore the pre-approval sidebar badge count.
+      catchUpSeqRef.current += 1;
+      const prev = catchUpDataRef.current;
+      if (prev === null) {
+        return;
+      }
+      const prevPending = Array.isArray(prev.pendingProposals) ? prev.pendingProposals : [];
+      const nextPending = prevPending.filter((entry) => !removedIds.has(entry.proposalId));
+      const removedCount = prevPending.length - nextPending.length;
+      if (removedCount === 0) {
+        return;
+      }
+      const nextTargetIds = [...new Set(nextPending.map((entry) => entry.targetNodeId))];
+      const nextAttention =
+        typeof prev.attentionCount === "number"
+          ? Math.max(0, prev.attentionCount - removedCount)
+          : nextPending.length;
+      const nextCatchUp: TelemetryCatchUpResult = {
+        ...prev,
+        pendingProposals: nextPending,
+        pendingTargetNodeIds: nextTargetIds,
+        attentionCount: nextAttention,
+      };
+      catchUpDataRef.current = nextCatchUp;
+      pendingAttentionCountRef.current = countActionableProposals(nextCatchUp);
+      setCatchUpData(nextCatchUp);
+      const scopePath = activeWorkspacePathRef.current;
+      if (scopePath.length > 0) {
+        const prevCached = vaultCacheRef.current.get(scopePath);
+        vaultCacheRef.current.set(scopePath, {
+          catalogItems: prevCached?.catalogItems ?? catalogItemsRef.current,
+          catchUpData: nextCatchUp,
+          catchUpResolved: true,
+        });
+      }
+    },
+    [],
+  );
+
+  const syncProposalRevisionWatermark = useCallback((): void => {
+    if (typeof rpcClient.getProposalsRevision !== "function") {
+      return;
+    }
+    const scopePath = activeWorkspacePathRef.current;
+    const scopeKey = `${shellState.scopeMode}:${scopePath}`;
+    void rpcClient
+      .getProposalsRevision({
+        scopeMode: shellState.scopeMode,
+        ...(scopePath.length > 0 ? { workspacePath: scopePath } : {}),
+      })
+      .then((res) => {
+        if (
+          mountedRef.current &&
+          lastSeenRevisionScopeRef.current === scopeKey &&
+          res &&
+          typeof res.revision === "string"
+        ) {
+          lastSeenProposalRevisionRef.current = res.revision;
+        }
+      })
+      .catch(() => {
+        // Optional optimization: ignore hosts/mocks without `proposals.getRevision`.
+      });
+  }, [rpcClient, shellState.scopeMode]);
+
   const handleInboxApproveDirectly = useCallback(
     async (item: InboxProposalItem): Promise<void> => {
       triggerQuietPull();
@@ -2881,6 +3259,7 @@ export function WikiWebShell({
       if (!mountedRef.current) {
         return;
       }
+      removeProposalsFromCatchUpOptimistically(new Set([item.proposal.proposalId]));
       proposalListCacheRef.current.clear();
       setProposalMutationNonce((prev) => prev + 1);
       const changeId = result.changeId ?? result.approveReceipt?.changeId ?? null;
@@ -2898,8 +3277,85 @@ export function WikiWebShell({
         },
       );
       void refreshWorkspaceStatus();
+      syncProposalRevisionWatermark();
     },
-    [activeWorkspacePath, catalogIndex, refreshWorkspaceStatus, rpcClient, showUndoToast, t],
+    [
+      activeWorkspacePath,
+      catalogIndex,
+      refreshWorkspaceStatus,
+      removeProposalsFromCatchUpOptimistically,
+      rpcClient,
+      showUndoToast,
+      syncProposalRevisionWatermark,
+      t,
+    ],
+  );
+
+  const handleInboxApproveGroupAll = useCallback(
+    async (group: InboxProposalGroup): Promise<void> => {
+      triggerQuietPull();
+      const approvedIds = new Set<string>();
+      let lastChangeId: string | null = null;
+      let lastTargetNodeId = group.targetNodeId;
+      let lastItem: InboxProposalItem | null = null;
+      try {
+        for (const item of group.items) {
+          const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+          const isRebased = item.baseFreshness === "rebased" || rebaseStatus === "auto-rebased";
+          const headSha =
+            (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+            item.currentHeadSha256 ??
+            null;
+          const result = await rpcClient.reviewProposal({
+            ...(activeWorkspacePath.length > 0 ? { workspacePath: activeWorkspacePath } : {}),
+            review: {
+              proposalId: item.proposal.proposalId,
+              decision: "accept",
+              reviewer: WIKIWEB_INBOX_REVIEWER,
+              approveDirectly: true,
+              ...(isRebased ? { resolution: "rebased" as const, expectedHeadSha256: headSha } : {}),
+            },
+          });
+          approvedIds.add(item.proposal.proposalId);
+          lastChangeId = result.changeId ?? result.approveReceipt?.changeId ?? lastChangeId;
+          lastTargetNodeId = item.proposal.targetNodeId;
+          lastItem = item;
+        }
+      } finally {
+        if (mountedRef.current && approvedIds.size > 0) {
+          removeProposalsFromCatchUpOptimistically(approvedIds);
+          proposalListCacheRef.current.clear();
+          setProposalMutationNonce((prev) => prev + 1);
+          if (lastItem !== null) {
+            const docTitle = sanitizeChromeText(
+              lastItem.currentTargetNode?.title ??
+                resolveNodeTitle(lastTargetNodeId, catalogIndex),
+            );
+            showUndoToast(
+              t("undoToastProposalApproved", { title: docTitle }),
+              {
+                kind: "change",
+                changeId: lastChangeId,
+                nodeId: lastTargetNodeId,
+                ...(activeWorkspacePath.length > 0 ? { workspacePath: activeWorkspacePath } : {}),
+              },
+            );
+          }
+          void refreshWorkspaceStatus();
+          syncProposalRevisionWatermark();
+        }
+      }
+    },
+    [
+      activeWorkspacePath,
+      catalogIndex,
+      refreshWorkspaceStatus,
+      removeProposalsFromCatchUpOptimistically,
+      rpcClient,
+      showUndoToast,
+      syncProposalRevisionWatermark,
+      t,
+    ],
   );
 
   const handleInboxEditCombine = useCallback(
@@ -2938,11 +3394,19 @@ export function WikiWebShell({
       if (!mountedRef.current) {
         return;
       }
+      removeProposalsFromCatchUpOptimistically(new Set([item.proposal.proposalId]));
       proposalListCacheRef.current.clear();
       setProposalMutationNonce((prev) => prev + 1);
       void refreshWorkspaceStatus();
+      syncProposalRevisionWatermark();
     },
-    [activeWorkspacePath, refreshWorkspaceStatus, rpcClient],
+    [
+      activeWorkspacePath,
+      refreshWorkspaceStatus,
+      removeProposalsFromCatchUpOptimistically,
+      rpcClient,
+      syncProposalRevisionWatermark,
+    ],
   );
 
   const handleInboxUndoChange = useCallback(
@@ -3301,6 +3765,9 @@ export function WikiWebShell({
           navigation={navigation}
           onProposalMutated={handleInlineProposalMutated}
           onEditAgainstCurrentDoc={handleEditAgainstCurrentDoc}
+          {...(supportsCodingAgentHandoff || planeBAvailable === true
+            ? { onDraftCombined: handleInboxDraftCombined }
+            : {})}
           onSelectNode={(nextNodeId) => openDocumentInReader(nextNodeId)}
         />
       );
@@ -3313,14 +3780,17 @@ export function WikiWebShell({
       catalogItems,
       catchUpResolved,
       handleEditAgainstCurrentDoc,
+      handleInboxDraftCombined,
       handleInlineProposalMutated,
       inlineProposalsRpc,
       mutatedTargetIds,
       navigation,
       openDocumentInReader,
       pendingTargetSet,
+      planeBAvailable,
       renderDraftEditorSlot,
       shellState.selectedProposalId,
+      supportsCodingAgentHandoff,
       t,
     ],
   );
@@ -3602,6 +4072,10 @@ export function WikiWebShell({
           recentChangesActive={recentChangesActive}
           onOpenAiSettings={handleOpenAiSettings}
           globalAiSettings={globalAiSettings}
+          {...(codingAgentHandoffMode !== undefined ? { codingAgentHandoffMode } : {})}
+          {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
+          {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
+          onHandoffSweeper={handleSweeperHandoff}
           catalogItems={catalogItems}
           catchUpData={catchUpData}
           {...(unreadAttentionCount !== undefined ? { unreadAttentionCount } : {})}
@@ -4081,11 +4555,17 @@ export function WikiWebShell({
               onSelectProposal={handleSelectInboxProposal}
               onOpenRecentChanges={openRecentChangesView}
               onApproveDirectly={handleInboxApproveDirectly}
+              onApproveGroupAll={handleInboxApproveGroupAll}
               onQuickDismiss={handleInboxQuickDismiss}
               onEditCombine={handleInboxEditCombine}
+              onRestoreSuperseded={handleInboxRestoreSuperseded}
               onUndoChange={handleInboxUndoChange}
               externalRefreshNonce={proposalMutationNonce}
-              {...(supportsCodingAgentHandoff || planeBAvailable === true
+              suppressInlineStatusNotice={true}
+              combineMode={inboxCombineMode}
+              {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
+              {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
+              {...(planeAAvailable || supportsCodingAgentHandoff || planeBAvailable === true
                 ? { onDraftCombined: handleInboxDraftCombined }
                 : {})}
             />
@@ -4197,6 +4677,10 @@ export function WikiWebShell({
           onRunHarvesterNow={handleRunHarvesterFromCmdk}
           onJumpToWorkspace={handleJumpToWorkspace}
           onHandoffAction={handleCmdkHandoffAction}
+          {...(codingAgentHandoffMode !== undefined ? { codingAgentHandoffMode } : {})}
+          {...(activeWorkspaceSummary?.name !== undefined
+            ? { projectName: activeWorkspaceSummary.name }
+            : {})}
           {...(hostCopyText !== undefined ? { copyText: hostCopyText } : {})}
           {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
         />

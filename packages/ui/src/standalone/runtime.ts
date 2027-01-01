@@ -167,6 +167,7 @@ export const Children = {
 type FiberKind =
   | "host"
   | "text"
+  | "empty"
   | "function"
   | "class"
   | "fragment"
@@ -720,32 +721,36 @@ function sameFiber(fiber: Fiber, vnode: ReconcilerElement | null): boolean {
   return fiber.type === vnode.type && fiber.key === normalizeKey(vnode.key);
 }
 
-function flattenVNodeChildren(children: unknown, out: ReconcilerElement[] = []): ReconcilerElement[] {
-  for (const child of toChildArray(children)) {
-    if (child === null || child === undefined || typeof child === "boolean") {
-      continue;
-    }
-    if (typeof child === "string" || typeof child === "number") {
-      out.push(
-        createElement("#text", { nodeValue: String(child) }) as ReconcilerElement,
-      );
-      continue;
-    }
-    if (isValidElement(child)) {
-      if (isFragmentType(child.type)) {
-        flattenVNodeChildren((child.props as Props).children, out);
-        continue;
-      }
-      out.push(child as ReconcilerElement);
-      continue;
-    }
-    if (Array.isArray(child)) {
-      flattenVNodeChildren(child, out);
-      continue;
-    }
-    out.push(createElement("#text", { nodeValue: String(child) }) as ReconcilerElement);
+const EMPTY_SLOT_TYPE = "#empty";
+
+function normalizeSingleChild(child: unknown): ReconcilerElement {
+  if (child === null || child === undefined || typeof child === "boolean") {
+    return createElement(EMPTY_SLOT_TYPE, {});
   }
-  return out;
+  if (typeof child === "string" || typeof child === "number") {
+    return createElement("#text", { nodeValue: String(child) });
+  }
+  if (isValidElement(child)) {
+    return child;
+  }
+  if (Array.isArray(child)) {
+    return createElement(WIKIWIZ_FRAGMENT_TYPE, {}, child);
+  }
+  return createElement("#text", { nodeValue: String(child) });
+}
+
+function flattenVNodeChildren(children: unknown): ReconcilerElement[] {
+  if (children === null || children === undefined || typeof children === "boolean") {
+    return [];
+  }
+  if (Array.isArray(children)) {
+    const out: ReconcilerElement[] = [];
+    for (const child of children) {
+      out.push(normalizeSingleChild(child));
+    }
+    return out;
+  }
+  return [normalizeSingleChild(children)];
 }
 
 function reconcileChildren(
@@ -756,33 +761,35 @@ function reconcileChildren(
 ): void {
   const previous = parentFiber.children;
   const byKey = new Map<string, Fiber>();
-  const unkeyed: Fiber[] = [];
   for (const child of previous) {
     if (child.key !== null) {
       byKey.set(child.key, child);
-    } else {
-      unkeyed.push(child);
     }
   }
 
+  const usedPrevious = new Set<Fiber>();
   const next: Fiber[] = [];
-  for (const vnode of children) {
+  for (let index = 0; index < children.length; index += 1) {
+    const vnode = children[index]!;
     const key = normalizeKey(vnode.key);
     let match: Fiber | null = null;
     if (key !== null) {
       const candidate = byKey.get(key);
       if (candidate && candidate.type === vnode.type) {
         byKey.delete(key);
+        usedPrevious.add(candidate);
         match = candidate;
       }
-    } else if (unkeyed.length > 0) {
-      const candidate = unkeyed[0];
-      if (candidate && candidate.type === vnode.type) {
-        unkeyed.shift();
-        match = candidate;
-      } else {
-        unkeyed.shift();
-        unmountFiber(root, candidate);
+    } else {
+      const candidate = previous[index];
+      if (candidate && candidate.key === null && !usedPrevious.has(candidate)) {
+        if (candidate.type === vnode.type) {
+          usedPrevious.add(candidate);
+          match = candidate;
+        } else {
+          usedPrevious.add(candidate);
+          unmountFiber(root, candidate);
+        }
       }
     }
     if (match) {
@@ -794,11 +801,10 @@ function reconcileChildren(
     }
   }
 
-  for (const stale of byKey.values()) {
-    unmountFiber(root, stale);
-  }
-  for (const stale of unkeyed) {
-    unmountFiber(root, stale);
+  for (const stale of previous) {
+    if (!usedPrevious.has(stale)) {
+      unmountFiber(root, stale);
+    }
   }
 
   parentFiber.children = next;
@@ -866,6 +872,12 @@ function mountFiber(
 ): Fiber {
   const type = vnode.type;
 
+  if (type === EMPTY_SLOT_TYPE) {
+    const fiber = createFiber("empty", vnode);
+    fiber.parent = parent;
+    return fiber;
+  }
+
   if (type === "#text") {
     const fiber = createFiber("text", vnode);
     fiber.parent = parent;
@@ -879,8 +891,7 @@ function mountFiber(
     const value = (vnode.props as { value?: unknown }).value;
     fiber.contextValue = value;
     fiber.vnode = { ...vnode, props: { ...(vnode.props as Props), __context: type } } as ReconcilerElement;
-    const innerChildren = flattenVNodeChildren((vnode.props as Props).children);
-    renderProviderChildren(root, fiber, innerChildren);
+    renderChildrenInto(root, fiber, (vnode.props as Props).children);
     return fiber;
   }
 
@@ -897,7 +908,7 @@ function mountFiber(
     const parentInSvg = Boolean(
       (vnode.props as { __inSvg?: unknown }).__inSvg,
     );
-    const inSvg = parentInSvg || type === "svg";
+    const inSvg = parentInSvg || type === "svg" || isSvgSubtree(fiber, vnode);
     const dom = inSvg
       ? root.document.createElementNS(SVG_NAMESPACE, type as string)
       : root.document.createElement(type as string);
@@ -937,16 +948,6 @@ function withSvgFlag(vnode: ReconcilerElement, inSvg: boolean): ReconcilerElemen
     ...vnode,
     props: { ...(vnode.props as Props), __inSvg: inSvg },
   };
-}
-
-function renderProviderChildren(
-  root: MountedRoot,
-  fiber: Fiber,
-  children: ReconcilerElement[],
-): void {
-  // Providers have no DOM of their own; a transient wrapper keeps `collectDomNodes` correct.
-  const previousParent = fiber.parent;
-  renderChildrenInto(root, fiber, children, previousParent);
 }
 
 function renderChildrenInto(
@@ -1145,6 +1146,10 @@ function updateFiber(root: MountedRoot, fiber: Fiber, vnode: ReconcilerElement):
   fiber.vnode = vnode;
   fiber.type = vnode.type;
   fiber.key = normalizeKey(vnode.key);
+
+  if (fiber.kind === "empty") {
+    return;
+  }
 
   if (fiber.kind === "text") {
     const next = String((vnode.props as { nodeValue?: unknown }).nodeValue ?? "");

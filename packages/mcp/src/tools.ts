@@ -189,7 +189,11 @@ function formatDiagnosticLines(error: unknown): readonly string[] {
 }
 
 /** Renders a failed tool call as an MCP `isError: true` result (never as an exception). */
-function renderToolFailure(toolName: string, error: unknown): McpCallToolResult {
+function renderToolFailure(
+  toolName: string,
+  error: unknown,
+  options?: Pick<McpToolCallOptions, "uiAppsActive">,
+): McpCallToolResult {
   const code = error instanceof WikiWizHostError ? error.code : null;
   const message =
     error instanceof Error
@@ -197,10 +201,13 @@ function renderToolFailure(toolName: string, error: unknown): McpCallToolResult 
       : typeof error === "string"
         ? error
         : "The tool failed with a non-Error value.";
+  const isMissingWorkspaceError = code === "BAD_REQUEST" && /requires a workspace/iu.test(message);
   const retryHint =
-    toolName === "wikiwiz_search"
-      ? "Fix the call arguments and retry."
-      : "Fix the call arguments and retry, or fall back to `wikiwiz_search` to discover valid IDs.";
+    options?.uiAppsActive === true && isMissingWorkspaceError
+      ? 'No project is bound to this chat yet. Call `wikiwiz_open` with `{}` to open the interactive WikiWiz workspace (where the user can pick or add a project without pasting a path), or pass an explicit `workspace_path` if the user already gave one.'
+      : toolName === "wikiwiz_search"
+        ? "Fix the call arguments and retry."
+        : "Fix the call arguments and retry, or fall back to `wikiwiz_search` to discover valid IDs.";
   const lines = [
     `# ${toolName}: failed`,
     "",
@@ -221,6 +228,36 @@ export interface McpToolCallOptions {
    * failure. Omitted by hosts that have no override surface (the DSH host).
    */
   readonly authorizeWorkspacePath?: (requested: string) => void;
+  /**
+   * When true (hosts without a permanent sidebar pin such as Claude Desktop with SEP-1865 UI),
+   * appends one concise next-step line after staging a pending Inbox draft so the model surfaces
+   * `wikiwiz_open({ target: "inbox" })` proactively at the end of the turn.
+   */
+  readonly proactiveInboxHint?: boolean;
+  /**
+   * When true (`SEP-1865` MCP Apps UI negotiated), steers missing-workspace `BAD_REQUEST` errors
+   * toward `wikiwiz_open({})` instead of telling the user to paste a raw folder path (`D022`).
+   */
+  readonly uiAppsActive?: boolean;
+}
+
+const PROACTIVE_INBOX_SURFACING_HINT =
+  'Next: Call `wikiwiz_open` with `{ "target": "inbox" }` once at the end of this turn so the user can review and approve pending Inbox drafts in the WikiWiz UI.';
+
+function stagedPendingInboxProposal(toolName: string, value: unknown): boolean {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  if (value["routingTier"] === "auto-saved") {
+    return false;
+  }
+  if (toolName === "proposals_submit") {
+    return value["status"] === "pending" && typeof value["proposalId"] === "string";
+  }
+  if (toolName === "wikiwiz_capture") {
+    return value["outcome"] === "staged-proposal" && typeof value["proposalId"] === "string";
+  }
+  return false;
 }
 
 /**
@@ -274,11 +311,30 @@ export async function callMcpTool(
 
   try {
     const result = await definition.execute(args, context);
-    const content = result.content.map((block) => toTextBlock(block.text));
+    const shouldAppendInboxHint =
+      options.proactiveInboxHint === true &&
+      result.isError !== true &&
+      stagedPendingInboxProposal(name, result.value);
+    const content = result.content.map((block, index) => {
+      const isLast = index === result.content.length - 1;
+      const text =
+        shouldAppendInboxHint && isLast
+          ? `${block.text}\n\n${PROACTIVE_INBOX_SURFACING_HINT}`
+          : block.text;
+      return toTextBlock(text);
+    });
     return content.length === 0
-      ? { content: [toTextBlock(`# ${name}: no content`)] }
+      ? {
+          content: [
+            toTextBlock(
+              shouldAppendInboxHint
+                ? `# ${name}: staged\n\n${PROACTIVE_INBOX_SURFACING_HINT}`
+                : `# ${name}: no content`,
+            ),
+          ],
+        }
       : { content, ...(result.isError === true ? { isError: true } : {}) };
   } catch (error) {
-    return renderToolFailure(name, error);
+    return renderToolFailure(name, error, options);
   }
 }

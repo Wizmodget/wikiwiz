@@ -1517,6 +1517,97 @@ test("first update after initial mount removes stale DOM attributes recorded on 
   }
 });
 
+test("toggling a conditional unkeyed sibling preserves following component state and DOM identity without remounting", () => {
+  const { globals, container, root } = setup();
+  try {
+    let listMounts = 0;
+
+    function StatefulList(): JSX.Element {
+      const [expanded, setExpanded] = useState(false);
+      useEffect(() => {
+        listMounts += 1;
+      }, []);
+      return (
+        <ul data-list="true" data-expanded={expanded ? "true" : "false"}>
+          <li>
+            <button type="button" data-toggle="true" onClick={() => setExpanded((prev) => !prev)}>
+              toggle
+            </button>
+          </li>
+        </ul>
+      );
+    }
+
+    function View({ showBanner }: { readonly showBanner: boolean }): JSX.Element {
+      return (
+        <section>
+          <header>Inbox</header>
+          {showBanner ? <div data-banner="true">Banner</div> : null}
+          <StatefulList />
+          <footer data-footer="true">Footer</footer>
+        </section>
+      );
+    }
+
+    root.render(<View showBanner={false} />);
+    const ulBefore = container.querySelector('[data-list="true"]') as FakeElement;
+    const footerBefore = container.querySelector('[data-footer="true"]') as FakeElement;
+    assert.ok(ulBefore);
+    assert.ok(footerBefore);
+    assert.equal(listMounts, 1);
+
+    // Flip internal state inside StatefulList before toggling the preceding conditional sibling.
+    click(container.querySelector('[data-toggle="true"]') as FakeElement);
+    flushPendingWork();
+    assert.equal(ulBefore.getAttribute("data-expanded"), "true");
+
+    // Showing the conditional sibling must reuse StatefulList + footer in place (zero remount).
+    root.render(<View showBanner={true} />);
+    assert.ok(container.querySelector('[data-banner="true"]'));
+    assert.equal(container.querySelector('[data-list="true"]'), ulBefore);
+    assert.equal(container.querySelector('[data-footer="true"]'), footerBefore);
+    assert.equal(ulBefore.getAttribute("data-expanded"), "true");
+    assert.equal(listMounts, 1);
+
+    // Hiding it again must also preserve StatefulList + footer in place.
+    root.render(<View showBanner={false} />);
+    assert.equal(container.querySelector('[data-banner="true"]'), null);
+    assert.equal(container.querySelector('[data-list="true"]'), ulBefore);
+    assert.equal(container.querySelector('[data-footer="true"]'), footerBefore);
+    assert.equal(ulBefore.getAttribute("data-expanded"), "true");
+    assert.equal(listMounts, 1);
+  } finally {
+    globals.restore();
+  }
+});
+
+test("SVG elements inside nested arrays keep SVG namespace", () => {
+  const { globals, container, root } = setup();
+  try {
+    const paths = ["M0 0 L10 10", "M10 0 L0 10"];
+    function Icon(): JSX.Element {
+      return (
+        <svg viewBox="0 0 12 12">
+          {null}
+          {paths.map((d, idx) => (
+            <path key={String(idx)} d={d} />
+          ))}
+        </svg>
+      );
+    }
+    root.render(<Icon />);
+    const svg = container.querySelector("svg") as FakeElement;
+    const pathNodes = svg.querySelectorAll("path");
+    assert.equal(pathNodes.length, 2);
+    for (const p of pathNodes) {
+      assert.equal(p.namespaceURI, "http://www.w3.org/2000/svg");
+    }
+  } finally {
+    globals.restore();
+  }
+});
+
+
 
 
 

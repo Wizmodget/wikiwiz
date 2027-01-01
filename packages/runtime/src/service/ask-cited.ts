@@ -201,7 +201,7 @@ function stripMarkdownToPlainProse(
 function extractQueryTokens(query: string): readonly string[] {
   const tokens: string[] = [];
   const seen = new Set<string>();
-  for (const match of query.toLowerCase().matchAll(/[\p{L}\p{N}_-]+/gu)) {
+  for (const match of query.normalize("NFKC").toLowerCase().matchAll(/[\p{L}\p{M}\p{N}_-]+/gu)) {
     const token = match[0];
     if (token.length < 2 || STOP_WORDS.has(token) || seen.has(token)) {
       continue;
@@ -318,10 +318,11 @@ function clampSentence(raw: string, maxChars: number): string {
     return "";
   }
   if (cleaned.length <= maxChars) {
-    return /[.!?]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
+    return /[.!?。！？।॥؟]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
   }
   // Prefer breaking at a sentence boundary when available within budget
-  const firstSentence = /^(.{30,}?[.!?])(?:\s|$)/u.exec(cleaned.slice(0, maxChars));
+  const firstSentence =
+    /^(.{16,}?(?:[.!?।॥؟](?=\s|$)|[。！？]))/u.exec(cleaned.slice(0, maxChars));
   if (firstSentence?.[1]) {
     return firstSentence[1].trim();
   }
@@ -566,7 +567,7 @@ function formatAnswerTextWithCitations(sentences: readonly CitedAnswerSentence[]
     .map((sentence) => {
       const marker = `[${sentence.citationNumbers.join(", ")}]`;
       const trimmed = sentence.text.trim();
-      const punctMatch = /([.!?])$/u.exec(trimmed);
+      const punctMatch = /([.!?。！？।॥؟])$/u.exec(trimmed);
       if (punctMatch?.[1]) {
         return `${trimmed.slice(0, -1)} ${marker}${punctMatch[1]}`;
       }
@@ -729,10 +730,11 @@ export function extractL1Summary(l1Digest: string, maxChars = 340): string {
   if (plain.length === 0) {
     return "";
   }
-  // Split ONLY on sentence-ending punctuation followed by whitespace + sentence start so periods
-  // inside `.wikiwiz/`, `Node.js`, `v0.1.0`, or `0.2.2-rc.1` are never mistaken for sentence ends.
+  // Split ONLY on sentence-ending punctuation followed by whitespace + sentence start (or CJK
+  // full-width sentence punctuation) so periods inside `.wikiwiz/`, `Node.js`, `v0.1.0`, or
+  // `0.2.2-rc.1` are never mistaken for sentence ends.
   const sentences = plain
-    .split(/(?<=[.!?])\s+(?=[A-Z0-9"`(\[])/u)
+    .split(/(?:(?<=[.!?।॥؟])\s+(?=[\p{Lu}\p{Lo}0-9"`(\[])|(?<=[。！？])\s*)/u)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 

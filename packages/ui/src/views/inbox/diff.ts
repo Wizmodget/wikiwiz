@@ -1502,7 +1502,9 @@ function firstPlainSentence(
   if (plain.length === 0) {
     return null;
   }
-  const sentence = (/^(.+?[.!?])(?=\s+[A-Z"'(0-9]|$)/u.exec(plain)?.[1] ?? plain).trim();
+  const sentence = (
+    /^(.+?(?:[.!?।॥؟](?=\s+[\p{Lu}\p{Lo}"'(0-9]|$)|[。！？]))/u.exec(plain)?.[1] ?? plain
+  ).trim();
   return sentence.length > 0 ? sentence : null;
 }
 

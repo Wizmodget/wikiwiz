@@ -6,14 +6,17 @@
  * **counts + IDs only** and fits them to the token ceiling, so it never reads a document body.
  * This module is the read-only bridge from a canonical `VaultSnapshot` to that input:
  *
- * 1. **Live nodes only** — `superseded` and `archived` nodes are excluded so the map can never
- *    advertise guidance a human already retired.
- * 2. **Landmines** — every live `landmine` node, because each one is a standing trap.
+ * 1. **Binding live nodes only (`classifyCheckConstraint`)** — `superseded`, `archived`, and
+ *    unratified (`exploratory` / `hypothesis`) nodes are excluded so the map never advertises
+ *    retired or uncertified guidance (`D003`).
+ * 2. **Landmines** — every live binding `landmine` node, because each one is a standing trap.
  * 3. **Ratified decisions** — `decision` nodes at `ratified-decision`.
- * 4. **Guarded areas** — per-area guardrail counts collapsed to stable area keys
- *    (`packages/dsh-plugin/**`, `domain:design`, `wiki/**`, …) via
- *    `summarizeGuardrailScopeCounts`, so a 200-node vault still reports **every** governed area
- *    inside the token ceiling with zero silent scope truncation.
+ * 4. **Guarded areas** — per-area guardrail counts across **every** binding guardrail kind
+ *    (`landmine`, `killed-approach`, `ratified-decision`, `spec` at `active-truth`, and
+ *    invariant-bearing nodes) collapsed to stable area keys (`packages/dsh-plugin/**`,
+ *    `domain:design`, `src/ui/**`, …) via `summarizeGuardrailScopeCounts`, so `SessionStart`
+ *    agrees 1:1 with `wikiwiz_check` and never hides an area governed only by a `killed-approach`
+ *    or `spec` (`D008`).
  *
  * Determinism: IDs are ID-sorted and de-duplicated and area keys are count/slug sorted, so the
  * same catalog always renders the exact same tripwire text (`mapDigest` stable, 100% KV-cache
@@ -22,7 +25,8 @@
 
 import { summarizeGuardrailScopeCounts } from "./prompts.js";
 import type { TripwireScopeCountEntry } from "./prompts.js";
-import type { ScopeSelector, VaultSnapshot, WikiNode } from "@wikiwiz/core";
+import { classifyCheckConstraint } from "./tools/check.js";
+import type { ScopeSelector, VaultSnapshot } from "@wikiwiz/core";
 
 /** Read-only guardrail catalog consumed by {@link formatStaticTurn1TripwireMap}. */
 export interface WikiWizTripwireCatalog {
@@ -36,7 +40,7 @@ export interface WikiWizTripwireCatalog {
   readonly governedScopes: readonly ScopeSelector[];
   /** Grouped guardrail counts per governed area/domain (`D008` scale-invariant summary). */
   readonly scopeCounts: readonly TripwireScopeCountEntry[];
-  /** Total live guardrails (landmines + ratified decisions) across the vault. */
+  /** Total live binding guardrails (landmines, killed approaches, ratified decisions, specs, invariants) across the vault. */
   readonly totalGuardrailCount: number;
   /** Total live `landmine` nodes across the vault (uncapped, unlike `landmineIds`). */
   readonly totalLandmineCount: number;
@@ -44,21 +48,11 @@ export interface WikiWizTripwireCatalog {
   readonly totalDecisionCount: number;
 }
 
-/** Statuses a retired document can carry; neither may appear in a tripwire map. */
-const RETIRED_STATUSES: ReadonlySet<WikiNode["status"]> = new Set<WikiNode["status"]>([
-  "superseded",
-  "archived",
-]);
-
 /** Upper bound on IDs handed to the formatter (it still fits them to the token budget). */
 const MAX_TRIPWIRE_IDS_PER_KIND = 64 as const;
 
 /** Upper bound on governed scope hints (the formatter truncates further as needed). */
 const MAX_GOVERNED_SCOPES = 24 as const;
-
-function isLive(node: WikiNode): boolean {
-  return !RETIRED_STATUSES.has(node.status);
-}
 
 function sortedUnique(values: readonly string[]): readonly string[] {
   return [...new Set(values)].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
@@ -88,19 +82,16 @@ export function buildWikiWizTripwireCatalog(snapshot: VaultSnapshot): WikiWizTri
   const guardrails: Array<{ readonly scopes: readonly string[]; readonly isLandmine: boolean }> = [];
 
   for (const node of snapshot.nodes) {
-    if (!isLive(node)) {
+    const kind = classifyCheckConstraint(node);
+    if (kind === null) {
       continue;
     }
-    let isLandmine: boolean;
-    if (node.type === "landmine") {
+    if (kind === "landmine") {
       landmines.push(node.id);
-      isLandmine = true;
-    } else if (node.type === "decision" && node.status === "ratified-decision") {
+    } else if (kind === "ratified-decision") {
       decisions.push(node.id);
-      isLandmine = false;
-    } else {
-      continue;
     }
+    const isLandmine = kind === "landmine" || kind === "killed-approach";
     guardrails.push({
       scopes: nodeScopesToStrings(node.scopes),
       isLandmine,
@@ -123,7 +114,7 @@ export function buildWikiWizTripwireCatalog(snapshot: VaultSnapshot): WikiWizTri
     decisionIds: sortedUnique(decisions).slice(0, MAX_TRIPWIRE_IDS_PER_KIND),
     governedScopes: sortedUnique(domains).slice(0, MAX_GOVERNED_SCOPES) as readonly ScopeSelector[],
     scopeCounts,
-    totalGuardrailCount: totalLandmineCount + totalDecisionCount,
+    totalGuardrailCount: guardrails.length,
     totalLandmineCount,
     totalDecisionCount,
   };

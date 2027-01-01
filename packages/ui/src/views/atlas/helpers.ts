@@ -802,7 +802,7 @@ export function buildDraftSeedInitialValues(seed: WikiWizDraftSeed): DraftSeedEd
     (candidateNodeType === "spec" ? "New specification" : "New working note");
   const slugBase = title
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/gu, "")
     .slice(0, 40);
   const prefix = candidateNodeType === "spec" ? "spec" : candidateNodeType === "note" ? "note" : candidateNodeType;

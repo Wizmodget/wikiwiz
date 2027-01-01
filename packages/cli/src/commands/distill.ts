@@ -22,6 +22,9 @@
  * (which computes candidates without staging), and the LLM path stops after discovery.
  */
 
+import fs from "node:fs";
+import * as path from "node:path";
+
 import {
   CompositeSessionTrajectorySource,
   createDailyHarvester,
@@ -38,16 +41,30 @@ import type {
 import {
   HOST_TOOL_READ_MODE,
   createByokLlmAdapter,
+  createCredentialVault,
+  createGlobalAiSettingsStore,
+  createHostAgentCliAdapter,
   createHostNeutralSessionDistiller,
   createNoopLlmAdapter,
+  createTwoPlaneLlmAdapters,
   createWikiWizAiSettingsStore,
+  detectAvailableHostAgentCli,
+  evaluateAutoSweepEligibility,
+  isWikiWizSweepSubprocess,
   openWorkspaceRuntime,
   readByokConfigFromEnv,
   readWorkspaceManifestAt,
   resolveCanonicalWorkspaceRoot,
+  resolveSweepVaultTarget,
+  resolveWikiWizHomeDir,
   WORKSPACE_MANIFEST_RELATIVE_PATH,
 } from "@wikiwiz/runtime";
-import type { HostNeutralDistillationResult, WikiWizLlmAdapter } from "@wikiwiz/runtime";
+import type {
+  AiGlobalSettings,
+  CredentialVault,
+  HostNeutralDistillationResult,
+  WikiWizLlmAdapter,
+} from "@wikiwiz/runtime";
 
 import { parseDistillArgs } from "../args.js";
 import type { DistillArgs, TranscriptHarnessOption } from "../args.js";
@@ -58,6 +75,10 @@ import {
   openWorkspaceSidecars,
   readCanonicalSnapshot,
 } from "../workspace.js";
+import {
+  spawnDetachedBackgroundSweep,
+  type SpawnDetachedBackgroundSweepInput,
+} from "./sweep.js";
 
 /** One session's outcome in a `wikiwiz distill --json` report. */
 export interface DistillSessionReport {
@@ -137,14 +158,60 @@ function includesHarness(
   return selector === "all" || selector === harnessId;
 }
 
-/** Resolves the opt-in LLM adapter (`D014`: inert unless a human enabled BYOK/Ollama). */
-function resolveDistillLlm(env: NodeJS.ProcessEnv): WikiWizLlmAdapter {
-  const config = readByokConfigFromEnv(env as Readonly<Record<string, string | undefined>>);
-  if (!config.enabled) {
+/**
+ * Resolves the opt-in LLM adapter for `wikiwiz distill` (`D014`, `D023`).
+ *
+ * Precedence:
+ * 1. Explicit legacy `WIKIWIZ_BYOK_*` env vars (headless CI / script compatibility).
+ * 2. Global `~/.wikiwiz/ai-settings.json` (`source: "ollama"` | `"api-key"` via OS `CredentialVault`
+ *    | explicitly saved `"host-builtin"` with an available host-agent CLI).
+ * 3. Otherwise `createNoopLlmAdapter()` (deterministic fallback, zero network calls).
+ */
+function resolveDistillLlm(input: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly workspacePath: string;
+  readonly globalSettings: AiGlobalSettings;
+  readonly globalSettingsExists: boolean;
+  readonly credentialVault: CredentialVault;
+}): WikiWizLlmAdapter {
+  const legacyConfig = readByokConfigFromEnv(
+    input.env as Readonly<Record<string, string | undefined>>,
+  );
+  if (legacyConfig.enabled) {
+    const adapter = createByokLlmAdapter({ config: legacyConfig });
+    return adapter.isAvailable() ? adapter : createNoopLlmAdapter();
+  }
+
+  const { globalSettings, globalSettingsExists, credentialVault } = input;
+  if (globalSettings.source === "off") {
     return createNoopLlmAdapter();
   }
-  const adapter = createByokLlmAdapter({ config });
-  return adapter.isAvailable() ? adapter : createNoopLlmAdapter();
+  if (globalSettings.source === "host-builtin" && !globalSettingsExists) {
+    // Default unconfigured state: stay deterministic with zero subprocess spawns or network calls.
+    return createNoopLlmAdapter();
+  }
+
+  const hostAgentAdapter =
+    globalSettings.source === "host-builtin" && globalSettingsExists
+      ? (() => {
+          const spec = detectAvailableHostAgentCli({ env: input.env });
+          if (spec === null) {
+            return undefined;
+          }
+          return createHostAgentCliAdapter({
+            spec,
+            env: input.env,
+            cwd: input.workspacePath,
+          });
+        })()
+      : undefined;
+
+  const { planeA } = createTwoPlaneLlmAdapters({
+    globalSettings,
+    credentialVault,
+    ...(hostAgentAdapter !== undefined ? { hostAgentAdapter } : {}),
+  });
+  return planeA.isAvailable() ? planeA : createNoopLlmAdapter();
 }
 
 function formatDistillReport(report: DistillReport): string {
@@ -184,7 +251,11 @@ async function runLlmDistillation(
   input: {
     readonly args: DistillArgs;
     readonly workspacePath: string;
+    readonly projectRoot: string;
     readonly llm: WikiWizLlmAdapter;
+    readonly env: NodeJS.ProcessEnv;
+    readonly credentialVault: CredentialVault;
+    readonly userHomeDir?: string;
   },
 ): Promise<{ sessions: DistillSessionReport[]; summaries: readonly DshSessionTrajectorySummary[] }> {
   const adapters = defaultTranscriptAdapters().filter((adapter) =>
@@ -196,27 +267,43 @@ async function runLlmDistillation(
     llm: input.llm,
     producerId: "cli:distill",
     modelTier: "economy",
-    aiSettings: createWikiWizAiSettingsStore(),
+    aiSettings: createWikiWizAiSettingsStore({
+      env: input.env,
+      credentialVault: input.credentialVault,
+      useGlobalDefaults: true,
+    }),
   });
 
   const sessionReports: DistillSessionReport[] = [];
   const summaries: DshSessionTrajectorySummary[] = [];
   const limit = input.args.maxSessions ?? DEFAULT_DISTILL_SESSION_LIMIT;
 
+  const scanRoots = [...new Set([input.projectRoot, input.workspacePath])];
+  const seenSessionKeys = new Set<string>();
+
   for (const adapter of adapters) {
-    let artifacts: Awaited<ReturnType<typeof adapter.discoverSessions>>;
-    try {
-      artifacts = await adapter.discoverSessions({
-        workspaceRoot: input.workspacePath,
-        ...(input.args.sessionId !== undefined ? { sessionId: input.args.sessionId } : {}),
-        ...(input.args.sinceIso !== undefined ? { sinceIso: input.args.sinceIso } : {}),
-        limit,
-      });
-    } catch {
-      // A broken harness installation must not fail the whole run.
-      continue;
+    const discoveredArtifacts: Awaited<ReturnType<typeof adapter.discoverSessions>>[number][] = [];
+    for (const scanRoot of scanRoots) {
+      try {
+        const found = await adapter.discoverSessions({
+          workspaceRoot: scanRoot,
+          ...(input.args.sessionId !== undefined ? { sessionId: input.args.sessionId } : {}),
+          ...(input.args.sinceIso !== undefined ? { sinceIso: input.args.sinceIso } : {}),
+          ...(input.userHomeDir !== undefined ? { homeDir: input.userHomeDir } : {}),
+          limit,
+        });
+        for (const artifact of found) {
+          const key = `${adapter.harnessId}:${artifact.sessionId}`;
+          if (!seenSessionKeys.has(key)) {
+            seenSessionKeys.add(key);
+            discoveredArtifacts.push(artifact);
+          }
+        }
+      } catch {
+        // A broken harness installation must not fail the whole run.
+      }
     }
-    for (const artifact of artifacts.slice(0, limit)) {
+    for (const artifact of discoveredArtifacts.slice(0, limit)) {
       let slice;
       try {
         slice = await adapter.readIncrementalSlice(artifact, -1);
@@ -280,7 +367,9 @@ async function runLlmDistillation(
 async function runDeterministicDistillation(input: {
   readonly args: DistillArgs;
   readonly workspacePath: string;
+  readonly projectRoot: string;
   readonly dryRun: boolean;
+  readonly userHomeDir?: string;
 }): Promise<{
   sessions: readonly DistillSessionReport[];
   stagedProposals: readonly StagedProposalRecord[];
@@ -290,15 +379,33 @@ async function runDeterministicDistillation(input: {
   const adapters = defaultTranscriptAdapters().filter((adapter) =>
     includesHarness(input.args.harness, adapter.harnessId),
   );
-  const composite = new CompositeSessionTrajectorySource({ adapters });
+  const composite = new CompositeSessionTrajectorySource({
+    adapters,
+    ...(input.userHomeDir !== undefined ? { homeDir: input.userHomeDir } : {}),
+  });
   const limit = input.args.maxSessions ?? DEFAULT_DISTILL_SESSION_LIMIT;
+  const scanRoots = [...new Set([input.projectRoot, input.workspacePath])];
   const scopedSource: SessionTrajectorySourceContract = {
     async scanTrajectories(options: SessionTrajectoryScanOptions) {
-      const summaries = await composite.scanTrajectories({ ...options, limit });
+      const seenIds = new Set<string>();
+      const collected: DshSessionTrajectorySummary[] = [];
+      for (const scanRoot of scanRoots) {
+        const summaries = await composite.scanTrajectories({
+          ...options,
+          workspaceRoot: scanRoot,
+          limit,
+        });
+        for (const summary of summaries) {
+          if (!seenIds.has(summary.sessionId)) {
+            seenIds.add(summary.sessionId);
+            collected.push(summary);
+          }
+        }
+      }
       const sessionId = input.args.sessionId;
       return sessionId === undefined
-        ? summaries
-        : summaries.filter((summary) => summary.sessionId === sessionId);
+        ? collected.slice(0, limit)
+        : collected.filter((summary) => summary.sessionId === sessionId);
     },
   };
 
@@ -373,7 +480,10 @@ function extractNoAdapterHarnessArg(argv: readonly string[]): {
 export async function runDistillCommand(
   argv: readonly string[],
   io: CliStreams,
-  dependencies: { readonly env?: NodeJS.ProcessEnv } = {},
+  dependencies: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly spawnBackgroundSweep?: (input: SpawnDetachedBackgroundSweepInput) => boolean;
+  } = {},
 ): Promise<number> {
   const { normalizedArgv, noAdapterHarness } = extractNoAdapterHarnessArg(argv);
   const args = parseDistillArgs(normalizedArgv, io.cwd);
@@ -382,8 +492,31 @@ export async function runDistillCommand(
     return 0;
   }
 
-  const workspacePath = resolveCanonicalWorkspaceRoot(args.workspaceRoot);
-  if (workspacePath === null) {
+  const env = dependencies.env ?? process.env;
+  if (isWikiWizSweepSubprocess(env)) {
+    const emptyReport: DistillReport = {
+      workspacePath: args.workspaceRoot,
+      mode: "deterministic",
+      harness: noAdapterHarness ?? args.harness,
+      sessionsScanned: 0,
+      sessions: [],
+      stagedProposals: [],
+      candidatePaths: [],
+      dryRun: args.dryRun,
+      networkCalls: 0,
+    };
+    if (args.json) {
+      io.stdout.write(jsonDocument(emptyReport));
+    }
+    return 0;
+  }
+
+  const homeDir = resolveWikiWizHomeDir(env);
+  const sweepTarget = resolveSweepVaultTarget(args.workspaceRoot, { homeDir, env });
+  const workspacePath =
+    sweepTarget?.vaultRoot ?? resolveCanonicalWorkspaceRoot(args.workspaceRoot, { homeDir });
+  const projectRoot = sweepTarget?.projectRoot ?? workspacePath;
+  if (workspacePath === null || projectRoot === null) {
     io.stderr.write(
       `wikiwiz distill: "${args.workspaceRoot}" is not an initialized WikiWiz vault (missing ${WORKSPACE_MANIFEST_RELATIVE_PATH})\n`,
     );
@@ -396,8 +529,35 @@ export async function runDistillCommand(
     return 1;
   }
 
-  const env = dependencies.env ?? process.env;
-  const llm = resolveDistillLlm(env);
+  const credentialVault = createCredentialVault({ env });
+  const globalAiStore = createGlobalAiSettingsStore({ env, credentialVault });
+  const globalSettingsExists = fs.existsSync(globalAiStore.getPersistencePath());
+  const globalSettings = await globalAiStore.read();
+
+  if (!globalSettings.autoReviewFinishedChats) {
+    const report: DistillReport = {
+      workspacePath,
+      mode: "deterministic",
+      harness: noAdapterHarness ?? args.harness,
+      sessionsScanned: 0,
+      sessions: [],
+      stagedProposals: [],
+      candidatePaths: [],
+      dryRun: args.dryRun,
+      note: "Auto-review finished chats is disabled in global AI settings (~/.wikiwiz/ai-settings.json); skipping distillation.",
+      networkCalls: 0,
+    };
+    io.stdout.write(args.json ? jsonDocument(report) : formatDistillReport(report));
+    return 0;
+  }
+
+  const llm = resolveDistillLlm({
+    env,
+    workspacePath,
+    globalSettings,
+    globalSettingsExists,
+    credentialVault,
+  });
   const mode: DistillReport["mode"] = llm.isAvailable() ? "llm" : "deterministic";
 
   if (noAdapterHarness !== null) {
@@ -421,21 +581,60 @@ export async function runDistillCommand(
   let stagedProposals: readonly StagedProposalRecord[] = [];
   let candidatePaths: readonly string[] = [];
   let sessionsScanned = 0;
+  const userHomeDir =
+    typeof env["HOME"] === "string" && env["HOME"].trim().length > 0
+      ? path.resolve(env["HOME"].trim())
+      : undefined;
 
   if (mode === "llm") {
-    const result = await runLlmDistillation({ args, workspacePath, llm });
+    const result = await runLlmDistillation({
+      args,
+      workspacePath,
+      projectRoot,
+      llm,
+      env,
+      credentialVault,
+      ...(userHomeDir !== undefined ? { userHomeDir } : {}),
+    });
     sessions = result.sessions;
     sessionsScanned = result.sessions.length;
   } else {
     const result = await runDeterministicDistillation({
       args,
       workspacePath,
+      projectRoot,
       dryRun: args.dryRun,
+      ...(userHomeDir !== undefined ? { userHomeDir } : {}),
     });
     sessions = result.sessions;
     stagedProposals = result.stagedProposals;
     candidatePaths = result.candidatePaths;
     sessionsScanned = Math.max(result.sessionsScanned, result.sessions.length);
+  }
+
+  // Layer B (`D023` §6): after distillation closes sidecars, check the 10-minute `session-end`
+  // cooldown (including bounded transcript mtime check for this harness) and spawn the detached
+  // full `wikiwiz sweep` worker without blocking the `SessionEnd` hook timeout.
+  if (!args.dryRun && !args.json) {
+    try {
+      const eligibility = await evaluateAutoSweepEligibility({
+        workspacePath,
+        trigger: "session-end",
+        ...(args.harness !== "all" ? { harnessId: args.harness } : {}),
+        ...(userHomeDir !== undefined ? { userHomeDir } : {}),
+        env,
+      });
+      if (eligibility.eligible) {
+        const spawner = dependencies.spawnBackgroundSweep ?? spawnDetachedBackgroundSweep;
+        spawner({
+          workspacePath: eligibility.vaultRoot ?? workspacePath,
+          trigger: "session-end",
+          env,
+        });
+      }
+    } catch {
+      // Best-effort background sweep trigger must never break `wikiwiz distill`.
+    }
   }
 
   const report: DistillReport = {

@@ -1,6 +1,6 @@
 # WikiWiz by Wizmodget for Code-OSS editors
 
-**English** | [简体中文](https://github.com/Wizmodget/wikiwiz/blob/main/README.zh-CN.md)
+**English** | [简体中文](https://github.com/Wizmodget/wikiwiz/blob/main/README.zh-CN.md) | [हिन्दी](https://github.com/Wizmodget/wikiwiz/blob/main/README.hi.md) | [Español](https://github.com/Wizmodget/wikiwiz/blob/main/README.es.md) | [Français](https://github.com/Wizmodget/wikiwiz/blob/main/README.fr.md) | [العربية](https://github.com/Wizmodget/wikiwiz/blob/main/README.ar.md) | [Deutsch](https://github.com/Wizmodget/wikiwiz/blob/main/README.de.md) | [日本語](https://github.com/Wizmodget/wikiwiz/blob/main/README.ja.md) | [한국어](https://github.com/Wizmodget/wikiwiz/blob/main/README.ko.md) | [Tiếng Việt](https://github.com/Wizmodget/wikiwiz/blob/main/README.vi.md)
 
 **Zero cloud sync. Zero telemetry. 100% Free locally (Paid Tier: None).**
 
@@ -46,14 +46,15 @@ This `.vsix` extension provides the native editor UI (`VS Code Extension (.vsix)
 | --- | --- | --- | --- | --- | --- | --- |
 | **VS Code (Copilot Agent Mode)** (`vscode`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Not exposed by host | VS Code Extension (`.vsix`) |
 | **Google Antigravity 2.0** (`antigravity`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
+| **ChatGPT / Codex (Desktop & CLI)** (`codex`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | MCP App UI |
 | **DeepSeek Harness (DSH)** (`dsh`) | In-process | Native Hook | Native Hook | Native Hook | Native Adapter | Native UI |
 
-### Headless (MCP + Hooks, no built-in UI)
+### Headless (MCP + Hooks, or MCP + In-Chat UI without Sidebar Pin)
 
 | Harness | MCP Tools | Turn-1 Context | Pre-Edit Guardrails | Auto-Capture / Stop | Transcript Distill | Native UI |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Claude Code (CLI)** (`claude-code`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
-| **Codex (CLI & Desktop)** (`codex`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
+| **Claude Desktop (Chat & Code)** (`claude-desktop`) | 6 MCP tools | MCP Fallback | Not exposed by host | MCP Fallback | Not exposed by host | MCP App UI (in-chat / side panel) |
 | **Grok Build Desktop (formerly Cursor)** (`cursor`) | 6 MCP tools | Native Hook | Native Hook | Native Hook | Native Adapter | Not exposed by host |
 | **Grok Build CLI** (`grok-build`) | 6 MCP tools | Native Hook | Native Hook | Skill Fallback | Not exposed by host | Not exposed by host |
 | **AWS Kiro** (`kiro`) | 6 MCP tools | MCP Fallback | Native Hook | Native Hook | Not exposed by host | Not exposed by host |

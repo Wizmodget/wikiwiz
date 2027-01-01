@@ -24,6 +24,11 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { encodeClaudeProjectKey } from "@wikiwiz/core";
+import {
+  resolveCanonicalProjectRoot,
+  upsertStorageBinding,
+  writeStorageBindings,
+} from "@wikiwiz/runtime";
 
 import type { DistillReport } from "./commands/distill.js";
 import type { DoctorReport } from "./commands/doctor.js";
@@ -604,5 +609,135 @@ describe("wikiwiz doctor (D015)", () => {
     assert.equal(report.probes.preToolUse.deny, true);
     assert.match(report.probes.preToolUse.detail, /doctor-probe\.html/u);
     assert.equal(report.pillars.find((pillar) => pillar.id === 2)?.status, "pass");
+  });
+
+  it("resolves managed-separate vaults from both the code repo and its linked Git worktree (WOS-224)", (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wos224-doctor-ms-")));
+    t.after(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const home = path.join(root, "home");
+    const wikiwizHome = path.join(home, ".wikiwiz");
+    const codeRepo = path.join(root, "code-repo");
+    const worktree = path.join(root, "code-repo-wt");
+    const vaultDir = path.join(wikiwizHome, "vaults", "code-repo-managed");
+    fs.mkdirSync(codeRepo, { recursive: true });
+    fs.mkdirSync(vaultDir, { recursive: true });
+
+    // Seed code repo + linked worktree (no .wikiwiz/ inside codeRepo).
+    fs.writeFileSync(path.join(codeRepo, "README.md"), "# Code Repo\n", "utf8");
+    execFileSync("git", ["init", "-q", "-b", "main", codeRepo], { encoding: "utf8" });
+    commitAll(codeRepo, "seed code repo");
+    git(codeRepo, ["worktree", "add", "-q", "-b", "feature/doctor-wt", worktree, "main"]);
+
+    // Seed managed vault with a landmine so PreToolUse deny probe exercises it.
+    fs.mkdirSync(path.join(vaultDir, ".wikiwiz"), { recursive: true });
+    for (const typeDir of ["home", "architecture", "landmine", "notes"]) {
+      fs.mkdirSync(path.join(vaultDir, "wiki", typeDir), { recursive: true });
+    }
+    fs.writeFileSync(path.join(vaultDir, ".wikiwiz", "config.yaml"), MANIFEST_YAML, "utf8");
+    fs.writeFileSync(
+      path.join(vaultDir, "wiki", "home", "home.md"),
+      nodeMarkdown({
+        id: "home",
+        type: "home",
+        title: "Home",
+        scopes: ["domain:fixture"],
+        body: "Managed-separate home.",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(vaultDir, "wiki", "landmine", "landmine-doctor.md"),
+      nodeMarkdown({
+        id: "landmine-doctor",
+        type: "landmine",
+        title: "Doctor probe landmine",
+        scopes: ["path:src/**"],
+        body: "Deny first edit until checked.",
+      }),
+      "utf8",
+    );
+    execFileSync("git", ["init", "-q", "-b", "main", vaultDir], { encoding: "utf8" });
+    commitAll(vaultDir, "seed managed vault");
+
+    // Bind codeRepo -> vaultDir in isolated $WIKIWIZ_HOME/storage-bindings.json.
+    const canonical = resolveCanonicalProjectRoot(codeRepo);
+    const bindingsDoc = upsertStorageBinding(
+      { version: 1, bindings: [] },
+      {
+        canonicalProjectKey: canonical.canonicalProjectKey,
+        projectRoot: canonical.projectRoot,
+        workspaceId: "d015-cli-fixture",
+        isGitRepo: true,
+        mode: "managed-separate",
+        managedVaultPath: vaultDir,
+        updatedAt: new Date().toISOString(),
+      },
+    );
+    writeStorageBindings(bindingsDoc, { homeDir: wikiwizHome });
+    assert.equal(fs.existsSync(path.join(codeRepo, ".wikiwiz")), false);
+
+    // Install claude-code so doctor is healthy.
+    const fixture: CliFixture = { dir: vaultDir, home };
+    const install = runCli(fixture, [
+      "install",
+      "claude-code",
+      "--workspace",
+      vaultDir,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(install.status, 0, install.stderr);
+
+    for (const target of [codeRepo, worktree]) {
+      const run = runCli(fixture, ["doctor", "--workspace", target, "--json"]);
+      assert.equal(run.status, 0, `doctor failed for ${target}: ${run.stdout}\n${run.stderr}`);
+      const report = JSON.parse(run.stdout) as DoctorReport;
+      assert.equal(report.healthy, true);
+      assert.equal(report.workspacePath, vaultDir);
+      assert.equal(report.workspaceId, "d015-cli-fixture");
+      assert.equal(report.boundaryMode, "walled-garden");
+      assert.equal(report.probes.preToolUse.allow, true);
+      assert.equal(report.probes.preToolUse.deny, true);
+      assert.match(report.probes.preToolUse.detail, /doctor-probe\.ts/u);
+      assert.ok(report.vaultEntropy !== null, "vaultEntropy must be populated for managed-separate");
+    }
+  });
+
+  it("reports instructionsNeutral=true when unpinned, omits Scripts/smoke-harness.sh, and maps grok-build planes (WOS-224)", (t) => {
+    const fixture = seedCliVault(t);
+    const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wos224-doctor-outside-")));
+    t.after(() => {
+      fs.rmSync(outside, { recursive: true, force: true });
+    });
+
+    const install = runCli(fixture, [
+      "install",
+      "claude-code",
+      "--workspace",
+      fixture.dir,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(install.status, 0, install.stderr);
+
+    const run = runCli(fixture, ["doctor", "--workspace", outside, "--json"]);
+    assert.equal(run.status, 0, `doctor failed outside vault: ${run.stdout}\n${run.stderr}`);
+    const report = JSON.parse(run.stdout) as DoctorReport;
+    assert.equal(report.workspacePath, null);
+    assert.equal(report.mcpHandshake.ok, true);
+    assert.equal(report.mcpHandshake.instructionsNeutral, true);
+
+    const pillar6 = report.pillars.find((pillar) => pillar.id === 6);
+    assert.ok(pillar6 !== undefined);
+    assert.equal(pillar6.detail.includes("Scripts/smoke-harness.sh"), false);
+
+    const grok = report.capabilityMatrix.find((row) => row.harness === "grok-build");
+    assert.ok(grok !== undefined, "grok-build must appear in capabilityMatrix");
+    assert.equal(grok.planeA, "coding-agent-handoff");
+    assert.equal(grok.planeB, "coding-agent-handoff");
   });
 });

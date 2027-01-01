@@ -41,7 +41,13 @@ import {
   type InboxMessageKey,
   type InboxTranslateFn,
 } from "./messages.js";
-import { INBOX_LIST_LIMIT, ProposalQueue } from "./queue.js";
+import {
+  INBOX_LIST_LIMIT,
+  ProposalQueue,
+  type InboxCombineMode,
+  type InboxCombineOutcome,
+} from "./queue.js";
+import type { HostCopyTextFn } from "../../design-system/clipboard.js";
 import { mountInboxStyles } from "./styles.js";
 
 /**
@@ -114,6 +120,8 @@ export {
   ProposalQueueCard,
 } from "./queue.js";
 export type {
+  InboxCombineMode,
+  InboxCombineOutcome,
   ProposalQueueCardProps,
   ProposalQueueProps,
 } from "./queue.js";
@@ -179,6 +187,89 @@ function describeError(error: unknown): string {
     return error.message;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+function areStringArraysEqual(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined,
+): boolean {
+  const listA = Array.isArray(a) ? a : [];
+  const listB = Array.isArray(b) ? b : [];
+  if (listA.length !== listB.length) {
+    return false;
+  }
+  for (let i = 0; i < listA.length; i += 1) {
+    if (listA[i] !== listB[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areProposalCountsEqual(
+  a: Readonly<Record<ProposalStatus, number>> | null,
+  b: Readonly<Record<ProposalStatus, number>> | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.pending === b.pending &&
+    a.accepted === b.accepted &&
+    a["edited-and-accepted"] === b["edited-and-accepted"] &&
+    a.rejected === b.rejected &&
+    a.superseded === b.superseded
+  );
+}
+
+function areInboxItemsEquivalent(
+  a: readonly InboxProposalItem[],
+  b: readonly InboxProposalItem[],
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (!left || !right) {
+      return false;
+    }
+    if (
+      left.proposal.proposalId !== right.proposal.proposalId ||
+      left.proposal.status !== right.proposal.status ||
+      left.proposal.updatedAt !== right.proposal.updatedAt ||
+      left.proposal.proposedMarkdown !== right.proposal.proposedMarkdown ||
+      left.proposal.rationale !== right.proposal.rationale ||
+      (left.baseFreshness ?? null) !== (right.baseFreshness ?? null) ||
+      (left.currentHeadSha256 ?? null) !== (right.currentHeadSha256 ?? null) ||
+      (left.currentTargetNode?.contentSha256 ?? null) !==
+        (right.currentTargetNode?.contentSha256 ?? null) ||
+      ((left as { readonly rebaseStatus?: string }).rebaseStatus ?? null) !==
+        ((right as { readonly rebaseStatus?: string }).rebaseStatus ?? null) ||
+      ((left as { readonly headContentSha256?: string | null }).headContentSha256 ?? null) !==
+        ((right as { readonly headContentSha256?: string | null }).headContentSha256 ?? null) ||
+      ((left as { readonly autoMergedSectionCount?: number }).autoMergedSectionCount ?? 0) !==
+        ((right as { readonly autoMergedSectionCount?: number }).autoMergedSectionCount ?? 0) ||
+      ((left as { readonly conflictSections?: readonly unknown[] }).conflictSections?.length ?? 0) !==
+        ((right as { readonly conflictSections?: readonly unknown[] }).conflictSections?.length ?? 0) ||
+      (left.briefV2?.reasonPill ?? null) !== (right.briefV2?.reasonPill ?? null) ||
+      (left.briefV2?.summary ?? null) !== (right.briefV2?.summary ?? null) ||
+      (left.briefV2?.originLabel ?? null) !== (right.briefV2?.originLabel ?? null) ||
+      (left.briefV2?.userDirectedQuote ?? null) !== (right.briefV2?.userDirectedQuote ?? null) ||
+      !areStringArraysEqual(left.briefV2?.impactLines, right.briefV2?.impactLines) ||
+      !areStringArraysEqual(left.proposal.replacesProposalIds, right.proposal.replacesProposalIds)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isTextEntryTarget(target: EventTarget | null): boolean {
@@ -456,12 +547,29 @@ export interface InboxViewProps extends WikiWebInboxViewProps {
   readonly onOpenRecentChanges?: () => void;
   /** Optional direct-approve handler for Inbox cards (`D020`). */
   readonly onApproveDirectly?: (item: InboxProposalItem) => void | Promise<void>;
+  /** Optional batched direct-approve handler for same-doc groups (`WOS-196`). */
+  readonly onApproveGroupAll?: (group: InboxProposalGroup) => void | Promise<void>;
   /** Optional quick-dismiss handler for Inbox cards (`D020`). */
   readonly onQuickDismiss?: (item: InboxProposalItem) => void | Promise<void>;
+  /**
+   * Suppresses the redundant in-flow `ww-inbox-notice` status banner when the host shell
+   * already renders the non-layout-shifting floating Undo toast (`require-redundant-ui-and-copy-audit`).
+   * Recovery notices with interactive actions (e.g. restoring superseded combined drafts) remain visible.
+   */
+  readonly suppressInlineStatusNotice?: boolean;
   /** Optional `Edit & combine` handler for diverged Inbox cards (`WOS-192`). */
   readonly onEditCombine?: (item: InboxProposalItem) => void | Promise<void>;
-  /** Optional `✦ Draft combined` handoff for `team-conflict` / diverged drafts (`D020`, `WOS-192`). */
-  readonly onDraftCombined?: (item: InboxProposalItem) => void;
+  /** Optional `✦ Combine with AI` / `✦ Combine in chat` handler for conflicting drafts (`D020`, `D023`). */
+  readonly onDraftCombined?: (
+    item: InboxProposalItem,
+    siblingConflictingItems?: readonly InboxProposalItem[],
+  ) => void | InboxCombineOutcome | Promise<void | InboxCombineOutcome>;
+  /** Controls mode-aware combine label (`✦ Combine with AI` vs `✦ Combine in chat`). */
+  readonly combineMode?: InboxCombineMode;
+  readonly copyText?: HostCopyTextFn;
+  readonly preferHostCopyFirst?: boolean;
+  /** Optional handler restoring earlier superseded drafts when a combined draft is dismissed. */
+  readonly onRestoreSuperseded?: (combinedProposalId: string) => void | Promise<void>;
   /** Optional Undo callback for the post-approve Undo toast (`D018`). */
   readonly onUndoChange?: (changeId: string) => void | Promise<void>;
   /**
@@ -484,11 +592,17 @@ export function InboxView({
   onPendingCountChange,
   onOpenRecentChanges,
   onApproveDirectly,
+  onApproveGroupAll,
   onQuickDismiss,
   onEditCombine,
   onDraftCombined,
+  combineMode = "manual-prompt",
+  copyText,
+  preferHostCopyFirst = false,
+  onRestoreSuperseded,
   onUndoChange,
   externalRefreshNonce,
+  suppressInlineStatusNotice = false,
 }: InboxViewProps): JSX.Element {
   const tr = useMemo(() => createInboxTranslate(t, locale), [t, locale]);
 
@@ -499,12 +613,24 @@ export function InboxView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState<number>(0);
   const [openForm, setOpenForm] = useState<InboxOpenForm>(CLOSED_FORM);
-  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [busyProposalIds, setBusyProposalIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [lastApprovedChangeId, setLastApprovedChangeId] = useState<string | null>(null);
+  const [lastDismissedCombined, setLastDismissedCombined] = useState<{
+    readonly proposalId: string;
+    readonly replacedCount: number;
+  } | null>(null);
+  const submitting = busyProposalIds.size > 0;
 
-  // Latest-callback refs keep async load completion from re-triggering shell renders.
+  // Latest-callback & snapshot refs keep async completions atomic without redundant shell renders.
+  const itemsRef = useRef<readonly InboxProposalItem[]>(items);
+  itemsRef.current = items;
+  const countsRef = useRef<Readonly<Record<ProposalStatus, number>> | null>(counts);
+  countsRef.current = counts;
+  const lastReportedPendingRef = useRef<number | null>(null);
   const selectedProposalIdRef = useRef<string | null>(selectedProposalId);
   selectedProposalIdRef.current = selectedProposalId;
   const onSelectProposalRef = useRef(onSelectProposal);
@@ -512,6 +638,107 @@ export function InboxView({
   const onPendingCountChangeRef = useRef(onPendingCountChange);
   onPendingCountChangeRef.current = onPendingCountChange;
   const requestSeqRef = useRef(0);
+
+  const withBusyProposals = useCallback(
+    async (ids: readonly string[], run: () => Promise<void>): Promise<void> => {
+      if (ids.length === 0) {
+        await run();
+        return;
+      }
+      setBusyProposalIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) {
+          next.add(id);
+        }
+        return next;
+      });
+      try {
+        await run();
+      } finally {
+        setBusyProposalIds((prev) => {
+          let changed = false;
+          for (const id of ids) {
+            if (prev.has(id)) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) {
+            return prev;
+          }
+          const next = new Set(prev);
+          for (const id of ids) {
+            next.delete(id);
+          }
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  const removeProposalsOptimistically = useCallback(
+    (
+      removedIds: ReadonlySet<string>,
+      options?: { readonly invalidateInFlight?: boolean },
+    ): void => {
+      if (removedIds.size === 0) {
+        return;
+      }
+      if (options?.invalidateInFlight !== false) {
+        // Invalidate any pre-mutation background `proposals.list` in flight so it cannot
+        // briefly resurrect an already-resolved card before the post-mutation fetch lands.
+        requestSeqRef.current += 1;
+      }
+
+      const current = itemsRef.current;
+    const removedFirstIndex = current.findIndex((entry) =>
+      removedIds.has(entry.proposal.proposalId),
+    );
+    if (removedFirstIndex === -1) {
+      return;
+    }
+    const remaining = current.filter((entry) => !removedIds.has(entry.proposal.proposalId));
+    const removedPendingCount = current.reduce(
+      (sum, entry) =>
+        sum + (removedIds.has(entry.proposal.proposalId) && entry.proposal.status === "pending" ? 1 : 0),
+      0,
+    );
+
+    itemsRef.current = remaining;
+    setItems(remaining);
+
+    const prevCounts = countsRef.current;
+    const nextCounts =
+      prevCounts !== null
+        ? {
+            ...prevCounts,
+            pending: Math.max(0, prevCounts.pending - removedPendingCount),
+          }
+        : null;
+    if (nextCounts !== null) {
+      countsRef.current = nextCounts;
+      setCounts(nextCounts);
+    }
+
+    const nextPendingCount =
+      nextCounts !== null
+        ? nextCounts.pending
+        : remaining.filter((entry) => entry.proposal?.status === "pending").length;
+    if (lastReportedPendingRef.current !== nextPendingCount) {
+      lastReportedPendingRef.current = nextPendingCount;
+      onPendingCountChangeRef.current?.(nextPendingCount);
+    }
+
+    const currentSelected = selectedProposalIdRef.current;
+    if (currentSelected !== null && currentSelected !== undefined && removedIds.has(currentSelected)) {
+      const nextSelected =
+        remaining[Math.min(removedFirstIndex, remaining.length - 1)]?.proposal?.proposalId ?? null;
+      if (nextSelected !== currentSelected) {
+        onSelectProposalRef.current(nextSelected);
+      }
+    }
+  }, []);
 
   useEffect(() => mountInboxStyles(), []);
 
@@ -552,13 +779,22 @@ export function InboxView({
             ? nextCounts.pending
             : nextItems.filter((item) => item.proposal?.status === "pending").length;
 
-        setItems(nextItems);
-        setCounts(nextCounts);
+        if (!silent || !areInboxItemsEquivalent(itemsRef.current, nextItems)) {
+          itemsRef.current = nextItems;
+          setItems(nextItems);
+        }
+        if (!silent || !areProposalCountsEqual(countsRef.current, nextCounts)) {
+          countsRef.current = nextCounts;
+          setCounts(nextCounts);
+        }
         setAutoSavedTodayCount(nextAutoSaved);
         if (silent) {
           setLoadError(null);
         }
-        onPendingCountChangeRef.current?.(nextPendingCount);
+        if (lastReportedPendingRef.current !== nextPendingCount) {
+          lastReportedPendingRef.current = nextPendingCount;
+          onPendingCountChangeRef.current?.(nextPendingCount);
+        }
 
         const currentSelected = selectedProposalIdRef.current;
         const selectionStillPresent =
@@ -566,7 +802,10 @@ export function InboxView({
           currentSelected !== undefined &&
           nextItems.some((item) => item.proposal?.proposalId === currentSelected);
         if (!selectionStillPresent) {
-          onSelectProposalRef.current(nextItems[0]?.proposal?.proposalId ?? null);
+          const fallbackSelected = nextItems[0]?.proposal?.proposalId ?? null;
+          if (!silent || fallbackSelected !== currentSelected) {
+            onSelectProposalRef.current(fallbackSelected);
+          }
         }
       } catch (error) {
         if (requestSeq !== requestSeqRef.current) {
@@ -639,46 +878,56 @@ export function InboxView({
     activeItem !== null && activeItem.proposal.status === "pending" ? activeItem : null;
 
   const runReview = useCallback(
-    async (review: ProposalReviewInput, noticeKey: InboxMessageKey) => {
-      setSubmitting(true);
-      setActionError(null);
-      setNotice(null);
-      setLastApprovedChangeId(null);
-      try {
-        const result = await rpc.reviewProposal({
-          ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
-            ? { workspacePath: scope.workspacePath }
-            : {}),
-          review,
-        });
-        // Optimistically resolve the card so its approval actions cannot be re-triggered
-        // in the window before the refreshed `proposals.list` page lands.
-        setItems((current) =>
-          current.map((candidate) =>
-            candidate.proposal.proposalId === result.proposal.proposalId
-              ? { ...candidate, proposal: result.proposal }
-              : candidate,
-          ),
-        );
-        setOpenForm(CLOSED_FORM);
-        setNotice(tr(noticeKey));
-        const changeId = result.changeId ?? result.approveReceipt?.changeId ?? null;
-        if (review.decision !== "reject" && changeId !== null) {
-          setLastApprovedChangeId(changeId);
+    async (
+      review: ProposalReviewInput,
+      noticeKey: InboxMessageKey,
+      options?: { readonly forceNotice?: boolean },
+    ) => {
+      await withBusyProposals([review.proposalId], async () => {
+        setActionError(null);
+        if (!suppressInlineStatusNotice || lastDismissedCombined !== null) {
+          setNotice(null);
         }
-        setReloadToken((value) => value + 1);
+        setLastApprovedChangeId(null);
         try {
-          await navigation.refreshWorkspaceStatus();
-        } catch {
-          // The shell renders its own Host-status banner; a failed refresh must not mask success.
+          const result = await rpc.reviewProposal({
+            ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
+              ? { workspacePath: scope.workspacePath }
+              : {}),
+            review,
+          });
+          // Optimistically remove the resolved proposal in one atomic pass instead of
+          // morphing it into a transient resolved card and snapping it out on reload.
+          removeProposalsOptimistically(new Set([result.proposal.proposalId]));
+          setOpenForm(CLOSED_FORM);
+          if (!suppressInlineStatusNotice || options?.forceNotice === true) {
+            setNotice(tr(noticeKey));
+            const changeId = result.changeId ?? result.approveReceipt?.changeId ?? null;
+            if (review.decision !== "reject" && changeId !== null) {
+              setLastApprovedChangeId(changeId);
+            }
+          }
+          setReloadToken((value) => value + 1);
+          try {
+            await navigation.refreshWorkspaceStatus();
+          } catch {
+            // The shell renders its own Host-status banner; a failed refresh must not mask success.
+          }
+        } catch (error) {
+          setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
         }
-      } catch (error) {
-        setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
-      } finally {
-        setSubmitting(false);
-      }
+      });
     },
-    [rpc, scope.workspacePath, navigation, tr],
+    [
+      lastDismissedCombined,
+      navigation,
+      removeProposalsOptimistically,
+      rpc,
+      scope.workspacePath,
+      suppressInlineStatusNotice,
+      tr,
+      withBusyProposals,
+    ],
   );
 
   const openAcceptConfirm = useCallback(() => {
@@ -788,18 +1037,28 @@ export function InboxView({
         return;
       }
       if (onApproveDirectly) {
-        setSubmitting(true);
-        setActionError(null);
-        setNotice(null);
-        try {
-          await onApproveDirectly(item);
-          setNotice(tr("directApprovedNotice"));
-          setReloadToken((value) => value + 1);
-        } catch (error) {
-          setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
-        } finally {
-          setSubmitting(false);
-        }
+        await withBusyProposals([item.proposal.proposalId], async () => {
+          requestSeqRef.current += 1;
+          setActionError(null);
+          if (!suppressInlineStatusNotice || lastDismissedCombined !== null) {
+            setNotice(null);
+          }
+          setLastDismissedCombined(null);
+          try {
+            await onApproveDirectly(item);
+            removeProposalsOptimistically(new Set([item.proposal.proposalId]), {
+              invalidateInFlight: externalRefreshNonce === undefined,
+            });
+            if (!suppressInlineStatusNotice) {
+              setNotice(tr("directApprovedNotice"));
+            }
+            if (externalRefreshNonce === undefined) {
+              setReloadToken((value) => value + 1);
+            }
+          } catch (error) {
+            setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
+          }
+        });
         return;
       }
       const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
@@ -819,7 +1078,16 @@ export function InboxView({
         "directApprovedNotice",
       );
     },
-    [onApproveDirectly, runReview, tr],
+    [
+      externalRefreshNonce,
+      lastDismissedCombined,
+      onApproveDirectly,
+      removeProposalsOptimistically,
+      runReview,
+      suppressInlineStatusNotice,
+      tr,
+      withBusyProposals,
+    ],
   );
 
   const handleKeepBoth = useCallback(
@@ -845,65 +1113,131 @@ export function InboxView({
 
   const handleApproveGroupAll = useCallback(
     async (group: InboxProposalGroup) => {
-      setSubmitting(true);
-      setActionError(null);
-      setNotice(null);
-      try {
-        for (const item of group.items) {
-          if (onApproveDirectly) {
-            await onApproveDirectly(item);
-            continue;
-          }
-          const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
-          const headSha =
-            (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
-            item.currentHeadSha256 ??
-            null;
-          const isRebased = item.baseFreshness === "rebased" || rebaseStatus === "auto-rebased";
-          await rpc.reviewProposal({
-            ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
-              ? { workspacePath: scope.workspacePath }
-              : {}),
-            review: {
-              proposalId: item.proposal.proposalId,
-              decision: "accept",
-              reviewer: WIKIWEB_INBOX_REVIEWER,
-              approveDirectly: true,
-              ...(isRebased ? { resolution: "rebased" as const, expectedHeadSha256: headSha } : {}),
-            },
-          });
+      const groupIds = group.items.map((entry) => entry.proposal.proposalId);
+      await withBusyProposals(groupIds, async () => {
+        requestSeqRef.current += 1;
+        setActionError(null);
+        if (!suppressInlineStatusNotice || lastDismissedCombined !== null) {
+          setNotice(null);
         }
-        setNotice(tr("directApprovedNotice"));
-        setReloadToken((value) => value + 1);
+        setLastDismissedCombined(null);
+        const approvedIds = new Set<string>();
         try {
-          await navigation.refreshWorkspaceStatus();
-        } catch {
-          // Shell status refresh failure never masks approval success.
+          if (onApproveGroupAll) {
+            await onApproveGroupAll(group);
+            for (const id of groupIds) {
+              approvedIds.add(id);
+            }
+            removeProposalsOptimistically(approvedIds, {
+              invalidateInFlight: externalRefreshNonce === undefined,
+            });
+            if (!suppressInlineStatusNotice) {
+              setNotice(tr("directApprovedNotice"));
+            }
+            if (externalRefreshNonce === undefined) {
+              setReloadToken((value) => value + 1);
+            }
+            return;
+          }
+          for (const item of group.items) {
+            if (onApproveDirectly) {
+              await onApproveDirectly(item);
+              approvedIds.add(item.proposal.proposalId);
+              continue;
+            }
+            const rebaseStatus = (item as { readonly rebaseStatus?: string }).rebaseStatus;
+            const headSha =
+              (item as { readonly headContentSha256?: string | null }).headContentSha256 ??
+              item.currentHeadSha256 ??
+              null;
+            const isRebased = item.baseFreshness === "rebased" || rebaseStatus === "auto-rebased";
+            await rpc.reviewProposal({
+              ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
+                ? { workspacePath: scope.workspacePath }
+                : {}),
+              review: {
+                proposalId: item.proposal.proposalId,
+                decision: "accept",
+                reviewer: WIKIWEB_INBOX_REVIEWER,
+                approveDirectly: true,
+                ...(isRebased ? { resolution: "rebased" as const, expectedHeadSha256: headSha } : {}),
+              },
+            });
+            approvedIds.add(item.proposal.proposalId);
+          }
+          removeProposalsOptimistically(approvedIds);
+          if (!suppressInlineStatusNotice) {
+            setNotice(tr("directApprovedNotice"));
+          }
+          if (!onApproveDirectly || externalRefreshNonce === undefined) {
+            setReloadToken((value) => value + 1);
+          }
+          if (!onApproveDirectly) {
+            try {
+              await navigation.refreshWorkspaceStatus();
+            } catch {
+              // Shell status refresh failure never masks approval success.
+            }
+          }
+        } catch (error) {
+          if (approvedIds.size > 0) {
+            removeProposalsOptimistically(approvedIds);
+          }
+          setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
         }
-      } catch (error) {
-        setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
-      } finally {
-        setSubmitting(false);
-      }
+      });
     },
-    [navigation, onApproveDirectly, rpc, scope.workspacePath, tr],
+    [
+      externalRefreshNonce,
+      lastDismissedCombined,
+      navigation,
+      onApproveDirectly,
+      onApproveGroupAll,
+      removeProposalsOptimistically,
+      rpc,
+      scope.workspacePath,
+      suppressInlineStatusNotice,
+      tr,
+      withBusyProposals,
+    ],
   );
 
   const handleQuickDismiss = useCallback(
     async (item: InboxProposalItem) => {
+      const replacedCount = Array.isArray(item.proposal.replacesProposalIds)
+        ? item.proposal.replacesProposalIds.length
+        : 0;
+      const rememberRestore = () => {
+        setLastApprovedChangeId(null);
+        setLastDismissedCombined(
+          replacedCount > 0
+            ? { proposalId: item.proposal.proposalId, replacedCount }
+            : null,
+        );
+      };
       if (onQuickDismiss) {
-        setSubmitting(true);
-        setActionError(null);
-        setNotice(null);
-        try {
-          await onQuickDismiss(item);
-          setNotice(tr("rejectedNotice"));
-          setReloadToken((value) => value + 1);
-        } catch (error) {
-          setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
-        } finally {
-          setSubmitting(false);
-        }
+        await withBusyProposals([item.proposal.proposalId], async () => {
+          requestSeqRef.current += 1;
+          setActionError(null);
+          if (!suppressInlineStatusNotice || lastDismissedCombined !== null) {
+            setNotice(null);
+          }
+          try {
+            await onQuickDismiss(item);
+            removeProposalsOptimistically(new Set([item.proposal.proposalId]), {
+              invalidateInFlight: externalRefreshNonce === undefined,
+            });
+            rememberRestore();
+            if (!suppressInlineStatusNotice || replacedCount > 0) {
+              setNotice(tr("rejectedNotice"));
+            }
+            if (externalRefreshNonce === undefined) {
+              setReloadToken((value) => value + 1);
+            }
+          } catch (error) {
+            setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
+          }
+        });
         return;
       }
       await runReview(
@@ -914,10 +1248,70 @@ export function InboxView({
           reason: INLINE_QUICK_DISMISS_REASON,
         },
         "rejectedNotice",
+        { forceNotice: replacedCount > 0 },
       );
+      rememberRestore();
     },
-    [onQuickDismiss, runReview, tr],
+    [
+      externalRefreshNonce,
+      lastDismissedCombined,
+      onQuickDismiss,
+      removeProposalsOptimistically,
+      runReview,
+      suppressInlineStatusNotice,
+      tr,
+      withBusyProposals,
+    ],
   );
+
+  const handleRestoreSuperseded = useCallback(async () => {
+    if (lastDismissedCombined === null) {
+      return;
+    }
+    const target = lastDismissedCombined;
+    await withBusyProposals([target.proposalId], async () => {
+      setActionError(null);
+      try {
+        if (onRestoreSuperseded) {
+          await onRestoreSuperseded(target.proposalId);
+        } else if (typeof rpc.restoreSupersededProposals === "function") {
+          await rpc.restoreSupersededProposals({
+            ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
+              ? { workspacePath: scope.workspacePath }
+              : {}),
+            combinedProposalId: target.proposalId,
+            reviewer: WIKIWEB_INBOX_REVIEWER,
+          });
+        } else {
+          return;
+        }
+        setLastDismissedCombined(null);
+        setNotice(suppressInlineStatusNotice ? null : tr("combineRestoredNotice"));
+        if (!onRestoreSuperseded || externalRefreshNonce === undefined) {
+          setReloadToken((value) => value + 1);
+        }
+        if (!onRestoreSuperseded) {
+          try {
+            await navigation.refreshWorkspaceStatus();
+          } catch {
+            // Shell status refresh failure never masks restore success.
+          }
+        }
+      } catch (error) {
+        setActionError(`${tr("reviewErrorPrefix")} ${describeError(error)}`);
+      }
+    });
+  }, [
+    externalRefreshNonce,
+    lastDismissedCombined,
+    navigation,
+    onRestoreSuperseded,
+    rpc,
+    scope.workspacePath,
+    suppressInlineStatusNotice,
+    tr,
+    withBusyProposals,
+  ]);
 
   const handleOpenGroupInDoc = useCallback(
     (group: InboxProposalGroup) => {
@@ -939,35 +1333,48 @@ export function InboxView({
       return;
     }
     const changeId = lastApprovedChangeId;
-    setSubmitting(true);
-    setActionError(null);
-    try {
-      if (onUndoChange) {
-        await onUndoChange(changeId);
-      } else if (typeof rpc.undoChange === "function") {
-        await rpc.undoChange({
-          ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
-            ? { workspacePath: scope.workspacePath }
-            : {}),
-          changeId,
-        });
-      } else {
-        return;
-      }
-      setLastApprovedChangeId(null);
-      setNotice(tr("inlineUndoAppliedNotice"));
-      setReloadToken((value) => value + 1);
+    await withBusyProposals([`undo:${changeId}`], async () => {
+      setActionError(null);
       try {
-        await navigation.refreshWorkspaceStatus();
-      } catch {
-        // Shell status refresh failure never masks undo success.
+        if (onUndoChange) {
+          await onUndoChange(changeId);
+        } else if (typeof rpc.undoChange === "function") {
+          await rpc.undoChange({
+            ...(scope.workspacePath !== undefined && scope.workspacePath.length > 0
+              ? { workspacePath: scope.workspacePath }
+              : {}),
+            changeId,
+          });
+        } else {
+          return;
+        }
+        setLastApprovedChangeId(null);
+        setNotice(suppressInlineStatusNotice ? null : tr("inlineUndoAppliedNotice"));
+        if (!onUndoChange || externalRefreshNonce === undefined) {
+          setReloadToken((value) => value + 1);
+        }
+        if (!onUndoChange) {
+          try {
+            await navigation.refreshWorkspaceStatus();
+          } catch {
+            // Shell status refresh failure never masks undo success.
+          }
+        }
+      } catch (error) {
+        setActionError(`${tr("recentUndoErrorPrefix")} ${describeError(error)}`);
       }
-    } catch (error) {
-      setActionError(`${tr("recentUndoErrorPrefix")} ${describeError(error)}`);
-    } finally {
-      setSubmitting(false);
-    }
-  }, [lastApprovedChangeId, navigation, onUndoChange, rpc, scope.workspacePath, tr]);
+    });
+  }, [
+    externalRefreshNonce,
+    lastApprovedChangeId,
+    navigation,
+    onUndoChange,
+    rpc,
+    scope.workspacePath,
+    suppressInlineStatusNotice,
+    tr,
+    withBusyProposals,
+  ]);
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -1047,6 +1454,10 @@ export function InboxView({
   const canUndoNotice =
     lastApprovedChangeId !== null &&
     (onUndoChange !== undefined || typeof rpc.undoChange === "function");
+  const canRestoreSupersededNotice =
+    lastDismissedCombined !== null &&
+    (onRestoreSuperseded !== undefined ||
+      typeof rpc.restoreSupersededProposals === "function");
   const showRecentFooter = onOpenRecentChanges !== undefined || autoSavedTodayCount > 0;
   const pendingCount = counts?.pending ?? items.filter((i) => i.proposal.status === "pending").length;
   const pendingSubtitle =
@@ -1065,7 +1476,7 @@ export function InboxView({
       tabIndex={-1}
       onKeyDown={handleKeyDown}
     >
-      <header className="ww-inbox-queue-head">
+      <header key="inbox-head" className="ww-inbox-queue-head">
         <div>
           <h2 className="ww-inbox-heading">{tr("title")}</h2>
           <p className="ww-inbox-subtitle" data-inbox-subtitle="true">
@@ -1080,7 +1491,7 @@ export function InboxView({
       </header>
 
       {notice !== null ? (
-        <div className="ww-inbox-notice" role="status" data-inbox-notice="true">
+        <div key="inbox-notice" className="ww-inbox-notice" role="status" data-inbox-notice="true">
           <span>{notice}</span>
           {canUndoNotice ? (
             <button
@@ -1097,17 +1508,36 @@ export function InboxView({
               {tr("directApprovedUndoAction")}
             </button>
           ) : null}
+          {canRestoreSupersededNotice && lastDismissedCombined !== null ? (
+            <button
+              type="button"
+              className="ww-btn ww-inbox-card-btn"
+              data-action="restore-superseded-proposals"
+              data-combined-proposal-id={lastDismissedCombined.proposalId}
+              disabled={submitting}
+              onClick={() => {
+                void handleRestoreSuperseded();
+              }}
+            >
+              {lastDismissedCombined.replacedCount === 1
+                ? tr("combineRestoreEarlierOne")
+                : tr("combineRestoreEarlierMany", {
+                    count: lastDismissedCombined.replacedCount,
+                  })}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
       {actionError !== null ? (
-        <div className="ww-inbox-error" role="alert" data-inbox-action-error="true">
+        <div key="inbox-action-error" className="ww-inbox-error" role="alert" data-inbox-action-error="true">
           <span>{actionError}</span>
         </div>
       ) : null}
 
       {pendingItem !== null && openForm.kind === "accept-confirm" ? (
         <div
+          key="inbox-confirm"
           className="ww-inbox-confirm"
           role="alertdialog"
           aria-modal="true"
@@ -1140,6 +1570,7 @@ export function InboxView({
 
       {pendingItem !== null && openForm.kind === "reject" ? (
         <div
+          key="inbox-reject"
           className="ww-inbox-editor"
           role="group"
           aria-label={tr("rejectReasonLabel")}
@@ -1181,6 +1612,7 @@ export function InboxView({
 
       {pendingItem !== null && openForm.kind === "edit" ? (
         <div
+          key="inbox-edit"
           className="ww-inbox-editor"
           role="group"
           aria-label={tr("editMarkdownLabel")}
@@ -1221,6 +1653,7 @@ export function InboxView({
       ) : null}
 
       <ProposalQueue
+        key="inbox-queue"
         items={items}
         activeProposalId={activeProposalId}
         catalogIndex={catalogIndex}
@@ -1229,7 +1662,8 @@ export function InboxView({
         error={loadError}
         t={tr}
         navigation={navigation}
-        submitting={submitting}
+        submitting={false}
+        submittingProposalIds={busyProposalIds}
         onSelect={onSelectProposal}
         onApproveDirectly={(item) => {
           void handleApproveDirectly(item);
@@ -1264,11 +1698,14 @@ export function InboxView({
               },
             })}
         {...(onDraftCombined ? { onDraftCombined } : {})}
+        combineMode={combineMode}
+        {...(copyText !== undefined ? { copyText } : {})}
+        {...(preferHostCopyFirst ? { preferHostCopyFirst: true } : {})}
         onOpenGroupInDoc={handleOpenGroupInDoc}
       />
 
       {showRecentFooter ? (
-        <footer className="ww-inbox-recent-footer" data-inbox-recent-footer="true">
+        <footer key="inbox-footer" className="ww-inbox-recent-footer" data-inbox-recent-footer="true">
           <button
             type="button"
             className="ww-inbox-recent-footer-link"

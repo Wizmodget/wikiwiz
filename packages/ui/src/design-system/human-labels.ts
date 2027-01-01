@@ -644,7 +644,7 @@ export function slugifyTopicId(label: string): string {
   const slug = label
     .trim()
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/gu, "");
   return `topic:${slug || "general"}`;
 }
@@ -1058,7 +1058,7 @@ export function stripMarkdownInlineFormatting(
 export function slugifySectionAnchor(headingText: string, ordinal = 0): string {
   const plain = stripMarkdownInlineFormatting(headingText)
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/gu, "")
     .slice(0, 48);
   return plain.length > 0 ? `sec-${ordinal}-${plain}` : `sec-${ordinal}`;
@@ -1285,12 +1285,12 @@ const TRAILING_DANGLING_WORD_RE =
 function ensureSentenceEnding(text: string): string {
   const cleaned = text
     .replace(/(?:\.\.\.|…)+$/gu, "")
-    .replace(/[,:;·\-/(&+\s]+$/u, "")
+    .replace(/[,:;·\-/(&+،、，；：\s]+$/u, "")
     .trim();
   if (cleaned.length === 0) {
     return "";
   }
-  return /[.!?]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
+  return /[.!?。！？।॥؟]$/u.test(cleaned) ? cleaned : `${cleaned}.`;
 }
 
 function splitCompleteSentences(plain: string): readonly string[] {
@@ -1300,17 +1300,21 @@ function splitCompleteSentences(plain: string): readonly string[] {
 
   for (let idx = 0; idx < plain.length; idx += 1) {
     const ch = plain[idx];
-    if (ch === "(") {
+    if (ch === "(" || ch === "（") {
       parenDepth += 1;
       continue;
     }
-    if (ch === ")" && parenDepth > 0) {
+    if ((ch === ")" || ch === "）") && parenDepth > 0) {
       parenDepth -= 1;
       continue;
     }
-    if (parenDepth === 0 && (ch === "." || ch === "!" || ch === "?")) {
+    const isCjkTerminator = ch === "。" || ch === "！" || ch === "？";
+    const isSpacedTerminator =
+      ch === "." || ch === "!" || ch === "?" || ch === "।" || ch === "॥" || ch === "؟";
+    if (parenDepth === 0 && (isCjkTerminator || isSpacedTerminator)) {
       const nextChar = plain[idx + 1];
-      const isBoundaryAfter = nextChar === undefined || /\s/u.test(nextChar);
+      const isBoundaryAfter =
+        isCjkTerminator || nextChar === undefined || /\s/u.test(nextChar);
       if (!isBoundaryAfter) {
         continue;
       }
@@ -1368,7 +1372,10 @@ export function snapExcerptToCompleteSentences(
   if (first.length <= budget) {
     const second = sentences[1];
     if (first.length < 56 && second) {
-      const combined = `${ensureSentenceEnding(first)} ${ensureSentenceEnding(second)}`;
+      const firstEnd = ensureSentenceEnding(first);
+      const secondEnd = ensureSentenceEnding(second);
+      const joiner = /[。！？]$/u.test(firstEnd) ? "" : " ";
+      const combined = `${firstEnd}${joiner}${secondEnd}`;
       if (combined.length <= budget) {
         return combined;
       }
@@ -1377,7 +1384,9 @@ export function snapExcerptToCompleteSentences(
   }
 
   // 1. Strip trailing parenthetical citation/qualifier (`... (Spec A, Decision B).`)
-  const withoutTrailingParen = first.replace(/\s*\([^()]*\)\s*[.!?]?$/u, "").trim();
+  const withoutTrailingParen = first
+    .replace(/\s*(?:\([^()]*\)|（[^（）]*）)\s*[.!?。！？।॥؟]?$/u, "")
+    .trim();
   if (withoutTrailingParen.length >= 24 && withoutTrailingParen.length <= budget - 1) {
     return ensureSentenceEnding(withoutTrailingParen);
   }
@@ -1395,7 +1404,7 @@ export function snapExcerptToCompleteSentences(
   // 3. Snap cleanly to the last complete clause boundary within budget (never `...` / `…`)
   const working = withoutInlineParens.length >= 32 ? withoutInlineParens : first;
   const slice = working.slice(0, budget - 1);
-  for (const sep of ["; ", " · ", ": ", ", "]) {
+  for (const sep of ["; ", " · ", ": ", ", ", "；", "：", "，", "、", "، "]) {
     const sepIdx = slice.lastIndexOf(sep);
     if (sepIdx >= 36) {
       const clause = slice.slice(0, sepIdx).replace(TRAILING_DANGLING_WORD_RE, "").trim();

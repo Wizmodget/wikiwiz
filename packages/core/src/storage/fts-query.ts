@@ -32,6 +32,24 @@ const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\
 /** Matches contiguous runs of CJK or non-CJK alphanumeric characters. */
 const CJK_SPLIT_PATTERN =
   /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)|([^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)/gu;
+/** Matches any Unicode word token including combining marks (Devanagari matras, Arabic harakat, decomposed Latin accents). */
+const WORD_SEGMENT_PATTERN = /[\p{L}\p{M}\p{N}]+/gu;
+/** Matches any Arabic script character. */
+const ARABIC_CHAR_PATTERN = /\p{Script=Arabic}/u;
+/** Arabic tashkeel/harakat diacritics, Quranic annotation marks, and kashida/tatweel (`U+0640`). */
+const ARABIC_DIACRITIC_AND_TATWEEL_PATTERN = /[\u0640\u064B-\u065F\u0670\u06D6-\u06ED]/gu;
+/** Arabic Alef variants folded to bare Alef (`ا`) for standard search normalization. */
+const ARABIC_ALEF_PATTERN = /[أإآٱ]/gu;
+/**
+ * Latin-extended characters that SQLite `porter unicode61` (`remove_diacritics 1`) does NOT
+ * fold automatically: Vietnamese `đ/Đ` and stacked diacritics (`U+1E00–U+1EFF`), German `ß/ẞ`
+ * and umlaut digraphs (`ä/ö/ü`), and French/Latin ligatures (`œ/æ`).
+ */
+const LATIN_EXTENDED_FOLD_PATTERN = /[đĐßẞäöüÄÖÜœŒæÆ\u1E00-\u1EFF]/u;
+const VIETNAMESE_OR_STACKED_LATIN_PATTERN = /[đĐ\u1E00-\u1EFF]/u;
+const GERMAN_SHARP_S_PATTERN = /[ßẞ]/u;
+const GERMAN_UMLAUT_PATTERN = /[äöüÄÖÜ]/u;
+const LATIN_LIGATURE_PATTERN = /[œŒæÆ]/u;
 
 /**
  * Returns `true` when `text` contains at least one CJK (Han / Hiragana / Katakana / Hangul)
@@ -39,6 +57,117 @@ const CJK_SPLIT_PATTERN =
  */
 export function containsCjk(text: string): boolean {
   return CJK_CHAR_PATTERN.test(text);
+}
+
+/**
+ * Returns `true` when `text` contains at least one Arabic script code point.
+ */
+export function containsArabic(text: string): boolean {
+  return ARABIC_CHAR_PATTERN.test(text);
+}
+
+/**
+ * Normalizes an Arabic token for search by stripping harakat/tashkeel and kashida/tatweel,
+ * folding Alef variants (`أ إ آ ٱ` -> `ا`), Alef Maksura (`ى` -> `ي`), and Teh Marbuta (`ة` -> `ه`).
+ * Non-Arabic tokens are returned verbatim.
+ */
+export function normalizeArabicToken(token: string): string {
+  if (!ARABIC_CHAR_PATTERN.test(token)) {
+    return token;
+  }
+  return token
+    .replace(ARABIC_DIACRITIC_AND_TATWEEL_PATTERN, "")
+    .replace(ARABIC_ALEF_PATTERN, "ا")
+    .replace(/ى/gu, "ي")
+    .replace(/ة/gu, "ه");
+}
+
+/**
+ * Folds stacked Latin diacritics (Vietnamese `tiếng`/`dữ`/`định`), German `ß`, and ligatures
+ * (`œ`/`æ`) to plain ASCII for index-time unaccented search and snippet centering.
+ */
+export function foldLatinToAscii(token: string): string {
+  return token
+    .replace(/[ßẞ]/gu, "ss")
+    .replace(/œ/gu, "oe")
+    .replace(/Œ/gu, "OE")
+    .replace(/æ/gu, "ae")
+    .replace(/Æ/gu, "AE")
+    .replace(/đ/gu, "d")
+    .replace(/Đ/gu, "D")
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "");
+}
+
+/**
+ * Folds German umlauts (`ä/ö/ü` -> `ae/oe/ue`) and `ß` -> `ss` into conventional ASCII digraphs
+ * so queries like `Uebersicht` or `Groesse` match `Übersicht` / `Größe`.
+ */
+function foldGermanDigraphs(token: string): string {
+  return token
+    .replace(/ä/gu, "ae")
+    .replace(/Ä/gu, "Ae")
+    .replace(/ö/gu, "oe")
+    .replace(/Ö/gu, "Oe")
+    .replace(/ü/gu, "ue")
+    .replace(/Ü/gu, "Ue")
+    .replace(/[ßẞ]/gu, "ss");
+}
+
+/**
+ * Emits zero-DDL index-time folded variants for a single Latin-extended token when SQLite
+ * `porter unicode61` would otherwise miss unaccented or digraph spellings.
+ */
+function buildLatinExtendedIndexTerms(token: string): readonly string[] {
+  if (!LATIN_EXTENDED_FOLD_PATTERN.test(token)) {
+    return [];
+  }
+  const variants: string[] = [];
+  const seen = new Set<string>([token.toLowerCase()]);
+  const pushVariant = (candidate: string): void => {
+    const key = candidate.toLowerCase();
+    if (candidate.length === 0 || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    variants.push(candidate);
+  };
+
+  if (
+    VIETNAMESE_OR_STACKED_LATIN_PATTERN.test(token) ||
+    GERMAN_SHARP_S_PATTERN.test(token) ||
+    LATIN_LIGATURE_PATTERN.test(token)
+  ) {
+    pushVariant(foldLatinToAscii(token));
+  }
+  if (GERMAN_UMLAUT_PATTERN.test(token)) {
+    pushVariant(foldGermanDigraphs(token));
+  }
+  return variants;
+}
+
+/**
+ * Returns `true` when `augmentMultilingualForFtsIndex(text)` would append synthetic index terms
+ * (CJK unigrams/bigrams, normalized Arabic, or folded Vietnamese/German/French Latin terms),
+ * signaling that search snippets should be extracted from canonical `nodes.body_markdown`.
+ */
+export function needsMultilingualFtsProjection(text: string): boolean {
+  if (text.length === 0) {
+    return false;
+  }
+  if (containsCjk(text)) {
+    return true;
+  }
+  if (containsArabic(text)) {
+    const normalized = text.normalize("NFKC");
+    for (const match of normalized.matchAll(WORD_SEGMENT_PATTERN)) {
+      const seg = match[0];
+      if (containsArabic(seg) && normalizeArabicToken(seg) !== seg) {
+        return true;
+      }
+    }
+  }
+  return LATIN_EXTENDED_FOLD_PATTERN.test(text.normalize("NFKC"));
 }
 
 /**
@@ -84,14 +213,26 @@ function tokenizeCjkQueryRun(run: string): readonly string[] {
 }
 
 /**
- * Appends space-separated CJK character unigrams and bigrams for FTS5 indexing under the locked
- * `porter unicode61` tokenizer without modifying canonical `nodes` table content.
- * Non-CJK text is returned verbatim with zero overhead.
+ * Appends zero-DDL multilingual search projection terms for FTS5 indexing under the locked
+ * `porter unicode61` tokenizer without modifying canonical `nodes` table content:
+ * - CJK (Chinese / Japanese / Korean): overlapping bigrams, unigrams, and embedded Latin/numeric sub-runs.
+ * - Arabic: normalized tokens (harakat/tatweel stripped; Alef, Teh Marbuta, and Alef Maksura folded).
+ * - Vietnamese / German / French: folded ASCII / digraph tokens (`tiếng`/`định` -> `tieng`/`dinh`,
+ *   `Größe`/`Übersicht`/`Straße` -> `Grosse`/`Groesse`/`Uebersicht`/`Strasse`, `cœur` -> `coeur`).
+ * Plain ASCII English and Devanagari/Hindi text are returned verbatim with zero overhead.
  */
-export function augmentCjkForFtsIndex(text: string): string {
-  if (text.length === 0 || !containsCjk(text)) {
+export function augmentMultilingualForFtsIndex(text: string): string {
+  if (text.length === 0) {
     return text;
   }
+  const hasCjk = containsCjk(text);
+  const hasArabic = containsArabic(text);
+  const normalized = hasCjk || hasArabic || /[^\x00-\x7F]/u.test(text) ? text.normalize("NFKC") : text;
+  const hasExtendedLatin = LATIN_EXTENDED_FOLD_PATTERN.test(normalized);
+  if (!hasCjk && !hasArabic && !hasExtendedLatin) {
+    return text;
+  }
+
   const extraTerms: string[] = [];
   const seen = new Set<string>();
   const pushExtra = (term: string): void => {
@@ -102,21 +243,36 @@ export function augmentCjkForFtsIndex(text: string): string {
     seen.add(key);
     extraTerms.push(term);
   };
-  const normalized = text.normalize("NFKC");
-  for (const segmentMatch of normalized.matchAll(/[\p{L}\p{N}]+/gu)) {
+
+  for (const segmentMatch of normalized.matchAll(WORD_SEGMENT_PATTERN)) {
     const segment = segmentMatch[0];
-    if (!containsCjk(segment)) {
+    if (!/[\p{L}\p{N}]/u.test(segment)) {
       continue;
     }
-    for (const part of segment.matchAll(CJK_SPLIT_PATTERN)) {
-      if (part[1] !== undefined) {
-        for (const term of buildCjkIndexTerms(part[1])) {
-          pushExtra(term);
+    if (hasCjk && containsCjk(segment)) {
+      for (const part of segment.matchAll(CJK_SPLIT_PATTERN)) {
+        if (part[1] !== undefined) {
+          for (const term of buildCjkIndexTerms(part[1])) {
+            pushExtra(term);
+          }
+        } else if (part[2] !== undefined) {
+          // Mixed-script unspaced segment (e.g. `采用SQLite连接池管理`): emit adjacent Latin/numeric
+          // sub-runs so `porter unicode61` indexes `SQLite` / `FTS5` separately from the Han run.
+          pushExtra(part[2]);
         }
-      } else if (part[2] !== undefined) {
-        // Mixed-script unspaced segment (e.g. `采用SQLite连接池管理`): emit adjacent Latin/numeric
-        // sub-runs so `porter unicode61` indexes `SQLite` / `FTS5` separately from the Han run.
-        pushExtra(part[2]);
+      }
+      continue;
+    }
+    if (hasArabic && containsArabic(segment)) {
+      const arabicNormalized = normalizeArabicToken(segment);
+      if (arabicNormalized.length > 0 && arabicNormalized !== segment) {
+        pushExtra(arabicNormalized);
+      }
+      continue;
+    }
+    if (hasExtendedLatin) {
+      for (const variant of buildLatinExtendedIndexTerms(segment)) {
+        pushExtra(variant);
       }
     }
   }
@@ -126,42 +282,62 @@ export function augmentCjkForFtsIndex(text: string): string {
   return `${text}\n${extraTerms.join(" ")}`;
 }
 
+/** Backwards-compatible alias for `augmentMultilingualForFtsIndex` (`WOS-213`). */
+export const augmentCjkForFtsIndex = augmentMultilingualForFtsIndex;
+
 /**
- * Normalizes a glossary key by NFKC-normalizing, lowercasing, and collapsing whitespace,
- * hyphens, and underscores to single spaces so `"sign-in flow"` and `"sign in flow"` match
- * identically.
+ * Normalizes a glossary key by NFKC-normalizing, lowercasing, folding Arabic variants
+ * (`أ إ آ ٱ` -> `ا`, `ى` -> `ي`, `ة` -> `ه`, stripping harakat), and collapsing whitespace,
+ * hyphens, and underscores to single spaces so `"sign-in flow"` / `"sign in flow"` and
+ * `"الإعدادات"` / `"الاعدادات"` match identically.
  */
 function normalizeGlossaryKey(raw: string): string {
-  return raw
+  const normalized = raw
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[\s\-_]+/gu, " ")
     .trim();
+  if (!containsArabic(normalized)) {
+    return normalized;
+  }
+  return normalized
+    .split(" ")
+    .map((part) => normalizeArabicToken(part))
+    .join(" ");
 }
 
 /**
- * Expands an alphanumeric segment that may mix Latin and CJK scripts into query tokens.
+ * Expands an alphanumeric segment (including combining marks for Devanagari/Arabic) into
+ * FTS5 query tokens:
+ * - CJK runs split into overlapping bigrams (or unigram for 1-char runs) and separate Latin/numeric sub-runs.
+ * - Arabic tokens normalize harakat/tatweel/Alef/Teh Marbuta/Alef Maksura symmetrically with index projection.
+ * - Other scripts (Latin, Devanagari/Hindi, etc.) pass through intact.
  */
 function expandSegmentTokens(segment: string): readonly string[] {
-  if (!containsCjk(segment)) {
-    return [segment];
-  }
-  const out: string[] = [];
-  for (const part of segment.matchAll(CJK_SPLIT_PATTERN)) {
-    if (part[1] !== undefined) {
-      out.push(...tokenizeCjkQueryRun(part[1]));
-    } else if (part[2] !== undefined) {
-      out.push(part[2]);
+  if (containsCjk(segment)) {
+    const out: string[] = [];
+    for (const part of segment.matchAll(CJK_SPLIT_PATTERN)) {
+      if (part[1] !== undefined) {
+        out.push(...tokenizeCjkQueryRun(part[1]));
+      } else if (part[2] !== undefined) {
+        out.push(part[2]);
+      }
     }
+    return out;
   }
-  return out;
+  if (containsArabic(segment)) {
+    const normalized = normalizeArabicToken(segment);
+    return normalized.length > 0 ? [normalized] : [];
+  }
+  return [segment];
 }
 
 /**
  * Tokenizes raw query text into FTS5-safe terms in first-occurrence order.
  * Identical case-insensitive terms (e.g. `Storage`/`storage`) collapse to one.
  * Contiguous CJK runs are segmented into overlapping bigrams (or a unigram for 1-char runs) so
- * unspaced CJK queries match under `porter unicode61`.
+ * unspaced CJK queries match under `porter unicode61`, combining marks stay attached for
+ * Devanagari/Hindi, and Arabic tokens normalize symmetrically with index projection.
  */
 export function tokenizeFts5Query(queryText: string): readonly string[] {
   if (queryText.length === 0) {
@@ -178,7 +354,10 @@ export function tokenizeFts5Query(queryText: string): readonly string[] {
     tokens.push(token);
     return tokens.length >= FTS5_QUERY_TOKEN_LIMIT;
   };
-  for (const match of queryText.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)) {
+  for (const match of queryText.normalize("NFKC").matchAll(WORD_SEGMENT_PATTERN)) {
+    if (!/[\p{L}\p{N}]/u.test(match[0])) {
+      continue;
+    }
     for (const token of expandSegmentTokens(match[0])) {
       if (push(token)) {
         return tokens;
@@ -210,9 +389,17 @@ export function resolveFts5QueryTerms(
     return [];
   }
   const normalized = queryText.normalize("NFKC");
-  const rawWords: Array<{ readonly text: string; readonly lower: string }> = [];
-  for (const match of normalized.matchAll(/[\p{L}\p{N}]+/gu)) {
-    rawWords.push({ text: match[0], lower: match[0].toLowerCase() });
+  const rawWords: Array<{ readonly text: string; readonly lower: string; readonly norm: string }> = [];
+  for (const match of normalized.matchAll(WORD_SEGMENT_PATTERN)) {
+    if (!/[\p{L}\p{N}]/u.test(match[0])) {
+      continue;
+    }
+    const lower = match[0].toLowerCase();
+    rawWords.push({
+      text: match[0],
+      lower,
+      norm: containsArabic(lower) ? normalizeArabicToken(lower) : lower,
+    });
   }
   if (rawWords.length === 0) {
     return [];
@@ -269,7 +456,7 @@ export function resolveFts5QueryTerms(
       }
       let allMatch = true;
       for (let offset = 0; offset < candidate.words.length; offset += 1) {
-        if (rawWords[index + offset]!.lower !== candidate.words[offset]) {
+        if (rawWords[index + offset]!.norm !== candidate.words[offset]) {
           allMatch = false;
           break;
         }
@@ -359,7 +546,7 @@ function cleanGlossaryTerm(raw: string): string | null {
 function parseAliasList(rawList: string): readonly string[] {
   const result: string[] = [];
   const seen = new Set<string>();
-  for (const part of rawList.split(/[,;]/u)) {
+  for (const part of rawList.split(/[,;،、]/u)) {
     const cleaned = cleanGlossaryTerm(part);
     if (cleaned === null) {
       continue;
@@ -580,9 +767,11 @@ export function buildGlossarySynonymMap(
 }
 
 /**
- * Formats one literal term or phrase for FTS5 MATCH. When `text` contains CJK characters that
- * segment into multiple bigrams (e.g. `连接池`), emits a parenthesized `AND` group
- * `("连接" AND "接池")` so it matches bigram-indexed `nodes_fts` content.
+ * Formats one literal term or phrase for FTS5 MATCH:
+ * - CJK runs segment into a parenthesized `AND` bigram group `("连接" AND "接池")`.
+ * - Arabic terms normalize symmetrically (`الإعدادات` -> `"الاعدادات"`).
+ * - German `ß`/`ẞ` and Latin ligatures (`œ`/`æ`) expand cleanly (`("Straße" OR "Strasse")`,
+ *   `("cœur" OR "coeur")`) so accented queries match both canonical and ASCII-spelled docs.
  */
 function formatFts5LiteralOrCjkGroup(text: string): string {
   if (containsCjk(text)) {
@@ -592,6 +781,22 @@ function formatFts5LiteralOrCjkGroup(text: string): string {
     }
     if (cjkTokens.length === 1) {
       return quoteFts5Token(cjkTokens[0]!);
+    }
+  }
+  if (containsArabic(text)) {
+    const normalized = text
+      .split(/\s+/u)
+      .map((part) => normalizeArabicToken(part))
+      .filter((part) => part.length > 0)
+      .join(" ");
+    if (normalized.length > 0) {
+      return quoteFts5Token(normalized);
+    }
+  }
+  if (GERMAN_SHARP_S_PATTERN.test(text) || LATIN_LIGATURE_PATTERN.test(text)) {
+    const folded = foldLatinToAscii(text);
+    if (folded.length > 0 && folded.toLowerCase() !== text.toLowerCase()) {
+      return `(${quoteFts5Token(text)} OR ${quoteFts5Token(folded)})`;
     }
   }
   return quoteFts5Token(text);

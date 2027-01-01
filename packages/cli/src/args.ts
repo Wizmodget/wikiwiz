@@ -14,6 +14,16 @@ import type { ParseArgsOptionsConfig } from "node:util";
 import { AUDIENCE_POSTURES } from "@wikiwiz/core/contracts/compiler.js";
 import { isScopeSelector } from "@wikiwiz/core/contracts/ontology.js";
 import type { AudiencePosture, ScopeSelector, VaultReadMode } from "@wikiwiz/core";
+import type { AutoSweepTriggerKind } from "@wikiwiz/runtime";
+
+/** Mirror of `AUTO_SWEEP_TRIGGER_KINDS` kept local to `args.ts` so `cli.ts` never pulls `@wikiwiz/runtime` on hot-path startup. */
+const SWEEP_TRIGGER_KINDS: readonly AutoSweepTriggerKind[] = [
+  "idle",
+  "on-open",
+  "stop-hook",
+  "session-end",
+  "manual",
+];
 
 /** Exit code mandated for invalid CLI arguments (`wikiwiz verify` acceptance criteria). */
 export const USAGE_EXIT_CODE = 2;
@@ -81,6 +91,20 @@ export interface MetabolismCommandArgs {
 export interface HarvestArgs extends MetabolismCommandArgs {
   /** Upper bound on staged proposals for this run (core defaults to the playbook band max). */
   readonly maxProposals?: number;
+}
+
+/** Validated `wikiwiz sweep` input (`D023` §6). */
+export interface SweepArgs extends HarvestArgs {
+  /** Sweep trigger kind driving cooldown rules (`manual` bypasses cooldown). */
+  readonly trigger: AutoSweepTriggerKind;
+  /** Enforce dirty + cooldown eligibility before executing (exit 0 when skipped). */
+  readonly ifDirty: boolean;
+  /** Background worker mode (implies `--if-dirty`, suppresses noisy non-JSON output). */
+  readonly background: boolean;
+  /** Sweep every registered vault in `~/.wikiwiz/registry.json`. */
+  readonly allRegistered: boolean;
+  /** Optional explicit registry file override for `--all-registered`. */
+  readonly registryPath?: string;
 }
 
 /** Validated `wikiwiz garden` input. */
@@ -458,6 +482,7 @@ export type TranscriptHarnessOption = (typeof TRANSCRIPT_HARNESS_OPTIONS)[number
 export const INSTALL_TARGETS = [
   "antigravity",
   "claude-code",
+  "claude-desktop",
   "cursor",
   "codex",
   "grok-build",
@@ -1085,5 +1110,110 @@ export function parseWorkspaceListArgs(args: readonly string[], cwd: string): Wo
     ...(siloId !== undefined ? { siloId } : {}),
     ...(registryPath !== undefined ? { registryPath } : {}),
     json: values["json"] === true,
+  };
+}
+
+const SWEEP_OPTIONS = {
+  ...HARVEST_OPTIONS,
+  trigger: { type: "string" },
+  "if-dirty": { type: "boolean" },
+  background: { type: "boolean" },
+  "all-registered": { type: "boolean" },
+  registry: { type: "string" },
+} as const satisfies ParseArgsOptionsConfig;
+
+function parseSweepTrigger(raw: string | undefined, background: boolean): AutoSweepTriggerKind {
+  if (raw === undefined) {
+    return background ? "idle" : "manual";
+  }
+  const trimmed = raw.trim();
+  const valid: readonly string[] = SWEEP_TRIGGER_KINDS;
+  if (!valid.includes(trimmed)) {
+    throw new CliUsageError(
+      `invalid --trigger "${raw}"; expected one of ${SWEEP_TRIGGER_KINDS.join(", ")}`,
+    );
+  }
+  return trimmed as AutoSweepTriggerKind;
+}
+
+/** Parses `wikiwiz sweep` flags (`D023` §6). */
+export function parseSweepArgs(args: readonly string[], cwd: string): SweepArgs {
+  let values: Record<string, string | boolean | undefined>;
+  try {
+    const parsed = parseArgs({
+      args: [...args],
+      options: SWEEP_OPTIONS,
+      allowPositionals: false,
+      strict: true,
+    });
+    values = parsed.values as Record<string, string | boolean | undefined>;
+  } catch (error) {
+    throw new CliUsageError(formatParseFailure(error));
+  }
+
+  const help = values["help"] === true;
+  const json = values["json"] === true;
+  const background = values["background"] === true;
+  const ifDirty = values["if-dirty"] === true || background;
+  const allRegistered = values["all-registered"] === true;
+  const workspaceRoot =
+    parseOptionalNonEmptyPath(
+      typeof values["workspace"] === "string" ? values["workspace"] : undefined,
+      "--workspace",
+      cwd,
+    ) ?? cwd;
+  const registryPath = parseOptionalNonEmptyPath(
+    typeof values["registry"] === "string" ? values["registry"] : undefined,
+    "--registry",
+    cwd,
+  );
+  if (help) {
+    return {
+      help: true,
+      workspaceRoot,
+      json,
+      linear: values["no-linear"] !== true,
+      dryRun: values["dry-run"] === true,
+      trigger: background ? "idle" : "manual",
+      ifDirty,
+      background,
+      allRegistered,
+      ...(registryPath !== undefined ? { registryPath } : {}),
+    };
+  }
+  const trigger = parseSweepTrigger(
+    typeof values["trigger"] === "string" ? values["trigger"] : undefined,
+    background,
+  );
+  const sinceIso = parseIsoInstantFlag(
+    typeof values["since"] === "string" ? values["since"] : undefined,
+    "--since",
+  );
+  const untilIso = parseIsoInstantFlag(
+    typeof values["until"] === "string" ? values["until"] : undefined,
+    "--until",
+  );
+  const teamKey = parseTeamKey(typeof values["team"] === "string" ? values["team"] : undefined);
+  const maxProposals = parseMaxProposals(
+    typeof values["max-proposals"] === "string" ? values["max-proposals"] : undefined,
+  );
+  if (sinceIso !== undefined && untilIso !== undefined && Date.parse(sinceIso) > Date.parse(untilIso)) {
+    throw new CliUsageError(`--since "${sinceIso}" must not be later than --until "${untilIso}"`);
+  }
+  return {
+    help: false,
+    workspaceRoot,
+    json,
+    linear: values["no-linear"] !== true,
+    dryRun: values["dry-run"] === true,
+    trigger,
+    ifDirty,
+    background,
+    allRegistered,
+    ...(registryPath !== undefined ? { registryPath } : {}),
+    ...(sinceIso !== undefined ? { sinceIso } : {}),
+    ...(untilIso !== undefined ? { untilIso } : {}),
+    ...(teamKey !== undefined ? { teamKey } : {}),
+    ...(maxProposals !== undefined ? { maxProposals } : {}),
   };
 }

@@ -233,7 +233,7 @@ export interface WikiWizLocaleMessages {
 export const enMessages: WikiWizLocaleMessages = {
   meta: {
     title: "WikiWiz",
-    description: "Compiled organizational context graph, Turn-1 skills, and left-sidebar WikiWiz UI for WizOS.",
+    description: "Compiled organizational context graph, Turn-1 skills, and left-sidebar WikiWiz UI for DeepSeek Harness (DSH).",
   },
   sidebarLabel: "WikiWiz",
   headerTitle: "WikiWiz",
@@ -455,7 +455,7 @@ export const enMessages: WikiWizLocaleMessages = {
   undoToastRestoredWorkspace: "Restored {name}",
   undoToastError: "Could not undo: {message}",
   askNextTimeAction: "Ask next time",
-  handoffFallbackNotice: "Could not send directly to your coding assistant. Prompt copied if available.",
+  handoffFallbackNotice: "Copy the prompt into a project chat to finish.",
   backToPreviousWorkspace: "Back to {name}",
   dismissBackBar: "Dismiss",
 };
@@ -463,7 +463,7 @@ export const enMessages: WikiWizLocaleMessages = {
 export const zhMessages: WikiWizLocaleMessages = {
   meta: {
     title: "WikiWiz",
-    description: "面向 WizOS 的编译型组织知识图谱、首轮技能与侧边栏 WikiWiz 界面。",
+    description: "面向 DeepSeek Harness (DSH) 的编译型组织知识图谱、首轮技能与左侧边栏 WikiWiz 界面。",
   },
   sidebarLabel: "WikiWiz",
   headerTitle: "WikiWiz",
@@ -675,7 +675,7 @@ export const zhMessages: WikiWizLocaleMessages = {
   undoToastRestoredWorkspace: "已恢复 {name}",
   undoToastError: "无法撤销：{message}",
   askNextTimeAction: "下次询问",
-  handoffFallbackNotice: "无法直接发送到编程助手，已复制提示词（若可用）。",
+  handoffFallbackNotice: "将提示词复制到项目对话中以完成。",
   backToPreviousWorkspace: "返回 {name}",
   dismissBackBar: "关闭",
 };

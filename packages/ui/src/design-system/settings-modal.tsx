@@ -3287,11 +3287,17 @@ export function SettingsModal({
                 updateApplyResult?.canReloadHost !== false;
               const provenance =
                 updateApplyResult?.installProvenance ?? updateResult?.installProvenance;
+              const hasExplicitManualCommand =
+                updateResult !== null &&
+                updateResult !== undefined &&
+                Object.prototype.hasOwnProperty.call(updateResult, "manualUpgradeCommand") &&
+                updateResult.manualUpgradeCommand !== undefined;
               const cmdCandidate =
-                updateApplyResult?.manualFallbackCommand ??
-                updateResult?.upgradeCommand ??
-                updateResult?.manualUpgradeCommand ??
-                null;
+                updateApplyResult !== null && updateApplyResult !== undefined
+                  ? updateApplyResult.manualFallbackCommand
+                  : hasExplicitManualCommand
+                    ? updateResult.manualUpgradeCommand
+                    : (updateResult?.upgradeCommand ?? null);
               const manualCommand =
                 typeof cmdCandidate === "string" && cmdCandidate.trim().length > 0
                   ? cmdCandidate.trim()

@@ -21,8 +21,10 @@ import type { Readable, Writable } from "node:stream";
 
 import {
   createByokLlmAdapter,
+  createHostAgentCliAdapter,
   createNoopLlmAdapter,
   createWikiWizHostService,
+  detectAvailableHostAgentCli,
   isAbortError,
   isWikiWizRpcMethod,
   readByokConfigFromEnv,
@@ -57,6 +59,8 @@ export const VSCODE_RPC_WORKER_HOST_LABEL_FLAG = "--host-label";
 export const VSCODE_RPC_WORKER_HOST_LLM_FLAG = "--has-host-llm";
 export const VSCODE_RPC_WORKER_HOST_LLM_AVAILABLE_FLAG = "--host-llm-available";
 export const VSCODE_RPC_WORKER_HANDOFF_FLAG = "--has-handoff";
+export const VSCODE_RPC_WORKER_EXTENSION_MODE_FLAG = "--extension-mode";
+export const VSCODE_RPC_WORKER_CAN_INSTALL_EXT_FLAG = "--vscode-can-install-extension";
 
 /** Parsed arguments for `--wikiwiz-rpc-worker`. */
 export interface ParsedRpcWorkerArgs {
@@ -70,6 +74,8 @@ export interface ParsedRpcWorkerArgs {
   readonly hasHostLlm?: boolean;
   readonly hostLlmAvailable?: boolean;
   readonly hasHandoff?: boolean;
+  readonly extensionMode?: number;
+  readonly vscodeCanInstallExtension?: boolean;
 }
 
 /** One response frame written by the stdio RPC worker. */
@@ -98,6 +104,7 @@ export interface RpcWorkerSessionOptions {
   readonly output: Writable;
   readonly env?: NodeJS.ProcessEnv;
   readonly llm?: WikiWizLlmAdapter;
+  readonly hostAgentAdapter?: WikiWizLlmAdapter | (() => WikiWizLlmAdapter | undefined);
   readonly secretStorage?: HostSecretStorageAdapter;
   readonly enableHostBridge?: boolean;
   readonly hasSecretStorage?: boolean;
@@ -106,6 +113,8 @@ export interface RpcWorkerSessionOptions {
   readonly hasHostLlm?: boolean;
   readonly hostLlmAvailable?: boolean;
   readonly hasHandoff?: boolean;
+  readonly extensionMode?: number;
+  readonly vscodeCanInstallExtension?: boolean;
   readonly dispatchHandoff?: AiHandoffDispatcher;
   readonly matchedBackupSlugResolver?: (folderPath: string) => string | null;
   readonly pickFolder?: (
@@ -134,6 +143,8 @@ export function parseRpcWorkerArgs(argv: readonly string[]): ParsedRpcWorkerArgs
   let hasHostLlm = false;
   let hostLlmAvailable = false;
   let hasHandoff = false;
+  let extensionMode: number | undefined;
+  let vscodeCanInstallExtension = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -162,6 +173,20 @@ export function parseRpcWorkerArgs(argv: readonly string[]): ParsedRpcWorkerArgs
     }
     if (token === VSCODE_RPC_WORKER_HANDOFF_FLAG) {
       hasHandoff = true;
+      continue;
+    }
+    if (token === VSCODE_RPC_WORKER_CAN_INSTALL_EXT_FLAG) {
+      vscodeCanInstallExtension = true;
+      continue;
+    }
+    if (token === VSCODE_RPC_WORKER_EXTENSION_MODE_FLAG) {
+      const value = argv[index + 1];
+      const parsedMode = Number(value);
+      if (typeof value !== "string" || value.length === 0 || !Number.isInteger(parsedMode)) {
+        throw new Error("--extension-mode requires an integer value.");
+      }
+      extensionMode = parsedMode;
+      index += 1;
       continue;
     }
     if (token === VSCODE_RPC_WORKER_HOST_LABEL_FLAG) {
@@ -220,6 +245,8 @@ export function parseRpcWorkerArgs(argv: readonly string[]): ParsedRpcWorkerArgs
     ...(hasHostLlm ? { hasHostLlm: true } : {}),
     ...(hostLlmAvailable ? { hostLlmAvailable: true } : {}),
     ...(hasHandoff ? { hasHandoff: true } : {}),
+    ...(extensionMode !== undefined ? { extensionMode } : {}),
+    ...(vscodeCanInstallExtension ? { vscodeCanInstallExtension: true } : {}),
   };
 }
 
@@ -408,12 +435,26 @@ export function startRpcWorkerSession(options: RpcWorkerSessionOptions): RpcWork
         }
       : undefined;
 
+  const workerEnv = options.env ?? process.env;
   const llm =
     options.llm ??
-    resolveWorkerLlmAdapter(options.env ?? process.env) ??
+    resolveWorkerLlmAdapter(workerEnv) ??
     bridgedHostLlm ??
     createNoopLlmAdapter();
   const hostLlm = options.llm ?? bridgedHostLlm ?? llm;
+  const hostAgentAdapter: WikiWizLlmAdapter | (() => WikiWizLlmAdapter | undefined) =
+    options.hostAgentAdapter ??
+    (() => {
+      const spec = detectAvailableHostAgentCli({ env: workerEnv, includeStandardGuiBins: true });
+      if (spec === null) {
+        return undefined;
+      }
+      return createHostAgentCliAdapter({
+        spec,
+        env: workerEnv,
+        cwd: options.defaultWorkspacePath,
+      });
+    });
   const hostLabel = options.hostLabel ?? "VS Code";
 
   const bridgedDispatchHandoff: AiHandoffDispatcher | undefined =
@@ -438,6 +479,7 @@ export function startRpcWorkerSession(options: RpcWorkerSessionOptions): RpcWork
       : {}),
     llm,
     hostLlm,
+    hostAgentAdapter,
     harness: "vscode",
     host: async () => ({
       hostId: "vscode",
@@ -460,7 +502,14 @@ export function startRpcWorkerSession(options: RpcWorkerSessionOptions): RpcWork
     ...(options.matchedBackupSlugResolver !== undefined
       ? { matchedBackupSlugResolver: options.matchedBackupSlugResolver }
       : {}),
-    updateCheck: { defaultHostChannel: "vscode" },
+    updateCheck: {
+      defaultHostChannel: "vscode",
+      ...(options.extensionMode !== undefined ? { extensionMode: options.extensionMode } : {}),
+      ...(options.vscodeCanInstallExtension !== undefined
+        ? { vscodeCanInstallExtension: options.vscodeCanInstallExtension }
+        : {}),
+    },
+    autoSweep: { enabled: true },
   });
 
   const inFlight = new Map<string, AbortController>();
@@ -693,6 +742,10 @@ export async function runRpcWorkerCli(argv: readonly string[]): Promise<void> {
     ...(parsed.hasHostLlm ? { hasHostLlm: true } : {}),
     ...(parsed.hostLlmAvailable ? { hostLlmAvailable: true } : {}),
     ...(parsed.hasHandoff ? { hasHandoff: true } : {}),
+    ...(parsed.extensionMode !== undefined ? { extensionMode: parsed.extensionMode } : {}),
+    ...(parsed.vscodeCanInstallExtension !== undefined
+      ? { vscodeCanInstallExtension: parsed.vscodeCanInstallExtension }
+      : {}),
     input: process.stdin,
     output: process.stdout,
     env: process.env,

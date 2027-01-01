@@ -7,11 +7,13 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MCP_PROTOCOL_VERSION,
   JSONRPC_VERSION,
+  MCP_ALL_PROMPT_NAMES,
   MCP_CANONICAL_PROMPT_NAMES,
   MCP_HOME_RESOURCE_URI,
   MCP_JSONRPC_ERROR_CODES,
   MCP_NODE_RESOURCE_URI_PREFIX,
   MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  MCP_UI_PROMPT_NAMES,
   createJsonRpcError,
   createJsonRpcSuccess,
   isSupportedMcpProtocolVersion,
@@ -70,6 +72,13 @@ test("@wikiwiz/mcp contracts lock protocol versions, JSON-RPC 2.0 envelopes, and
   });
 
   assert.deepEqual(MCP_CANONICAL_PROMPT_NAMES, ["wikiwiz-tripwire", "wikiwiz-protocol"]);
+  assert.deepEqual(MCP_UI_PROMPT_NAMES, ["open-wikiwiz", "review-inbox"]);
+  assert.deepEqual(MCP_ALL_PROMPT_NAMES, [
+    "open-wikiwiz",
+    "review-inbox",
+    "wikiwiz-tripwire",
+    "wikiwiz-protocol",
+  ]);
   assert.equal(MCP_HOME_RESOURCE_URI, "wiki://home");
   assert.equal(MCP_NODE_RESOURCE_URI_PREFIX, "wiki://node/");
 

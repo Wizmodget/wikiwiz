@@ -492,17 +492,67 @@ export function isHostAgentLlmAdapter(adapter: WikiWizLlmAdapter | undefined): b
   return adapter !== undefined && HOST_AGENT_ADAPTERS.has(adapter);
 }
 
-/** Checks `PATH` without spawning subprocesses or touching the network (`D014` / `D023`). */
-export function isBinaryOnPath(
+/**
+ * Environment sentinel passed to Plane A headless host-agent CLI subprocesses (`claude -p`,
+ * `codex exec`, `cursor-agent -p`, `agy -p`) so WikiWiz hooks and background auto-sweepers
+ * immediately no-op inside spawned Sweeper workers and never recurse (`D023` §6).
+ */
+export const WIKIWIZ_SWEEP_SUBPROCESS_ENV_VAR = "WIKIWIZ_SWEEP_SUBPROCESS" as const;
+
+/** Returns `true` when the current process is executing inside a spawned WikiWiz Sweeper worker. */
+export function isWikiWizSweepSubprocess(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[WIKIWIZ_SWEEP_SUBPROCESS_ENV_VAR];
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+function collectBinarySearchDirs(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  includeStandardGuiBins: boolean,
+): readonly string[] {
+  const pathValue = env["PATH"] ?? env["Path"] ?? "";
+  const delimiter = platform === "win32" ? ";" : ":";
+  const dirs = pathValue
+    .split(delimiter)
+    .map((dir) => dir.trim())
+    .filter((dir) => dir.length > 0);
+
+  if (includeStandardGuiBins && dirs.length > 0 && platform !== "win32") {
+    const home = (env["HOME"] ?? "").trim();
+    const extras = [
+      ...(home.length > 0
+        ? [path.join(home, ".local", "bin"), path.join(home, ".npm-global", "bin")]
+        : []),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+    ];
+    for (const extra of extras) {
+      if (!dirs.includes(extra)) {
+        dirs.push(extra);
+      }
+    }
+  }
+  return dirs;
+}
+
+/**
+ * Resolves the absolute executable path of `binary` on `PATH` (and optional Unix GUI fallback
+ * dirs when `includeStandardGuiBins: true`) with zero subprocess spawns and zero network calls.
+ */
+export function resolveBinaryPath(
   binary: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): boolean {
-  const pathValue = env["PATH"] ?? env["Path"] ?? "";
-  if (pathValue.trim().length === 0) {
-    return false;
+  options: { readonly includeStandardGuiBins?: boolean } = {},
+): string | null {
+  const dirs = collectBinarySearchDirs(env, platform, options.includeStandardGuiBins === true);
+  if (dirs.length === 0) {
+    return null;
   }
-  const delimiter = platform === "win32" ? ";" : ":";
   const extensions =
     platform === "win32"
       ? (env["PATHEXT"] ?? ".EXE;.CMD;.BAT;.COM")
@@ -511,16 +561,12 @@ export function isBinaryOnPath(
           .filter((ext) => ext.length > 0)
       : [""];
 
-  for (const dir of pathValue.split(delimiter)) {
-    const trimmedDir = dir.trim();
-    if (trimmedDir.length === 0) {
-      continue;
-    }
+  for (const dir of dirs) {
     for (const ext of extensions) {
       const candidate =
         platform === "win32" && !binary.toLowerCase().endsWith(ext)
-          ? path.join(trimmedDir, `${binary}${ext}`)
-          : path.join(trimmedDir, binary);
+          ? path.join(dir, `${binary}${ext}`)
+          : path.join(dir, binary);
       try {
         const stat = fs.statSync(candidate);
         if (!stat.isFile()) {
@@ -529,13 +575,22 @@ export function isBinaryOnPath(
         if (platform !== "win32") {
           fs.accessSync(candidate, fs.constants.X_OK);
         }
-        return true;
+        return candidate;
       } catch {
-        // Keep scanning PATH entries.
+        // Keep scanning search directories.
       }
     }
   }
-  return false;
+  return null;
+}
+
+/** Checks `PATH` without spawning subprocesses or touching the network (`D014` / `D023`). */
+export function isBinaryOnPath(
+  binary: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return resolveBinaryPath(binary, env, platform) !== null;
 }
 
 export interface DetectHostAgentCliOptions {
@@ -543,6 +598,8 @@ export interface DetectHostAgentCliOptions {
   readonly platform?: NodeJS.Platform;
   readonly preferredKind?: HostAgentCliKind;
   readonly commandExists?: (binary: string) => boolean;
+  /** Also check standard macOS/Linux GUI fallback bins (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`). */
+  readonly includeStandardGuiBins?: boolean;
 }
 
 /**
@@ -553,9 +610,16 @@ export function detectAvailableHostAgentCli(
   options: DetectHostAgentCliOptions = {},
 ): HostAgentCliSpec | null {
   const env = options.env ?? process.env;
+  if (options.commandExists === undefined && env["WIKIWIZ_DISABLE_HOST_AGENT_CLI"] === "1") {
+    return null;
+  }
   const platform = options.platform ?? process.platform;
   const exists =
-    options.commandExists ?? ((bin: string) => isBinaryOnPath(bin, env, platform));
+    options.commandExists ??
+    ((bin: string) =>
+      resolveBinaryPath(bin, env, platform, {
+        includeStandardGuiBins: options.includeStandardGuiBins === true,
+      }) !== null);
 
   const ordered =
     options.preferredKind !== undefined
@@ -734,12 +798,22 @@ export function createHostAgentCliAdapter(
       ]
         .filter((part) => part.length > 0)
         .join("\n");
+      const childEnv: NodeJS.ProcessEnv = {
+        ...(options.env ?? process.env),
+        [WIKIWIZ_SWEEP_SUBPROCESS_ENV_VAR]: "1",
+      };
+      const resolvedCommand =
+        options.runCommand !== undefined
+          ? spec.binary
+          : (resolveBinaryPath(spec.binary, childEnv, process.platform, {
+              includeStandardGuiBins: true,
+            }) ?? spec.binary);
       const res = await runCommand({
-        command: spec.binary,
+        command: resolvedCommand,
         args: spec.args,
         stdin: combinedPrompt,
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-        ...(options.env !== undefined ? { env: options.env } : {}),
+        env: childEnv,
         timeoutMs,
         ...(completeOptions.signal !== undefined ? { signal: completeOptions.signal } : {}),
       });

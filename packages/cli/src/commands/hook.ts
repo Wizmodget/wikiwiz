@@ -55,20 +55,7 @@ import {
   resolveCanonicalWorkspaceRoot,
 } from "@wikiwiz/runtime/runtime.js";
 import { hasWikiWizManifest, resolveVaultLocation } from "@wikiwiz/runtime/vault.js";
-import { createWikiWizAiSettingsStore } from "@wikiwiz/runtime/ai-settings.js";
-import {
-  buildStopPromptPatch,
-  createWorkspaceCaptureCheckpointStore,
-  resolveCaptureSessionKey,
-} from "@wikiwiz/runtime/distill/checkpoint.js";
-import { recordPostToolUseActivity } from "@wikiwiz/runtime/distill/post-tool-use.js";
-import { evaluateSessionStartTripwire } from "@wikiwiz/runtime/distill/session-start.js";
-import {
-  evaluateStopCaptureNeed,
-  readStopHookWorkspaceState,
-} from "@wikiwiz/runtime/distill/stop-hook.js";
 import { readHeadSha, readWorkspaceManifestAt } from "@wikiwiz/runtime/git-sync.js";
-import { formatStopHookContinuationReason } from "@wikiwiz/runtime/prompts.js";
 import type {
   NormalizedPreToolCall,
   NormalizedStopHookInput,
@@ -78,12 +65,6 @@ import type {
 
 import { CliUsageError, HOOK_EVENT_SUBCOMMANDS, parseHookEventArgs } from "../args.js";
 import type { HookEventArgs, HookEventSubcommand } from "../args.js";
-import {
-  recallStopHookDocIds,
-  scanStopHookCanonicalDocs,
-  stopHookRecallTokens,
-  toStopHookCanonicalDoc,
-} from "../hook-docs.js";
 import {
   HOOK_ACTIVE_SESSION_ID,
   createHookCoverageStore,
@@ -98,6 +79,17 @@ import {
 } from "../hook-output.js";
 import { readStdinText } from "../stdin.js";
 import type { CliStreams } from "../streams.js";
+import type { SpawnDetachedBackgroundSweepInput } from "./sweep.js";
+
+/** Zero-import check mirroring `@wikiwiz/runtime` `isWikiWizSweepSubprocess` to keep `pre-tool-use` cold startup under budget (`D023` §6). */
+function isSweepSubprocessEnv(env: NodeJS.ProcessEnv): boolean {
+  const raw = env["WIKIWIZ_SWEEP_SUBPROCESS"];
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
 
 /** Environment variable a harness wrapper can pin the session identity with. */
 export const WIKIWIZ_SESSION_ID_ENV_VAR = "WIKIWIZ_SESSION_ID" as const;
@@ -211,6 +203,8 @@ export interface HookCommandDependencies {
   readonly stdin?: Readable;
   readonly env?: NodeJS.ProcessEnv;
   readonly stdinTimeoutMs?: number;
+  /** Optional seam for testing detached background Sweeper spawning from `Stop` hooks (`D023` §6). */
+  readonly spawnBackgroundSweep?: (input: SpawnDetachedBackgroundSweepInput) => boolean;
 }
 
 function firstString(
@@ -881,6 +875,13 @@ async function runPreToolUse(
   dependencies: HookCommandDependencies,
 ): Promise<number> {
   const env = dependencies.env ?? process.env;
+  if (isSweepSubprocessEnv(env)) {
+    const allowStdout = args.harness !== "auto" ? formatHookAllow(args.harness) : "";
+    if (allowStdout.length > 0) {
+      io.stdout.write(allowStdout);
+    }
+    return 0;
+  }
   const warn = (message: string): void => {
     try {
       io.stderr.write(`wikiwiz hook pre-tool-use: ${message}\n`);
@@ -1110,11 +1111,18 @@ async function runSessionStart(
   dependencies: HookCommandDependencies,
 ): Promise<number> {
   const env = dependencies.env ?? process.env;
+  if (isSweepSubprocessEnv(env)) {
+    io.stdout.write("{}\n");
+    return 0;
+  }
   const payload = (await readPayload(io, dependencies, "session-start")) ?? {};
   const harness = resolveHookOutputHarness({ explicit: args.harness, payload });
 
   const requestedWorkspace = resolveRequestedWorkspace(payload, args, env, io.cwd);
   const resolvedVaultRoot = resolveHookVaultRoot(requestedWorkspace);
+  const { evaluateSessionStartTripwire } = await import(
+    "@wikiwiz/runtime/distill/session-start.js"
+  );
   let decision: ReturnType<typeof evaluateSessionStartTripwire>;
   try {
     decision = evaluateSessionStartTripwire({
@@ -1142,6 +1150,9 @@ async function runSessionStart(
     const checkoutRoot = findProjectRoot(requestedWorkspace) ?? decision.workspacePath;
     const headSha = readHeadSha(checkoutRoot);
     if (manifest !== null && headSha !== null) {
+      const { createWorkspaceCaptureCheckpointStore, resolveCaptureSessionKey } = await import(
+        "@wikiwiz/runtime/distill/checkpoint.js"
+      );
       const store = createWorkspaceCaptureCheckpointStore(decision.workspacePath);
       try {
         store.write({
@@ -1189,6 +1200,11 @@ async function runPostToolUse(
   dependencies: HookCommandDependencies,
 ): Promise<number> {
   const env = dependencies.env ?? process.env;
+  if (isSweepSubprocessEnv(env)) {
+    const harness = resolveHookOutputHarness({ explicit: args.harness, payload: {} });
+    io.stdout.write(formatHookPostToolUseAck(harness));
+    return 0;
+  }
   const payload = await readPayload(io, dependencies, "post-tool-use");
   if (payload !== null) {
     try {
@@ -1215,6 +1231,9 @@ async function runPostToolUse(
         const relativePath = (normalized?.targetPaths ?? [])
           .map((target) => toVaultRelativePath(vaultRoot, cwd, target, requestedWorkspace))
           .find((value): value is string => value !== undefined);
+        const { recordPostToolUseActivity } = await import(
+          "@wikiwiz/runtime/distill/post-tool-use.js"
+        );
         recordPostToolUseActivity({
           workspacePath: vaultRoot,
           ...(sessionId.length > 0 ? { sessionId } : {}),
@@ -1366,6 +1385,10 @@ async function runStop(
   dependencies: HookCommandDependencies,
 ): Promise<number> {
   const env = dependencies.env ?? process.env;
+  if (isSweepSubprocessEnv(env)) {
+    io.stdout.write("{}\n");
+    return 0;
+  }
   const payload = await readPayload(io, dependencies, "stop");
   if (payload === null) {
     // Empty or malformed stdin must fail open immediately without inspecting `io.cwd`.
@@ -1391,6 +1414,32 @@ async function runStop(
       const cwd = payloadCwd !== undefined ? safeResolvePath(vaultRoot, payloadCwd) : vaultRoot;
       const manifest = readWorkspaceManifestAt(vaultRoot);
       if (manifest !== null) {
+        const [
+          { createWikiWizAiSettingsStore },
+          {
+            buildStopPromptPatch,
+            createWorkspaceCaptureCheckpointStore,
+            resolveCaptureSessionKey,
+          },
+          {
+            evaluateStopCaptureNeed,
+            isAbnormalTermination,
+            readStopHookWorkspaceState,
+          },
+          { formatStopHookContinuationReason },
+          {
+            recallStopHookDocIds,
+            scanStopHookCanonicalDocs,
+            stopHookRecallTokens,
+            toStopHookCanonicalDoc,
+          },
+        ] = await Promise.all([
+          import("@wikiwiz/runtime/ai-settings.js"),
+          import("@wikiwiz/runtime/distill/checkpoint.js"),
+          import("@wikiwiz/runtime/distill/stop-hook.js"),
+          import("@wikiwiz/runtime/prompts.js"),
+          import("../hook-docs.js"),
+        ]);
         const store = createWorkspaceCaptureCheckpointStore(vaultRoot);
         try {
           const sessionKey = resolveCaptureSessionKey(sessionId);
@@ -1412,18 +1461,19 @@ async function runStop(
             let autoCaptureEnabled = true;
             try {
               autoCaptureEnabled =
-                createWikiWizAiSettingsStore().isAutoCaptureEnabled(vaultRoot);
+                createWikiWizAiSettingsStore({ env }).isAutoCaptureEnabled(vaultRoot);
             } catch {
               // An unreadable settings sidecar must never invent an opt-out.
             }
+            const normalizedStop = normalizeStopPayload({
+              harness: captureHarness,
+              payload,
+              sessionId,
+              workspacePath: vaultRoot,
+              cwd,
+            });
             const decision = evaluateStopCaptureNeed({
-              stop: normalizeStopPayload({
-                harness: captureHarness,
-                payload,
-                sessionId,
-                workspacePath: vaultRoot,
-                cwd,
-              }),
+              stop: normalizedStop,
               workspace,
               checkpoint,
               autoCaptureEnabled,
@@ -1466,6 +1516,47 @@ async function runStop(
                 changedPaths: decision.changedPaths,
                 candidateDocIds,
               });
+            } else if (
+              autoCaptureEnabled &&
+              !isAbnormalTermination(normalizedStop.terminationReason)
+            ) {
+              // Layer B (`D023` §6): once the turn is genuinely finished (not continuing and not
+              // abnormally cancelled), run a dirty+cooldown check (including bounded transcript
+              // mtime check for the calling harness when no faster Git/SQLite signal fired) and
+              // spawn a detached `wikiwiz sweep --trigger stop-hook --background --if-dirty` worker.
+              try {
+                const transcriptHarness =
+                  captureHarness === "antigravity" ||
+                  captureHarness === "claude-code" ||
+                  captureHarness === "codex" ||
+                  captureHarness === "cursor"
+                    ? captureHarness
+                    : undefined;
+                const [{ evaluateAutoSweepEligibility }, { spawnDetachedBackgroundSweep }] =
+                  await Promise.all([
+                    import("@wikiwiz/runtime/service/auto-sweep.js"),
+                    import("./sweep.js"),
+                  ]);
+                const eligibility = await evaluateAutoSweepEligibility({
+                  workspacePath: vaultRoot,
+                  trigger: "stop-hook",
+                  autoReviewEnabled: autoCaptureEnabled,
+                  ...(transcriptHarness !== undefined
+                    ? { harnessId: transcriptHarness }
+                    : { skipTranscriptCheck: true }),
+                  env,
+                });
+                if (eligibility.eligible) {
+                  const spawner = dependencies.spawnBackgroundSweep ?? spawnDetachedBackgroundSweep;
+                  spawner({
+                    workspacePath: eligibility.vaultRoot ?? vaultRoot,
+                    trigger: "stop-hook",
+                    env,
+                  });
+                }
+              } catch {
+                // Best-effort background sweep trigger must never affect Stop hook reliability.
+              }
             }
           }
         } finally {

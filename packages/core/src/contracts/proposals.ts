@@ -403,6 +403,8 @@ export interface ProposalSubmission {
   readonly routingTier?: RoutingTier;
   /** Optional `D019` §2 approval category classified for this submission. */
   readonly approvalCategory?: ApprovalCategory;
+  /** Optional pending proposal IDs on the same `targetNodeId` superseded by this combined draft. */
+  readonly replacesProposalIds?: readonly string[];
 }
 
 /**
@@ -552,6 +554,8 @@ export interface StagedProposalRecord {
   readonly briefV2?: ProposalBriefV2;
   /** Optional grouping key uniting multiple pending drafts targeting the same document (`D020` §2). */
   readonly groupKey?: string;
+  /** Optional earlier pending proposal IDs superseded when this combined draft was staged. */
+  readonly replacesProposalIds?: readonly string[];
 }
 
 /** Alias matching Sprint 4 (`WOS-44`) `ProposalRecord` naming across core & plugin callers. */

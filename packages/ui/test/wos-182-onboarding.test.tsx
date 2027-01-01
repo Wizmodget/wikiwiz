@@ -261,7 +261,7 @@ test("WOS-182: Antigravity global clipboard-prompt runs vault-first init, shows 
     // Step 2: clipboard-prompt primary CTA without superfluous pills/subheader/tip
     const btn = container.querySelector('[data-home-onboarding-action="handoff-coding-agent"]');
     assert.ok(btn);
-    assert.match(btn.textContent ?? "", /Set up & copy prompt/u);
+    assert.match(btn.textContent ?? "", /Set up & get prompt/u);
     const step2Text = container.textContent ?? "";
     assert.equal(
       /side\s*pane/iu.test(step2Text),

@@ -104,7 +104,10 @@ function formatApplyReport(result: UpdateApplyResult): string {
 
 /** Combined injectable options for `runUpdateCommand`. */
 export type RunUpdateCommandOptions = Omit<CheckForUpdatesOptions, "force" | "hostChannel"> &
-  Pick<ApplySelfUpdateOptions, "execFileImpl" | "applyUpdate" | "refreshInstalledHarnesses">;
+  Pick<
+    ApplySelfUpdateOptions,
+    "execFileImpl" | "applyUpdate" | "refreshInstalledHarnesses" | "readFileSync"
+  >;
 
 /** Executes `wikiwiz update [--check] [--apply] [--json]` and returns its process exit code. */
 export async function runUpdateCommand(

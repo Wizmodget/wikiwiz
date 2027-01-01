@@ -11,7 +11,12 @@
  * ordered, so repeated calls over identical snapshots render byte-identical output.
  */
 
-import { formatSupersessionTombstone, resolveNodeOriginKind } from "@wikiwiz/core";
+import {
+  formatSupersessionTombstone,
+  openIndexStoreInMemory,
+  resolveNodeOriginKind,
+} from "@wikiwiz/core";
+import { resolveDirectionalVaultSnapshot } from "@wikiwiz/core/compiler/compiler.js";
 import type { LinkVerb, WikiNode } from "@wikiwiz/core";
 
 import {
@@ -372,128 +377,148 @@ export function graphImpact(
   }
 
   const prepared = runtime.prepare(signal);
-  const { snapshot, indexStore } = prepared;
-  const lookups: EdgeLookups = {
-    outbound: (nodeId, verbs) => indexStore.getOutboundEdges(nodeId, verbs),
-    inbound: (nodeId, verbs) => indexStore.getInboundEdges(nodeId, verbs),
-  };
-
   assertNotAborted(signal);
-  const nodeById = new Map<string, WikiNode>();
-  for (const node of snapshot.nodes) {
-    nodeById.set(node.id, node);
-  }
+  const directional = resolveDirectionalVaultSnapshot({
+    snapshot: prepared.snapshot,
+    includeInherited: scopeMode === "unified-wizos",
+    mode: runtime.mode,
+    overlayDirtyPrimaryWorktree: runtime.overlayDirtyPrimaryWorktree,
+  });
+  const snapshot = directional.snapshot;
+  const needsEphemeralIndex = directional.changed;
+  const indexStore = needsEphemeralIndex ? openIndexStoreInMemory() : prepared.indexStore;
 
-  // `D021` (`system_flow_excludes_unlinked_foreign_docs: true`): foreign-vault docs appear in
-  // `System flow` only when a local document explicitly links to them via typed links or wikilinks.
-  const linkedForeignIds = new Set<string>();
-  for (const node of snapshot.nodes) {
-    if (node.provenance.inherited) {
-      continue;
+  try {
+    if (needsEphemeralIndex) {
+      indexStore.rebuildFromSnapshot(snapshot);
     }
-    for (const edge of lookups.outbound(node.id)) {
-      if (!edge.isExternalUri) {
-        linkedForeignIds.add(edge.targetId);
+
+    const lookups: EdgeLookups = {
+      outbound: (nodeId, verbs) => indexStore.getOutboundEdges(nodeId, verbs),
+      inbound: (nodeId, verbs) => indexStore.getInboundEdges(nodeId, verbs),
+    };
+
+    assertNotAborted(signal);
+    const nodeById = new Map<string, WikiNode>();
+    for (const node of snapshot.nodes) {
+      nodeById.set(node.id, node);
+    }
+
+    // `D021` (`system_flow_excludes_unlinked_foreign_docs: true`): foreign-vault docs appear in
+    // `System flow` only when a local document explicitly links to them via typed links or wikilinks.
+    const linkedForeignIds = new Set<string>();
+    for (const node of snapshot.nodes) {
+      if (node.provenance.inherited) {
+        continue;
+      }
+      for (const edge of lookups.outbound(node.id)) {
+        if (!edge.isExternalUri) {
+          linkedForeignIds.add(edge.targetId);
+        }
+      }
+      for (const targetId of node.wikilinks) {
+        linkedForeignIds.add(targetId);
       }
     }
-    for (const targetId of node.wikilinks) {
-      linkedForeignIds.add(targetId);
-    }
-  }
 
-  const scopedNodes = snapshot.nodes.filter((node) => {
-    if (node.provenance.inherited) {
-      if (scopeMode === "workspace" || !linkedForeignIds.has(node.id)) {
+    const scopedNodes = snapshot.nodes.filter((node) => {
+      if (node.provenance.inherited) {
+        if (scopeMode === "workspace" || !linkedForeignIds.has(node.id)) {
+          return false;
+        }
+      }
+      if (!includeArchived && node.status === "archived") {
         return false;
       }
-    }
-    if (!includeArchived && node.status === "archived") {
-      return false;
-    }
-    return true;
-  });
-  const scopedIds = new Set(scopedNodes.map((node) => node.id));
-
-  let includedNodes: readonly WikiNode[] = scopedNodes;
-  let hopDistances: ReadonlyMap<string, number> | null = null;
-  if (focalNodeId !== null) {
-    if (!scopedIds.has(focalNodeId)) {
-      if (nodeById.has(focalNodeId)) {
-        throw notFound(
-          `graph.impact focal node "${focalNodeId}" is excluded by the current scopeMode/includeArchived filters.`,
-          { focalNodeId, scopeMode, includeArchived },
-        );
-      }
-      throw notFound(`graph.impact focal node not found: "${focalNodeId}"`, { focalNodeId });
-    }
-    hopDistances = computeHopDistances(focalNodeId, maxHops, scopedIds, lookups, signal);
-    includedNodes = scopedNodes.filter((node) => hopDistances?.has(node.id) === true);
-  }
-
-  assertNotAborted(signal);
-  const includedIds = new Set(includedNodes.map((node) => node.id));
-  const localWorkspaceName = snapshot.manifest.workspace.name;
-  const nodes: LineageGraphNode[] = [...includedNodes]
-    .sort(byNodeId)
-    .map((node) => {
-      const isLocal = !node.provenance.inherited;
-      const owningWorkspaceId = node.provenance.originWorkspaceId ?? node.provenance.workspaceId;
-      const owningWorkspaceName =
-        node.provenance.originWorkspaceName ?? (isLocal ? localWorkspaceName : undefined);
-      const owningWorkspacePath = resolveGraphNodeOwningPath(
-        node,
-        runtime.workspacePath,
-        snapshot.manifest,
-      );
-      return {
-        id: node.id,
-        title: node.title,
-        type: node.type,
-        layer: NODE_TYPE_LAYER[node.type],
-        status: node.status,
-        ...(node.delivery !== undefined ? { delivery: node.delivery } : {}),
-        scopes: node.scopes,
-        inherited: node.provenance.inherited,
-        workspaceId: node.provenance.workspaceId,
-        needsReview: node.needsReview === true,
-        hopDistance: hopDistances === null ? null : (hopDistances.get(node.id) ?? null),
-        workRefUris: lookups
-          .outbound(node.id, TRACKED_BY_VERBS)
-          .filter((edge) => edge.isExternalUri)
-          .map((edge) => edge.targetId),
-        originKind: resolveNodeOriginKind(node.provenance),
-        originWorkspaceId: owningWorkspaceId,
-        ...(owningWorkspaceName !== undefined ? { originWorkspaceName: owningWorkspaceName } : {}),
-        owningWorkspaceId,
-        ...(owningWorkspaceName !== undefined ? { owningWorkspaceName } : {}),
-        ...(owningWorkspacePath !== undefined ? { owningWorkspacePath } : {}),
-        isLocal,
-      };
+      return true;
     });
+    const scopedIds = new Set(scopedNodes.map((node) => node.id));
 
-  const edges: GraphEdgeRecord[] = [];
-  for (const node of includedNodes) {
-    for (const edge of lookups.outbound(node.id)) {
-      if (!includedIds.has(edge.sourceId)) {
-        continue;
+    let includedNodes: readonly WikiNode[] = scopedNodes;
+    let hopDistances: ReadonlyMap<string, number> | null = null;
+    if (focalNodeId !== null) {
+      if (!scopedIds.has(focalNodeId)) {
+        if (nodeById.has(focalNodeId)) {
+          throw notFound(
+            `graph.impact focal node "${focalNodeId}" is excluded by the current scopeMode/includeArchived filters.`,
+            { focalNodeId, scopeMode, includeArchived },
+          );
+        }
+        throw notFound(`graph.impact focal node not found: "${focalNodeId}"`, { focalNodeId });
       }
-      if (!edge.isExternalUri && !includedIds.has(edge.targetId)) {
-        continue;
+      hopDistances = computeHopDistances(focalNodeId, maxHops, scopedIds, lookups, signal);
+      includedNodes = scopedNodes.filter((node) => hopDistances?.has(node.id) === true);
+    }
+
+    assertNotAborted(signal);
+    const includedIds = new Set(includedNodes.map((node) => node.id));
+    const localWorkspaceName = snapshot.manifest.workspace.name;
+    const nodes: LineageGraphNode[] = [...includedNodes]
+      .sort(byNodeId)
+      .map((node) => {
+        const isLocal = !node.provenance.inherited;
+        const owningWorkspaceId = node.provenance.originWorkspaceId ?? node.provenance.workspaceId;
+        const owningWorkspaceName =
+          node.provenance.originWorkspaceName ?? (isLocal ? localWorkspaceName : undefined);
+        const owningWorkspacePath = resolveGraphNodeOwningPath(
+          node,
+          runtime.workspacePath,
+          snapshot.manifest,
+        );
+        return {
+          id: node.id,
+          title: node.title,
+          type: node.type,
+          layer: NODE_TYPE_LAYER[node.type],
+          status: node.status,
+          ...(node.delivery !== undefined ? { delivery: node.delivery } : {}),
+          scopes: node.scopes,
+          inherited: node.provenance.inherited,
+          workspaceId: node.provenance.workspaceId,
+          needsReview: node.needsReview === true,
+          hopDistance: hopDistances === null ? null : (hopDistances.get(node.id) ?? null),
+          workRefUris: lookups
+            .outbound(node.id, TRACKED_BY_VERBS)
+            .filter((edge) => edge.isExternalUri)
+            .map((edge) => edge.targetId),
+          originKind: resolveNodeOriginKind(node.provenance),
+          originWorkspaceId: owningWorkspaceId,
+          ...(owningWorkspaceName !== undefined ? { originWorkspaceName: owningWorkspaceName } : {}),
+          owningWorkspaceId,
+          ...(owningWorkspaceName !== undefined ? { owningWorkspaceName } : {}),
+          ...(owningWorkspacePath !== undefined ? { owningWorkspacePath } : {}),
+          isLocal,
+        };
+      });
+
+    const edges: GraphEdgeRecord[] = [];
+    for (const node of includedNodes) {
+      for (const edge of lookups.outbound(node.id)) {
+        if (!includedIds.has(edge.sourceId)) {
+          continue;
+        }
+        if (!edge.isExternalUri && !includedIds.has(edge.targetId)) {
+          continue;
+        }
+        edges.push(edge);
       }
-      edges.push(edge);
+    }
+    edges.sort(compareEdges);
+
+    assertNotAborted(signal);
+    return {
+      workspaceId: snapshot.manifest.workspace.id,
+      sourceRef: snapshot.sourceRef,
+      commitSha: snapshot.commitSha,
+      focalNodeId,
+      maxHops,
+      nodes,
+      edges,
+      anomalies: buildAnomalies(scopedNodes, scopedIds, nodeById, lookups),
+    };
+  } finally {
+    if (needsEphemeralIndex) {
+      indexStore.close();
     }
   }
-  edges.sort(compareEdges);
-
-  assertNotAborted(signal);
-  return {
-    workspaceId: snapshot.manifest.workspace.id,
-    sourceRef: snapshot.sourceRef,
-    commitSha: snapshot.commitSha,
-    focalNodeId,
-    maxHops,
-    nodes,
-    edges,
-    anomalies: buildAnomalies(scopedNodes, scopedIds, nodeById, lookups),
-  };
 }

@@ -387,6 +387,33 @@ button.ww-cmdk-mode-chip:focus-visible {
   white-space: nowrap;
 }
 
+.ww-cmdk-handoff-btn-secondary {
+  border-color: var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ww-cmdk-handoff-btn-secondary:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.ww-cmdk-handoff-pre {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--ww-radius-control, 10px);
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--dsh-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  font-weight: var(--ww-weight-regular, 400);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
 .ww-cmdk-passages-note {
   margin: 0;
   padding: 0 2px 10px;

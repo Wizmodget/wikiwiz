@@ -174,6 +174,12 @@ const parameters: WikiWizAuthorParameterMap = {
     description:
       "Alias for `user_directed_quote`: optional verbatim quote from the human's message when explicitly asked in chat.",
   },
+  replaces_proposal_ids: {
+    type: "array",
+    items: { type: "string" },
+    description:
+      "Optional pending proposal IDs on the same target_node_id superseded by this combined draft; those pending drafts are retired automatically when staged.",
+  },
   workspace_path: {
     type: "string",
     description:
@@ -193,6 +199,10 @@ const outputSchema: WikiWizJsonSchemaNode = {
     transcriptVerified: { type: "boolean" },
     changeId: { type: "string" },
     escalationNote: { type: "string" },
+    supersededProposalIds: {
+      type: "array",
+      items: { type: "string" },
+    },
   },
   required: ["proposalId", "status", "fingerprintSha256", "targetNodeId", "targetRelativePath"],
   additionalProperties: false,
@@ -393,6 +403,12 @@ export function buildProposalSubmission(
       `${PROPOSALS_SUBMIT_TOOL_NAME}.user_quote`,
     );
 
+  const replacesProposalIds = readOptionalStringArray(
+    record,
+    "replaces_proposal_ids",
+    `${PROPOSALS_SUBMIT_TOOL_NAME}.replaces_proposal_ids`,
+  );
+
   return {
     operation,
     targetNodeId,
@@ -411,6 +427,9 @@ export function buildProposalSubmission(
     ...(summary !== undefined ? { summary } : {}),
     ...(implications !== undefined && implications.length > 0 ? { implications } : {}),
     ...(userDirectedQuote !== undefined ? { userDirectedQuote } : {}),
+    ...(replacesProposalIds !== undefined && replacesProposalIds.length > 0
+      ? { replacesProposalIds }
+      : {}),
   };
 }
 
@@ -433,6 +452,9 @@ function renderProposalResult(value: ProposalsSubmitToolOutput): string {
       `- target path: ${value.targetRelativePath}`,
       `- fingerprint: ${value.fingerprintSha256}`,
       ...(value.changeId !== undefined ? [`- changeId: ${value.changeId}`] : []),
+      ...(value.supersededProposalIds !== undefined && value.supersededProposalIds.length > 0
+        ? [`- retired earlier drafts: ${value.supersededProposalIds.length}`]
+        : []),
     ].join("\n"),
     footer,
   ]);
@@ -543,6 +565,9 @@ export function createProposalsSubmitTool(deps: ApprovalAwareProposalsSubmitDepe
           ...(result.changeId !== undefined ? { changeId: result.changeId } : {}),
           ...(result.escalationNote !== undefined
             ? { escalationNote: result.escalationNote }
+            : {}),
+          ...(result.supersededProposalIds !== undefined && result.supersededProposalIds.length > 0
+            ? { supersededProposalIds: result.supersededProposalIds }
             : {}),
         };
       } finally {

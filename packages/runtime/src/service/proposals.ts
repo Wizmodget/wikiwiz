@@ -73,11 +73,16 @@ import type {
   ProposalSubmitParams,
   ProposalSubmitResult,
   ProposalTargetNodeSnapshot,
+  ProposalsDraftCombinedParams,
+  ProposalsDraftCombinedResult,
   ProposalsGetRevisionParams,
   ProposalsGetRevisionResult,
   ProposalsListParams,
   ProposalsListResult,
+  ProposalsRestoreSupersededParams,
+  ProposalsRestoreSupersededResult,
 } from "../contracts.js";
+import type { WikiWizLlmAdapter } from "../llm.js";
 import { assertNotAborted } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
 import { formatSecretRedactionNotice, scrubInlineSecrets } from "../secret-scrubber.js";
@@ -108,6 +113,7 @@ import {
   WikiCommitError,
 } from "../git-sync.js";
 import {
+  applySupersedeAndStalenessCascade,
   findAppliedLocalNode,
   findSnapshotNode,
   findSnapshotNodeByPath,
@@ -1097,6 +1103,24 @@ function normalizeProposalSubmission(
     }
   }
 
+  let replacesProposalIds: readonly string[] | undefined;
+  if (rawSubmission.replacesProposalIds !== undefined) {
+    if (
+      !Array.isArray(rawSubmission.replacesProposalIds) ||
+      rawSubmission.replacesProposalIds.some(
+        (entry) => typeof entry !== "string" || entry.trim().length === 0,
+      )
+    ) {
+      throw validationError("replacesProposalIds must be an array of non-empty strings when provided.");
+    }
+    const deduped = [
+      ...new Set(rawSubmission.replacesProposalIds.map((entry) => entry.trim())),
+    ];
+    if (deduped.length > 0) {
+      replacesProposalIds = deduped;
+    }
+  }
+
   const rationale =
     totalRedactedCount > 0
       ? `${rationaleScrub.text}\n\n${formatSecretRedactionNotice(totalRedactedCount, [...matchedKindsSet])}`
@@ -1127,6 +1151,7 @@ function normalizeProposalSubmission(
     ...(summary !== undefined ? { summary } : {}),
     ...(implications !== undefined ? { implications } : {}),
     ...(userDirectedQuote !== undefined ? { userDirectedQuote } : {}),
+    ...(replacesProposalIds !== undefined ? { replacesProposalIds } : {}),
   };
 }
 
@@ -1302,6 +1327,22 @@ export function submitProposal(
       reviewer: "system:tier2-auto-save",
       reason: `Tier 2 auto-saved (${routing.category})`,
     });
+    const cascadeResult = applySupersedeAndStalenessCascade({
+      runtime,
+      snapshot: prepared.snapshot,
+      operation: submission.operation,
+      primaryWrittenNode: parsedNode,
+      existingPrimaryNode: existingById,
+      supersedesNodeId: submission.supersedesNodeId,
+      allowSupersedeFlip: true,
+      tier: "auto-saved",
+      supersedeCategory: "housekeeping",
+      supersedeOrigin: routing.category === "user-directed-chat" ? "from-chat" : "auto-saved",
+      cascadeOrigin: "auto-saved",
+      proposalId: staged.proposalId,
+      recentChangesStore: options.recentChangesStore,
+      recentChangesOptions: options.recentChangesOptions,
+    });
     runtime.prepare(signal);
 
     return {
@@ -1310,6 +1351,15 @@ export function submitProposal(
       changeId: receipt.changeId,
       ...(routing.transcriptVerified !== undefined
         ? { transcriptVerified: routing.transcriptVerified }
+        : {}),
+      ...(cascadeResult.supersededNodeIds.length > 0
+        ? { supersededNodeIds: cascadeResult.supersededNodeIds }
+        : {}),
+      ...(cascadeResult.flaggedStaleNodeIds.length > 0
+        ? { flaggedStaleNodeIds: cascadeResult.flaggedStaleNodeIds }
+        : {}),
+      ...(staged.replacesProposalIds !== undefined && staged.replacesProposalIds.length > 0
+        ? { supersededProposalIds: staged.replacesProposalIds }
         : {}),
     };
   }
@@ -1337,6 +1387,9 @@ export function submitProposal(
       ? { transcriptVerified: routing.transcriptVerified }
       : {}),
     ...(routing.escalationNote !== undefined ? { escalationNote: routing.escalationNote } : {}),
+    ...(staged.replacesProposalIds !== undefined && staged.replacesProposalIds.length > 0
+      ? { supersededProposalIds: staged.replacesProposalIds }
+      : {}),
   };
 }
 
@@ -1713,6 +1766,25 @@ export function reviewProposal(
     );
   }
 
+  // Contract A & B (`WOS-219` / `WOS-225`): flip superseded local targets to `status: superseded`
+  // and cascade `needs_review: true` onto directly dependent 1-hop local specs/architecture/playbooks.
+  const cascadeResult = applySupersedeAndStalenessCascade({
+    runtime,
+    snapshot: prepared.snapshot,
+    operation: proposal.operation,
+    primaryWrittenNode: effectiveRatified,
+    existingPrimaryNode: existingById,
+    supersedesNodeId: proposal.supersedesNodeId,
+    allowSupersedeFlip: true,
+    tier: "inbox",
+    supersedeCategory: "housekeeping",
+    supersedeOrigin: "inbox-approved",
+    cascadeOrigin: "inbox-approved",
+    proposalId: proposal.proposalId,
+    recentChangesStore: options.recentChangesStore,
+    recentChangesOptions: options.recentChangesOptions,
+  });
+
   // `D016` / `WOS-114`: when an Inbox ratification promotes a source `exploratory` note
   // (via `supersedesNodeId`, `links.supersedes`, or explicit `wiki://` promotion provenance),
   // cleanly archive the source exploratory note in the same ratification step so duplicates never linger.
@@ -1750,7 +1822,7 @@ export function reviewProposal(
       : autoCommitRatifiedPaths(
           prepared.snapshot.manifest,
           runtime.workspacePath,
-          [target.relativePath, ...retiredRelativePaths],
+          [target.relativePath, ...cascadeResult.modifiedRelativePaths, ...retiredRelativePaths],
           {
             proposalId: proposal.proposalId,
             decision: review.decision,
@@ -1824,6 +1896,12 @@ export function reviewProposal(
     ...(changeId !== undefined ? { changeId } : {}),
     ...(appliedResolution !== undefined ? { appliedResolution } : {}),
     resultingHeadSha256: applied.provenance.contentSha256,
+    ...(cascadeResult.supersededNodeIds.length > 0
+      ? { supersededNodeIds: cascadeResult.supersededNodeIds }
+      : {}),
+    ...(cascadeResult.flaggedStaleNodeIds.length > 0
+      ? { flaggedStaleNodeIds: cascadeResult.flaggedStaleNodeIds }
+      : {}),
   };
 }
 
@@ -2071,6 +2149,246 @@ function retirePromotedSourceExploratoryNotes(
  * Returns the new commit SHA, or `undefined` for the default `manual` policy, a clean tree, or any
  * failure (the ratified Markdown is already written; `workspace.status` reports it as uncommitted).
  */
+/* -------------------------------------------------------------------------------------------- */
+/* `proposals.draftCombined` & `proposals.restoreSuperseded`                                    */
+/* -------------------------------------------------------------------------------------------- */
+
+function stripMarkdownCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenceMatch = /^```(?:markdown|md|yaml)?[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/iu.exec(trimmed);
+  return fenceMatch?.[1]?.trim() ?? trimmed;
+}
+
+/**
+ * Combines one or more conflicting pending proposals for the same document via Plane A Background
+ * AI (`D023` §1) and atomically stages the combined draft into Inbox while superseding the
+ * replaced pending drafts (`replacesProposalIds`). Degrades cleanly to `{ mode: "fallback" }`
+ * when no Plane A model is active or the model output fails Markdown/frontmatter validation.
+ */
+export async function draftCombinedProposals(
+  runtime: WorkspaceRuntime,
+  params: ProposalsDraftCombinedParams,
+  signal: AbortSignal | undefined,
+  llm: WikiWizLlmAdapter | undefined,
+): Promise<ProposalsDraftCombinedResult> {
+  assertNotAborted(signal);
+  if (params === null || typeof params !== "object" || !Array.isArray(params.proposalIds)) {
+    throw validationError("proposals.draftCombined requires a proposalIds array.");
+  }
+  const requestedIds = [
+    ...new Set(
+      params.proposalIds
+        .filter((id): id is string => typeof id === "string")
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0),
+    ),
+  ];
+  if (requestedIds.length === 0) {
+    throw validationError("proposals.draftCombined requires at least one non-empty proposalId.");
+  }
+
+  const prepared = runtime.prepare(signal);
+  assertNotAborted(signal);
+
+  const pendingProposals: StagedProposalRecord[] = [];
+  for (const id of requestedIds) {
+    const rec = prepared.stagingStore.getProposal(id);
+    if (rec !== null && rec.status === "pending") {
+      pendingProposals.push(rec);
+    }
+  }
+  if (pendingProposals.length === 0) {
+    throw notFound("No pending proposals matched the requested proposalIds.", {
+      proposalIds: requestedIds,
+    });
+  }
+
+  const targetNodeId =
+    typeof params.targetNodeId === "string" && params.targetNodeId.trim().length > 0
+      ? params.targetNodeId.trim()
+      : pendingProposals[0]!.targetNodeId;
+  for (const rec of pendingProposals) {
+    if (rec.targetNodeId !== targetNodeId) {
+      throw validationError(
+        `All proposals passed to proposals.draftCombined must target "${targetNodeId}" (got "${rec.targetNodeId}").`,
+      );
+    }
+  }
+
+  if (llm === undefined || !llm.isAvailable()) {
+    return {
+      mode: "fallback",
+      supersededProposalIds: [],
+      message: "Background AI is not active.",
+    };
+  }
+
+  const existingNode = findSnapshotNode(prepared.snapshot, targetNodeId);
+  const lead = pendingProposals[0]!;
+  const targetRelativePath = existingNode?.provenance.relativePath ?? lead.targetRelativePath;
+  const target = resolveVaultWriteTarget(
+    runtime.workspacePath,
+    prepared.snapshot.manifest,
+    targetRelativePath,
+  );
+  const currentMarkdown = existingNode?.rawMarkdown ?? "";
+  const docTitle = existingNode?.title ?? targetNodeId;
+
+  const draftSections = pendingProposals
+    .map((rec, index) => {
+      const label =
+        pendingProposals.length > 1
+          ? `### Conflicting draft ${index + 1} (${rec.proposalId})`
+          : `### Conflicting draft (${rec.proposalId})`;
+      const note = rec.summary ?? rec.rationale;
+      return `${label}\nRationale: ${note}\n\n${rec.proposedMarkdown}`;
+    })
+    .join("\n\n");
+
+  const systemPrompt =
+    "You merge conflicting Markdown edits for a WikiWiz knowledge base document. " +
+    "Preserve the document's canonical YAML frontmatter (keep id, type, status, owners, and merge scopes/links cleanly). " +
+    "Combine every distinct, non-contradictory fact and rule from the current document and all conflicting drafts into clear, well-structured Markdown prose without duplication or conflict markers. " +
+    "Return ONLY the complete merged Markdown document starting with `---`, with no commentary and no surrounding code fences.";
+
+  const userPrompt = [
+    `Combine the updates for "${docTitle}" (id: ${targetNodeId}) into a single coherent document.`,
+    currentMarkdown.trim().length > 0 ? `### Current document\n\n${currentMarkdown}` : "",
+    draftSections,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  let rawOutput: string | null = null;
+  try {
+    rawOutput = await llm.complete(
+      {
+        system: systemPrompt,
+        user: userPrompt,
+        maxTokens: 4096,
+        temperature: 0.2,
+        purpose: "proposals.draftCombined",
+      },
+      signal !== undefined ? { signal } : undefined,
+    );
+  } catch {
+    return {
+      mode: "fallback",
+      supersededProposalIds: [],
+      message: "Background AI could not complete the combined draft.",
+    };
+  }
+  assertNotAborted(signal);
+
+  if (typeof rawOutput !== "string" || rawOutput.trim().length === 0) {
+    return {
+      mode: "fallback",
+      supersededProposalIds: [],
+      message: "Background AI returned no combined draft.",
+    };
+  }
+
+  const scrubbed = scrubInlineSecrets(stripMarkdownCodeFence(rawOutput)).text;
+  const cleanedMarkdown = stripCaptureProvenanceFooter(scrubbed);
+  let candidate: WikiNode;
+  try {
+    candidate = parseCandidateNodeMarkdown(cleanedMarkdown, target, prepared.snapshot.manifest);
+  } catch {
+    return {
+      mode: "fallback",
+      supersededProposalIds: [],
+      message: "Background AI draft did not pass frontmatter validation.",
+    };
+  }
+  if (candidate.id !== targetNodeId) {
+    return {
+      mode: "fallback",
+      supersededProposalIds: [],
+      message: "Background AI draft changed the document id.",
+    };
+  }
+
+  const mergedScopes = [
+    ...new Set([
+      ...(existingNode?.scopes ?? []),
+      ...pendingProposals.flatMap((rec) => rec.scopes),
+      ...candidate.scopes,
+    ]),
+  ];
+  const mergedRefs = pendingProposals.flatMap((rec) => rec.provenanceRefs);
+  const provenanceRefs =
+    mergedRefs.length > 0
+      ? mergedRefs
+      : [{ uri: `wiki://${targetNodeId}`, kind: "wiki-node" as const }];
+  const replacesProposalIds = pendingProposals.map((rec) => rec.proposalId);
+  const draftCount = pendingProposals.length;
+  const summary =
+    draftCount > 1
+      ? `Combines ${draftCount} conflicting drafts with the current document.`
+      : "Combines this conflicting draft with the current document.";
+  const rationale =
+    draftCount > 1
+      ? `Merged ${draftCount} conflicting pending drafts (${replacesProposalIds.join(", ")}) with the current canonical version of "${docTitle}".`
+      : `Merged conflicting pending draft (${replacesProposalIds[0]}) with the current canonical version of "${docTitle}".`;
+
+  const staged = prepared.stagingStore.submitProposal({
+    operation: existingNode !== null ? "patch-node" : lead.operation,
+    targetNodeId,
+    candidateNodeType: existingNode?.type ?? candidate.type,
+    candidateEpistemicStatus: existingNode?.status ?? candidate.status,
+    targetRelativePath: target.relativePath,
+    ...(existingNode !== null ? { baseContentSha256: existingNode.provenance.contentSha256 } : {}),
+    ...(existingNode !== null ? { baseMarkdown: existingNode.rawMarkdown } : {}),
+    proposedMarkdown: cleanedMarkdown,
+    summary,
+    rationale,
+    producerId: "background-ai:combine",
+    modelTier: lead.modelTier,
+    ...(mergedScopes.length > 0 ? { scopes: mergedScopes } : {}),
+    provenanceRefs,
+    routingTier: "inbox",
+    replacesProposalIds,
+  });
+
+  return {
+    mode: "ai-combined",
+    proposal: staged,
+    supersededProposalIds: staged.replacesProposalIds ?? [],
+    message: "Combined draft ready in Inbox.",
+  };
+}
+
+/**
+ * Restores earlier conflicting proposals that were marked `superseded` when `combinedProposalId`
+ * was staged (used by the optional `Restore earlier drafts` button after dismissing a combined draft).
+ */
+export function restoreSupersededProposals(
+  runtime: WorkspaceRuntime,
+  params: ProposalsRestoreSupersededParams,
+  signal?: AbortSignal,
+): ProposalsRestoreSupersededResult {
+  assertNotAborted(signal);
+  if (params === null || typeof params !== "object") {
+    throw validationError("proposals.restoreSuperseded requires an object payload.");
+  }
+  const combinedProposalId = requireNonEmptyText(params.combinedProposalId, "combinedProposalId");
+  const prepared = runtime.prepare(signal);
+  assertNotAborted(signal);
+  const restored =
+    typeof prepared.stagingStore.restoreSupersededProposals === "function"
+      ? prepared.stagingStore.restoreSupersededProposals({
+          combinedProposalId,
+          ...(typeof params.reviewer === "string" && params.reviewer.trim().length > 0
+            ? { reviewer: params.reviewer.trim() }
+            : {}),
+        })
+      : [];
+  return {
+    restoredProposals: restored,
+    restoredCount: restored.length,
+  };
+}
+
 function autoCommitRatifiedPaths(
   manifest: VaultSnapshot["manifest"],
   workspacePath: string,

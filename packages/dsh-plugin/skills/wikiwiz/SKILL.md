@@ -15,36 +15,34 @@ WikiWiz stores canonical project knowledge as atomic Markdown nodes under `wiki/
 
 ## 1. Mandatory Pre-Proposal, Pre-Plan & Pre-Ticketing Context Audit
 
-WikiWiz prevents narrow single-issue fixes that silently break wider architecture or UX rulings. **Before** recommending fixes, proposing product/architecture/UX changes, writing an implementation plan, or triaging, updating, commenting on, or filing sprint tickets (not only right before editing files):
+**Before** proposing fixes, recommending architecture/UX changes, writing plans, or triaging/updating/filing sprint tickets:
 
-1. **Run `wikiwiz_check`** with `paths` and/or `scopes` (`domain:*`, `surface:*`, `path:*`) and `plan_summary`, plus `wikiwiz_search` across affected domains/features when paths are not yet final. Pass the resolved `workspace_path` shown in the SessionStart Tripwire Map when calling a global MCP server (including `managed-separate` vaults).
-2. **Read governing nodes first:** Load `node_read` at `L1`, escalating to `L2` for every overlapping `ratified-decision`, `spec`, `landmine`, or `killed-approach`.
-3. **Audit every proposed change against wider context:**
-   - Zero silent contradiction of `ratified-decision` rules or `invariants`.
-   - Never revive a `killed-approach` or `TOMBSTONE` superseded ruling.
-   - Evaluate cross-cutting interactions and net UX/architectural impact.
-   - Explicitly flag any recommendation that amends a decision or invariant for human sign-off (staged via `proposals_submit`), never a silent override.
-4. **Cite checked constraints** in recommendations, plans, and ticket Acceptance Criteria.
+- **Fast path for routine unguarded edits (`D008`):** Small, self-contained edits strictly inside files **not** listed under `Guarded areas` in the SessionStart Tripwire Map (with no architectural, UX, or decision impact) need **zero** `wikiwiz_check`, `wikiwiz_search`, or `proposals_submit` calls — edit directly.
+1. **Run `wikiwiz_check`** with `paths` and/or `scopes` (`domain:*`, `surface:*`, `path:*`) and `plan_summary` (plus `wikiwiz_search` when paths are not final). Pass `workspace_path` from the Tripwire Map on global MCP calls.
+2. **Read governing nodes first:** Load `node_read` at `L1`, escalating to `L2` for overlapping `ratified-decision`, `spec`, `landmine`, or `killed-approach` nodes.
+3. **Audit against wider context:** Never contradict `ratified-decision` invariants or revive a `killed-approach` / `TOMBSTONE` ruling. Flag any decision amendment for human sign-off via `proposals_submit`.
+4. **Cite checked constraints** in plans, recommendations, and ticket Acceptance Criteria.
 
 ## 2. Pull on demand (zero bulk preloading)
 
 1. `wikiwiz_search` — fast BM25 + scope discovery (~100 tokens/page).
-2. `node_read` — read `L0` (~30 tokens) or `L1` (~200 tokens) first; load `L2` only to cite, audit, or update.
-3. `wikiwiz_check` — run **before proposing fixes/plans/tickets** (`paths` and/or `scopes`; optional `include_context: true` for bounded causal context and `posture: "external-claims"` for shipped-only checks), before editing governed files, and again after the final edit (`changes_summary`) before `git commit`, `merge`, `push`, or finishing a milestone.
-4. `wikiwiz_capture` — record live human rulings (`decision-hint`), runtime traps (`landmine-trap`), `design-research`, or `working-note` immediately.
-5. `proposals_submit` — stage valid Markdown Context Diffs (`create-node`, `patch-node`, `supersede-node`, `flag-needs-review`, `archive-node`) into **Inbox**.
+2. `node_read` — read `L0` (~30 tok) or `L1` (~200 tok) first; load `L2` only to cite, audit, or update.
+3. `wikiwiz_check` — run before proposing fixes/plans/tickets (`paths`/`scopes`; optional `include_context: true`, `posture: "external-claims"`), before editing governed files, and after governed edits (`changes_summary`) before `git commit` / `merge` / `push`.
+4. `wikiwiz_capture` — record live human rulings (`decision-hint`), runtime traps (`landmine-trap`), `design-research`, or `working-note`.
+5. `proposals_submit` — stage Markdown Context Diffs (`create-node`, `patch-node`, `supersede-node`, `flag-needs-review`, `archive-node`) into **Inbox**.
 6. `graph_impact` — inspect lineage, staleness cascades, contradictions, and tombstones before refactors.
 
 ## 3. Verify guardrails and related docs (`wikiwiz_check`)
 
-- `status: "review-constraints"` lists binding `active-truth` / `ratified-decision` landmines, killed approaches, decisions, specs, and tombstones (progressively compacted to keep all matched IDs, `relatedDocs`, and `tombstones` under `8,000` chars). Confirm every constraint honestly or escalate.
-- `relatedDocs` surfaces non-blocking `architecture`, `playbook`, `vision`, `strategic-bet`, `principle`, and `home` docs affected by your paths, scopes, or `changes_summary`. Inspect them before closing work.
+- `status: "clear"` on explicit file `paths` means no binding rules govern those files — edit directly with no extra `wikiwiz_search` or follow-up `wikiwiz_check`.
+- `status: "review-constraints"` lists binding `active-truth` / `ratified-decision` constraints and tombstones (compacted under `8,000` chars). Confirm every constraint honestly or escalate.
+- `relatedDocs` surfaces non-blocking `architecture`, `playbook`, `vision`, `strategic-bet`, `principle`, and `home` docs affected by your work.
 - `tombstones` mark superseded rulings (`TOMBSTONE: X is superseded by Y`). Never revive them.
-- Re-run `wikiwiz_check` after your final edit with `changes_summary` populated.
+- Re-run `wikiwiz_check` with `changes_summary` after **governed** edits (skip for `status: "clear"` unguarded edits) and before `git commit` / `merge` / `push`.
 
 ## 4. Mandatory End-of-Task & Pre-Commit Knowledge Sync (`D015`)
 
-Before finishing work that committed changes, altered architecture/infra/workflows, uncovered a trap, or received a human ruling:
+Before finishing work that committed changes, altered architecture/infra/workflows, uncovered a trap, or received a human ruling (skip for routine helpers or localized bugfixes with no architectural impact or recurring trap):
 
 1. Review `relatedDocs` (or run `wikiwiz_search`) for stale or contradicted `home`, `architecture-*`, `playbook-*`, `spec-*`, or `landmine-*` docs.
 2. Call `proposals_submit` to stage clean `patch-node`, `supersede-node`, or `archive-node` diffs (valid YAML frontmatter, `nav_title <= 42` chars).

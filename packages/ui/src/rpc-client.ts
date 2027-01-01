@@ -77,9 +77,13 @@ import type {
   OnboardingPreviewResult,
   OnboardingRunParams,
   OnboardingRunResult,
+  ProposalsDraftCombinedParams,
+  ProposalsDraftCombinedResult,
   ProposalsGetRevisionParams,
   ProposalsListParams,
   ProposalsListResult,
+  ProposalsRestoreSupersededParams,
+  ProposalsRestoreSupersededResult,
   ProposalReviewParams,
   ProposalReviewResult,
   ProposalSubmitParams,
@@ -500,6 +504,18 @@ function createClientFromSender(
     },
     handoffAiAction(params: AiHandoffActionParams, callOptions): Promise<AiHandoffActionResult> {
       return callSprint15("ai.handoffAction", params, callOptions);
+    },
+    draftCombinedProposals(
+      params: ProposalsDraftCombinedParams,
+      callOptions,
+    ): Promise<ProposalsDraftCombinedResult> {
+      return call("proposals.draftCombined", params, callOptions);
+    },
+    restoreSupersededProposals(
+      params: ProposalsRestoreSupersededParams,
+      callOptions,
+    ): Promise<ProposalsRestoreSupersededResult> {
+      return call("proposals.restoreSuperseded", params, callOptions);
     },
   };
 }

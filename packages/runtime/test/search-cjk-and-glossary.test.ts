@@ -176,3 +176,99 @@ test("WOS-213: wikiwiz_search finds unspaced CJK, mixed English+CJK, single-char
   ).value as WikiWizSearchToolOutput;
   assert.ok(Array.isArray(hostile.hits));
 });
+
+test("Multilingual wikiwiz_search: Hindi, Spanish, French, Arabic, German, Japanese, Korean, and Vietnamese end-to-end", async (t) => {
+  const vault = seedVault(t, {
+    nodes: [
+      {
+        id: "spec-hi-cache",
+        title: "हिंदी डेटाबेस कैश नीति",
+        type: "spec",
+        status: "active-truth",
+        body: "स्थानीय SQLite कनेक्शन पूल और कॉन्फ़िगरेशन सीमा यहाँ दर्ज हैं।",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-es-auth",
+        title: "Configuración de autenticación",
+        type: "spec",
+        status: "active-truth",
+        body: "Autenticación local rápida con verificación de sesiones y caché.",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-fr-core",
+        title: "Résilience côté serveur",
+        type: "spec",
+        status: "active-truth",
+        body: "Architecture au cœur de l'authentification et mise en œuvre locale.",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-ar-settings",
+        title: "الإعدادات الأولية للمستودع",
+        type: "spec",
+        status: "active-truth",
+        body: "تخزن مُجَمَّع اتصالات قاعدة البيانات محلياً بدون خادم سحابي.",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-de-pool",
+        title: "Verbindungspool-Übersicht",
+        type: "spec",
+        status: "active-truth",
+        body: "Legt die maximale Größe und Straße-Konventionen für lokale Speicher fest.",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-ja-pool",
+        title: "SQLite接続プール設定",
+        type: "spec",
+        status: "active-truth",
+        body: "データベース接続プールとタイムアウト方針を規定します。",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-ko-pool",
+        title: "데이터베이스 연결 풀",
+        type: "spec",
+        status: "active-truth",
+        body: "데이터베이스를 로컬에서 인덱싱하고 타임아웃 정책을 적용합니다.",
+        scopes: ["domain:i18n"],
+      },
+      {
+        id: "spec-vi-pool",
+        title: "Cấu hình cơ sở dữ liệu",
+        type: "spec",
+        status: "active-truth",
+        body: "Định nghĩa nhóm kết nối cơ sở dữ liệu tiếng Việt và giới hạn bộ đệm.",
+        scopes: ["domain:i18n"],
+      },
+    ] as never,
+  });
+
+  const tool = searchTool();
+  const context = { workspacePath: vault.dir, signal: new AbortController().signal };
+
+  const cases: Array<readonly [string, string]> = [
+    ["कनेक्शन पूल कॉन्फ़िगरेशन", "spec-hi-cache"],
+    ["configuracion autenticacion", "spec-es-auth"],
+    ["coeur oeuvre resilience", "spec-fr-core"],
+    ["الاعدادات مجمع قاعدة البيانات", "spec-ar-settings"],
+    ["Groesse Uebersicht Strasse", "spec-de-pool"],
+    ["タイムアウト方針", "spec-ja-pool"],
+    ["데이터베이스 타임아웃", "spec-ko-pool"],
+    ["dinh nghia du lieu tieng Viet", "spec-vi-pool"],
+    ["định nghĩa dữ liệu tiếng Việt", "spec-vi-pool"],
+  ];
+
+  for (const [query, expectedId] of cases) {
+    const result = (
+      await tool.execute({ query, workspace_path: vault.dir }, context)
+    ).value as WikiWizSearchToolOutput;
+    assert.ok(
+      result.hits.some((hit) => hit.nodeId === expectedId),
+      `expected ${expectedId} for query "${query}", got: ${result.hits.map((h) => h.nodeId).join(", ")}`,
+    );
+  }
+});

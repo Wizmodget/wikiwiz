@@ -42,10 +42,11 @@ import {
 } from "./harness.js";
 import type { VaultFixture } from "./harness.js";
 
-/** All nine harnesses `wikiwiz install` can write a real bundle for (`WOS-109`). */
+/** All ten harnesses `wikiwiz install` can write a real bundle for (`WOS-109`). */
 const INSTALL_TARGETS = [
   "antigravity",
   "claude-code",
+  "claude-desktop",
   "cursor",
   "codex",
   "grok-build",
@@ -144,6 +145,12 @@ function configRootFor(fixture: VaultFixture, target: InstallTarget): string {
       return path.join(fixture.home, ".gemini", "config");
     case "claude-code":
       return path.join(fixture.home, ".claude");
+    case "claude-desktop":
+      return process.platform === "darwin"
+        ? path.join(fixture.home, "Library", "Application Support", "Claude")
+        : process.platform === "win32"
+          ? path.join(fixture.home, "AppData", "Roaming", "Claude")
+          : path.join(fixture.home, ".config", "Claude");
     case "cursor":
       return path.join(fixture.home, ".cursor");
     case "codex":
@@ -277,7 +284,7 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
       assert.equal(report.harnesses.length, 1, `${target}: exactly one harness must be inspected`);
       const harness = report.harnesses[0];
       assert.equal(harness.harness, target);
-      const expectedTier = (["antigravity", "vscode"] as readonly string[]).includes(target)
+      const expectedTier = (["antigravity", "codex", "vscode"] as readonly string[]).includes(target)
         ? "full-experience"
         : (["windsurf", "cline"] as readonly string[]).includes(target)
           ? "deprecated"
@@ -294,12 +301,19 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
       assert.equal(report.capabilityMatrix[0]!.supportTier, expectedTier);
       assert.equal(report.capabilityMatrix[0]!.mcpTools, "ok");
       assert.equal(harness.skillPath, installReport.skillPath, `${target}: doctor must inspect the installed skill`);
-      assert.equal(harness.skillPresent, true, `${target}: the skill must be present`);
-      assert.equal(harness.skillCanonical, true, `${target}: the skill must be byte-canonical`);
-      assert.ok(
-        harness.skillBytes > 0 && harness.skillBytes < 7500,
-        `${target}: skillBytes must be within (0, 7500); got ${harness.skillBytes}`,
-      );
+      if (target === "claude-desktop") {
+        assert.equal(harness.skillPath, "");
+        assert.equal(harness.skillPresent, false);
+        assert.equal(harness.skillCanonical, false);
+        assert.equal(harness.skillBytes, 0);
+      } else {
+        assert.equal(harness.skillPresent, true, `${target}: the skill must be present`);
+        assert.equal(harness.skillCanonical, true, `${target}: the skill must be byte-canonical`);
+        assert.ok(
+          harness.skillBytes > 0 && harness.skillBytes < 7500,
+          `${target}: skillBytes must be within (0, 7500); got ${harness.skillBytes}`,
+        );
+      }
 
       assert.equal(report.mcpHandshake.ok, true, `${target}: the MCP handshake must succeed`);
       assert.equal(report.mcpHandshake.tools.length, 6, `${target}: MCP must advertise six model-facing tools`);
@@ -363,6 +377,15 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
         transcriptDistill: "native-adapter",
         nativeUi: "unsupported",
       },
+      "claude-desktop": {
+        supportTier: "headless",
+        mcpTools: "ok",
+        turn1Context: "mcp-fallback",
+        preEditGuardrails: "unsupported",
+        autoCaptureStop: "mcp-fallback",
+        transcriptDistill: "unsupported",
+        nativeUi: "mcp-app-ui",
+      },
       cursor: {
         supportTier: "headless",
         mcpTools: "ok",
@@ -373,13 +396,13 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
         nativeUi: "unsupported",
       },
       codex: {
-        supportTier: "headless",
+        supportTier: "full-experience",
         mcpTools: "ok",
         turn1Context: "native-hook",
         preEditGuardrails: "native-hook",
         autoCaptureStop: "native-hook",
         transcriptDistill: "native-adapter",
-        nativeUi: "unsupported",
+        nativeUi: "mcp-app-ui",
       },
       vscode: {
         supportTier: "full-experience",
@@ -470,13 +493,36 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
     assert.match(humanRun.stdout, /MCP Fallback/u);
     assert.match(humanRun.stdout, /Not exposed by host/u);
 
-    // Single-harness doctor reports scope explicitly so claude-code is not mistaken for Claude Desktop.
+    // Single-harness doctor reports scope explicitly so claude-code is not mistaken for Claude Desktop
+    // and codex reports its Full Experience Desktop + CLI plugin scope cleanly.
     const claudeHuman = runCli(["doctor", "--harness", "claude-code", "--workspace", fixture.dir], {
       cwd: fixture.dir,
       env: isolatedEnv(fixture),
     });
     assert.equal(claudeHuman.status, 0, claudeHuman.stderr);
     assert.match(claudeHuman.stdout, /does not cover Claude Desktop or claude\.ai/u);
+
+    const claudeDesktopHuman = runCli(
+      ["doctor", "--harness", "claude-desktop", "--workspace", fixture.dir],
+      {
+        cwd: fixture.dir,
+        env: isolatedEnv(fixture),
+      },
+    );
+    assert.equal(claudeDesktopHuman.status, 0, claudeDesktopHuman.stderr);
+    assert.match(claudeDesktopHuman.stdout, /Claude Desktop \(Chat & Code\)/u);
+    assert.match(claudeDesktopHuman.stdout, /\[Headless\]/u);
+    assert.match(claudeDesktopHuman.stdout, /MCP App UI/u);
+    assert.match(claudeDesktopHuman.stdout, /does not cover claude\.ai web/u);
+
+    const codexHuman = runCli(["doctor", "--harness", "codex", "--workspace", fixture.dir], {
+      cwd: fixture.dir,
+      env: isolatedEnv(fixture),
+    });
+    assert.equal(codexHuman.status, 0, codexHuman.stderr);
+    assert.match(codexHuman.stdout, /ChatGPT \/ Codex \(Desktop & CLI\)/u);
+    assert.match(codexHuman.stdout, /MCP App UI/u);
+    assert.match(codexHuman.stdout, /does not cover chatgpt\.com web/u);
 
     // Pillar 6 is warn, but a warn never blocks the install; health is only fail pillars + fixes.
     assert.equal(report.pillars.filter((pillar) => pillar.status === "fail").length, 0);
@@ -532,7 +578,7 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
     assert.deepEqual(report.fixes, []);
     assert.equal(report.harnesses.length, INSTALL_TARGETS.length);
     for (const row of report.capabilityMatrix) {
-      if (row.harness === "dsh") {
+      if (row.harness === "dsh" || row.harness === "claude-desktop") {
         continue;
       }
       assert.equal(
@@ -559,6 +605,106 @@ describe("Pillar 6 — doctor seven-pillar parity", () => {
       after.report.fixes.some((fix) => fix.includes("Stop is not wired")),
       true,
       `expected Stop unwired fix, saw: ${JSON.stringify(after.report.fixes)}`,
+    );
+  });
+
+  it("flags legacy [mcp_servers.wikiwiz] shadowing the ChatGPT / Codex plugin UI and guides upgrade", (t) => {
+    const fixture = seedDoctorVault(t, "codex-shadow");
+    installHarness(fixture, "codex");
+
+    // 1. Appending a stray unmanaged [mcp_servers.wikiwiz] alongside the plugin must trigger a shadowing fix.
+    const configPath = path.join(configRootFor(fixture, "codex"), "config.toml");
+    const installedToml = fs.readFileSync(configPath, "utf8");
+    fs.writeFileSync(
+      configPath,
+      `${installedToml}\n[mcp_servers.wikiwiz]\ncommand = "${process.execPath}"\nargs = ["${CLI_PATH}", "mcp"]\n`,
+      "utf8",
+    );
+    const shadowed = runDoctor(fixture, "codex");
+    assert.equal(shadowed.status, 1);
+    assert.equal(shadowed.report.healthy, false);
+    assert.equal(
+      shadowed.report.fixes.some((fix) => fix.includes("shadows the wikiwiz@wikiwiz-local plugin UI")),
+      true,
+      `expected shadowing fix, saw: ${JSON.stringify(shadowed.report.fixes)}`,
+    );
+
+    // 2. Legacy headless [mcp_servers.wikiwiz] without the plugin must guide upgrading via `wikiwiz install codex`.
+    fs.writeFileSync(
+      configPath,
+      `[mcp_servers.wikiwiz]\ncommand = "${process.execPath}"\nargs = ["${CLI_PATH}", "mcp"]\n`,
+      "utf8",
+    );
+    const legacyOnly = runDoctor(fixture, "codex");
+    assert.equal(legacyOnly.status, 1);
+    assert.equal(legacyOnly.report.healthy, false);
+    assert.equal(
+      legacyOnly.report.fixes.some((fix) => fix.includes("legacy headless [mcp_servers.wikiwiz]")),
+      true,
+      `expected legacy upgrade fix, saw: ${JSON.stringify(legacyOnly.report.fixes)}`,
+    );
+  });
+
+  it("WOS-224: bare wikiwiz doctor exits 0 when only 1 active harness is installed (no uninstalled/deprecated fix nags)", (t) => {
+    const fixture = seedDoctorVault(t, "single-installed");
+    installHarness(fixture, "claude-code");
+
+    const { report, status } = runDoctor(fixture, null);
+    assert.equal(status, 0, `doctor (all) with 1 harness must exit 0: ${JSON.stringify(report.fixes)}`);
+    assert.equal(report.healthy, true);
+    assert.deepEqual(report.fixes, []);
+    assertPillarMatrix(report, "doctor (all, single harness)");
+    assert.equal(report.pillars.find((p) => p.id === 1)?.status, "pass");
+    assert.equal(report.pillars.find((p) => p.id === 2)?.status, "pass");
+    assert.equal(report.pillars.find((p) => p.id === 7)?.status, "pass");
+    // Uninstalled active harnesses stay quietly visible in capabilityMatrix as missing.
+    const cursorRow = report.capabilityMatrix.find((row) => row.harness === "cursor");
+    assert.ok(cursorRow !== undefined);
+    assert.equal(cursorRow.mcpTools, "missing");
+    // Deprecated targets remain clearly marked without failing health.
+    for (const dep of ["windsurf", "cline"] as const) {
+      const row = report.capabilityMatrix.find((entry) => entry.harness === dep);
+      assert.ok(row !== undefined);
+      assert.equal(row.supportTier, "deprecated");
+      assert.equal(row.supportTierLabel, "Deprecated");
+    }
+    const pillar6 = report.pillars.find((p) => p.id === 6);
+    assert.ok(pillar6 !== undefined);
+    assert.equal(pillar6.detail.includes("Scripts/smoke-harness.sh"), false);
+  });
+
+  it("WOS-224: bare wikiwiz doctor exits 1 with one clear install instruction when 0 harnesses are installed", (t) => {
+    const fixture = seedDoctorVault(t, "zero-installed");
+
+    const { report, status } = runDoctor(fixture, null);
+    assert.equal(status, 1, "doctor (all) with 0 installed harnesses must exit 1");
+    assert.equal(report.healthy, false);
+    assert.equal(report.pillars.find((p) => p.id === 1)?.status, "fail");
+    const installFixes = report.fixes.filter((fix) => fix.includes("wikiwiz install <harness>"));
+    assert.equal(
+      installFixes.length >= 1 && installFixes.some((fix) => fix.includes("No WikiWiz harness installation detected")),
+      true,
+      `expected one clear no-harness install fix, saw: ${JSON.stringify(report.fixes)}`,
+    );
+    assert.equal(
+      report.fixes.some((fix) => fix.includes("windsurf") || fix.includes("cline")),
+      false,
+      `must never nag about deprecated targets: ${JSON.stringify(report.fixes)}`,
+    );
+  });
+
+  it("WOS-224: explicit --harness cursor still exits 1 when cursor is uninstalled", (t) => {
+    const fixture = seedDoctorVault(t, "explicit-missing-cursor");
+    installHarness(fixture, "claude-code");
+
+    const { report, status } = runDoctor(fixture, "cursor");
+    assert.equal(status, 1, "explicit --harness cursor must fail when cursor is missing");
+    assert.equal(report.healthy, false);
+    assert.equal(report.pillars.find((p) => p.id === 1)?.status, "fail");
+    assert.equal(
+      report.fixes.some((fix) => fix.includes("wikiwiz install cursor")),
+      true,
+      `expected cursor install fix, saw: ${JSON.stringify(report.fixes)}`,
     );
   });
 });

@@ -651,7 +651,9 @@ export function WorkspaceSwitcherControls({
       if (picked.cancelled || !picked.folderPath) {
         return;
       }
-      await registerFolderPath(picked.folderPath, picked.displayName ?? undefined);
+      // Omit `picked.displayName` so `workspace.register` preserves an initialized vault's real
+      // `.wikiwiz/config.yaml` name while still defaulting uninitialized folders from folder basename (`D022`).
+      await registerFolderPath(picked.folderPath);
     } catch (err) {
       if (!mountedRef.current) {
         return;
@@ -692,7 +694,10 @@ export function WorkspaceSwitcherControls({
       }
       return;
     }
-    await registerFolderPath(folder.folderPath, folder.displayName);
+    await registerFolderPath(
+      folder.folderPath,
+      folder.alreadyInitialized ? undefined : folder.displayName,
+    );
   };
 
   const handleRenameSubmit = async (workspace: WorkspaceSummary): Promise<void> => {

@@ -138,11 +138,17 @@ export function UpdateBanner({
     ""
   ).trim();
   const displayVersion = latestVersion || (result?.currentVersion ?? "").trim();
+  const hasExplicitManualCommand =
+    result !== null &&
+    result !== undefined &&
+    Object.prototype.hasOwnProperty.call(result, "manualUpgradeCommand") &&
+    result.manualUpgradeCommand !== undefined;
   const commandCandidate =
-    applyResult?.manualFallbackCommand ??
-    result?.upgradeCommand ??
-    result?.manualUpgradeCommand ??
-    null;
+    applyResult !== null && applyResult !== undefined
+      ? applyResult.manualFallbackCommand
+      : hasExplicitManualCommand
+        ? result.manualUpgradeCommand
+        : (result?.upgradeCommand ?? null);
   const upgradeCommand =
     typeof commandCandidate === "string" && commandCandidate.trim().length > 0
       ? commandCandidate.trim()
@@ -434,8 +440,9 @@ export function UpdateBanner({
     );
   }
 
-  // State 4b: Read-only npm / npx fallback (single command chip, zero repeated prose!).
-  if (upgradeCommand) {
+  // State 4b: Read-only npm / npx / pnpm fallback (single command chip, zero repeated prose;
+  // never shown for `source-checkout` or `dsh`, which belong in State 4c).
+  if (upgradeCommand && provenance !== "source-checkout" && provenance !== "dsh") {
     if (compact) {
       return (
         <div

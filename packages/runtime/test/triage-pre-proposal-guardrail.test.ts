@@ -26,6 +26,7 @@ import {
   SessionGuardrailLedger,
   WIKIWIZ_TURN1_DOMAIN_MAP_MAX_TOKENS,
   WorkspaceGuardrailIndex,
+  buildWikiWizTripwireCatalog,
   classifyTrackerMutationCall,
   deriveManagedVaultPath,
   estimateUtf8Tokens,
@@ -702,5 +703,74 @@ describe("WOS-189 — locked WOS-174 per-worktree commit-gate scoping seam", () 
       evaluatePreToolGuardrail(commitCall, { ledger, index, worktreeScope: wtAScope }).kind,
       "allow",
     );
+  });
+
+  it("includes killed-approach, active-truth spec, and invariant-bearing areas in Tripwire Guarded areas while excluding exploratory/retired nodes", (t: TestContext) => {
+    const vault = seedVault(t, {
+      workspaceId: "tripwire-killed-spec",
+      name: "Tripwire Killed & Spec Coverage",
+      nodes: [
+        {
+          id: "killed-legacy-split-ui",
+          title: "Killed Approach: Legacy Split UI",
+          type: "killed-approach",
+          status: "active-truth",
+          scopes: ["path:src/ui/**", "domain:ui"],
+          body: "Never revive src/ui/LegacySplit.ts.",
+        },
+        {
+          id: "spec-billing-contract",
+          title: "Spec: Billing Contract",
+          type: "spec",
+          status: "active-truth",
+          scopes: ["path:src/billing/**"],
+          body: "Use integer microcents.",
+        },
+        {
+          id: "arch-with-invariants",
+          title: "Architecture: Sync Boundary",
+          type: "architecture",
+          status: "active-truth",
+          scopes: ["path:src/sync/**"],
+          invariants: { single_writer: true },
+          body: "Single writer owns the log.",
+        },
+        {
+          id: "note-exploratory-utils",
+          title: "Exploratory Utils Note",
+          type: "note",
+          status: "exploratory",
+          scopes: ["path:src/utils/**"],
+          body: "Scratch note that must not guard src/utils.",
+        },
+        {
+          id: "killed-retired-old",
+          title: "Archived Killed Approach",
+          type: "killed-approach",
+          status: "archived",
+          scopes: ["path:src/archived/**"],
+          body: "Retired guidance.",
+        },
+      ],
+    });
+    const rt = openWorkspaceRuntime({ workspacePath: vault.dir, mode: "git-ref" });
+    t.after(() => rt.close());
+
+    const catalog = buildWikiWizTripwireCatalog(rt.prepare().snapshot);
+    assert.equal(catalog.totalGuardrailCount, 3);
+    assert.equal(catalog.totalLandmineCount, 0);
+    assert.equal(catalog.totalDecisionCount, 0);
+    const scopes = catalog.scopeCounts.map((entry) => entry.scope);
+    assert.ok(scopes.includes("src/ui/**"), `expected src/ui/** in ${scopes.join(", ")}`);
+    assert.ok(scopes.includes("src/billing/**"), `expected src/billing/** in ${scopes.join(", ")}`);
+    assert.ok(scopes.includes("src/sync/**"), `expected src/sync/** in ${scopes.join(", ")}`);
+    assert.equal(scopes.includes("src/utils/**"), false, "exploratory note must not mark src/utils/** guarded");
+    assert.equal(scopes.includes("src/archived/**"), false, "archived node must not mark src/archived/** guarded");
+
+    const rendered = formatStaticTurn1TripwireMap(catalog);
+    assert.ok(rendered.text.includes("src/ui/**"), `rendered map missing src/ui/**: ${rendered.text}`);
+    assert.ok(rendered.text.includes("src/billing/**"), `rendered map missing src/billing/**: ${rendered.text}`);
+    assert.ok(rendered.text.includes("src/sync/**"), `rendered map missing src/sync/**: ${rendered.text}`);
+    assert.equal(rendered.text.includes("src/utils/**"), false);
   });
 });

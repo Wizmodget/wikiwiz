@@ -100,6 +100,8 @@ import type { WikiWizLlmAdapter } from "../llm.js";
 import { synthesizeHarvesterHomeStoryUpdate } from "../llm.js";
 import { assertNotAborted } from "../runtime.js";
 import type { WorkspaceRuntime } from "../runtime.js";
+import { resolveVaultLocation } from "../vault.js";
+import { resolveWikiWizHomeDir } from "../workspace-registry.js";
 
 /**
  * Safety ceiling for `JSON.stringify(result)` so even with the outer `{ ok: true, id, result }`
@@ -129,6 +131,16 @@ export interface MetabolismServiceHooks {
   readonly plane?: BackgroundAiPlane;
   /** Optional explicit lease owner ID for single-flight Sweep coordination (`WOS-206`). */
   readonly leaseOwnerId?: string;
+  /**
+   * Optional linked code-repository root for `managed-separate` vaults (`D018`, `D023` §6) so
+   * commits, symbol-staleness diffs, and transcripts scan the project repo while the vault snapshot
+   * reads from `runtime.workspacePath`. Auto-resolved via `resolveVaultLocation` when omitted.
+   */
+  readonly projectRoot?: string;
+  /** Optional `$WIKIWIZ_HOME` override used when resolving `managed-separate` project bindings. */
+  readonly homeDir?: string;
+  /** Optional environment override used when resolving `managed-separate` project bindings. */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -1691,8 +1703,27 @@ export async function metabolismRunNow(
     const priorJournal = prepared.telemetryStore.getSweepJournal(workspaceId);
     const dismissedTopicKeys = collectDismissedSweepTopicKeys(priorJournal);
 
+    let sourceWorkspaceRoot = runtime.workspacePath;
+    if (typeof hooks.projectRoot === "string" && hooks.projectRoot.trim().length > 0) {
+      sourceWorkspaceRoot = path.resolve(hooks.projectRoot.trim());
+    } else {
+      try {
+        const resolvedHomeDir =
+          hooks.homeDir ??
+          (hooks.env !== undefined ? resolveWikiWizHomeDir(hooks.env) : undefined);
+        const location = resolveVaultLocation(runtime.workspacePath, {
+          ...(resolvedHomeDir !== undefined ? { homeDir: resolvedHomeDir } : {}),
+        });
+        if (location.mode === "managed-separate" && location.projectRoot.trim().length > 0) {
+          sourceWorkspaceRoot = path.resolve(location.projectRoot);
+        }
+      } catch {
+        // Fall back to `runtime.workspacePath` when storage bindings are unavailable.
+      }
+    }
+
     const report = await harvester.runDailyHarvest({
-      workspaceRoot: runtime.workspacePath,
+      workspaceRoot: sourceWorkspaceRoot,
       dryRun,
       vaultSource: { readSnapshot: () => harvestSnapshot },
       indexStore: prepared.indexStore,
@@ -1720,7 +1751,7 @@ export async function metabolismRunNow(
       pendingProposals: pendingForContradictionAudit,
       ...(homeStoryAdapter !== undefined ? { llm: homeStoryAdapter } : {}),
       telemetryStore: prepared.telemetryStore,
-      workspaceRoot: runtime.workspacePath,
+      workspaceRoot: sourceWorkspaceRoot,
     });
     assertNotAborted(signal);
 
@@ -1824,7 +1855,7 @@ export async function metabolismRunNow(
         finishedAt: new Date().toISOString(),
         commitRange: {
           sinceSha: report.watermark?.lastCommitSha ?? null,
-          headSha: harvestSnapshot.commitSha ?? null,
+          headSha: report.run.sourceCommitSha ?? harvestSnapshot.commitSha ?? null,
         },
         sessionRange: {
           sinceIso: report.run.windowSince ?? null,

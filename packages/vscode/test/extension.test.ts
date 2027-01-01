@@ -1048,3 +1048,36 @@ test("VS Code handles update.apply (dev vs prod), ww:reload-window, ww:open-exte
   assert.match(webviewSrc, /reloadHostWindow/u);
   assert.match(webviewSrc, /openExtensionsView/u);
 });
+
+test("D023 §6 VS Code E2E: live activate() reports honest Sweeper · Auto and flips to Manual when Auto-review is toggled OFF", async (t) => {
+  const h = await createHarness();
+  t.after(() => h.close());
+
+  const autoRes = responseOf(
+    await h.webview.request("telemetry.catchUp", { workspacePath: h.fixture.root }),
+  );
+  assert.equal(autoRes.ok, true);
+  const autoSchedule = autoRes.result?.["sweeperSchedule"] as
+    | { readonly localScheduleLabel?: string; readonly scheduled?: boolean }
+    | undefined;
+  assert.equal(autoSchedule?.localScheduleLabel, "Auto");
+  assert.equal(autoSchedule?.scheduled, true);
+
+  const toggleOff = responseOf(
+    await h.webview.request("ai.updateGlobalSettings", { autoReviewFinishedChats: false }),
+  );
+  assert.equal(toggleOff.ok, true);
+
+  const manualRes = responseOf(
+    await h.webview.request("telemetry.catchUp", { workspacePath: h.fixture.root }),
+  );
+  assert.equal(manualRes.ok, true);
+  const manualSchedule = manualRes.result?.["sweeperSchedule"] as
+    | { readonly localScheduleLabel?: string; readonly scheduled?: boolean }
+    | undefined;
+  assert.equal(manualSchedule?.localScheduleLabel, "Manual");
+  assert.equal(manualSchedule?.scheduled, false);
+
+  // Restore default ON so sibling tests sharing `isolatedHome` see the clean default.
+  await h.webview.request("ai.updateGlobalSettings", { autoReviewFinishedChats: true });
+});

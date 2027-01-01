@@ -773,3 +773,264 @@ test("WOS-181: switching vaults ignores out-of-order workspace.status and nodes.
     env.restore();
   }
 });
+
+test("Inbox direct approve inside WikiWebShell removes card optimistically with zero duplicate in-flow notice, preserves sibling DOM & Preview state, avoids whole-feed dimming, and deduplicates reloads", async () => {
+  const env = installFakeGlobals();
+  const container = env.document.createElement("div");
+  env.document.body.appendChild(container);
+  const root = createStandaloneRoot(asNode(container), asDocument(env.document));
+
+  const item1 = makeItem({
+    proposalId: "prop-1",
+    targetNodeId: "spec-alpha",
+    rationale: "Tighten alpha wording.",
+  });
+  const item2 = makeItem({
+    proposalId: "prop-2",
+    targetNodeId: "spec-beta",
+    rationale: "Clarify beta error handling.",
+  });
+  let serverItems: InboxProposalItem[] = [item1, item2];
+  let listCalls = 0;
+  let resolveReview!: () => void;
+  let reviewPending: Promise<void> | null = null;
+  let holdNextList = false;
+  const heldListBox: { resolve: (() => void) | null } = { resolve: null };
+
+  const wsA = makeWorkspace({ pendingProposalCount: 2 });
+  const initialCatchUp = makeCatchUpResult(
+    [
+      makePendingSummary("prop-1", "2026-12-21T10:00:00.000Z"),
+      {
+        ...makePendingSummary("prop-2", "2026-12-21T10:01:00.000Z"),
+        targetNodeId: "spec-beta",
+        targetTitle: "Beta Spec",
+      },
+    ],
+    0,
+  );
+
+  const rpc = createWikiWizRpcClient({
+    transport: {
+      async send<M extends WikiWizRpcMethod>(request: WikiWizRpcRequest<M>) {
+        let result: unknown = {};
+        switch (request.method) {
+          case "workspace.status":
+            result = {
+              initialized: true,
+              noWorkspace: false,
+              currentWorkspace: { ...wsA, pendingProposalCount: serverItems.length },
+              availableWorkspaces: [{ ...wsA, pendingProposalCount: serverItems.length }],
+              silos: [],
+              collections: [],
+              canSwitchScope: false,
+              hasInheritedNodes: false,
+              uncommittedWikiFiles: [],
+            };
+            break;
+          case "nodes.list":
+            result = { items: [makeCatalogItem()], totalCount: 1, hasMore: false };
+            break;
+          case "telemetry.catchUp":
+            result = makeCatchUpResult(
+              serverItems.map((entry) => ({
+                ...makePendingSummary(entry.proposal.proposalId, entry.proposal.updatedAt),
+                targetNodeId: entry.proposal.targetNodeId,
+              })),
+              0,
+            );
+            break;
+          case "proposals.list":
+            listCalls += 1;
+            if (holdNextList) {
+              holdNextList = false;
+              await new Promise<void>((resolve) => {
+                heldListBox.resolve = resolve;
+              });
+            }
+            result = {
+              items: serverItems,
+              countsByStatus: {
+                pending: serverItems.length,
+                accepted: 2 - serverItems.length,
+                "edited-and-accepted": 0,
+                rejected: 0,
+                superseded: 0,
+              },
+              autoSavedTodayCount: 0,
+            };
+            break;
+          case "proposals.review":
+            if (reviewPending) {
+              await reviewPending;
+            }
+            serverItems = serverItems.filter((entry) => entry.proposal.proposalId !== "prop-1");
+            result = {
+              proposal: { ...item1.proposal, status: "accepted" },
+              changeId: "chg-prop-1",
+            };
+            break;
+          case "proposals.getRevision":
+            result = {
+              workspaceId: "vault-a",
+              revision: `rev-${serverItems.length}`,
+              pendingCount: serverItems.length,
+              latestUpdatedAt: "2026-12-21T10:02:00.000Z",
+            } satisfies ProposalsGetRevisionResult;
+            break;
+          case "workspace.discoverOpenFolders":
+            result = { folders: [], supportsNativePicker: false };
+            break;
+          case "app.checkUpdate":
+            result = {
+              status: "up-to-date",
+              currentVersion: "1.0.0",
+              latestVersion: "1.0.0",
+              updateAvailable: false,
+              checkedAtIso: "2026-12-21T00:00:00.000Z",
+              fromCache: true,
+              updateCheckEnabled: true,
+              optOutEnvVar: null,
+            };
+            break;
+          default:
+            result = {};
+            break;
+        }
+        return {
+          id: request.id,
+          ok: true as const,
+          result: result as WikiWizRpcMethodMap[M]["result"],
+        } as WikiWizRpcResponse<M>;
+      },
+    },
+  });
+
+  try {
+    root.render(
+      <WikiWebShell
+        rpcClient={rpc}
+        t={(key) => String(enMessages[key] ?? key)}
+        initialState={{
+          workspacePath: VAULT_A,
+          canvasMode: "read",
+          spineTarget: { kind: "catchup" },
+          activeView: "overview",
+        }}
+        initialStatus={{
+          activeScopeMode: "workspace",
+          initialized: true,
+          noWorkspace: false,
+          currentWorkspace: wsA,
+          availableWorkspaces: [wsA],
+          silos: [],
+          collections: [],
+        }}
+        initialCatalog={[makeCatalogItem()]}
+        initialCatchUp={initialCatchUp}
+      />,
+    );
+    await flush();
+    assert.equal(listCalls, 1);
+
+    // Open Preview on prop-2 and capture its card button DOM reference to verify zero remount.
+    const previewBtn2 = findOne(
+      container,
+      (el) =>
+        el.getAttribute("data-action") === "toggle-preview-diff" &&
+        el.getAttribute("data-proposal-id") === "prop-2",
+    );
+    assert.ok(previewBtn2);
+    previewBtn2.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+    await flush();
+    const prop2CardBtnBefore = findOne(
+      container,
+      (el) => el.getAttribute("data-inbox-proposal") === "prop-2",
+    );
+    assert.ok(prop2CardBtnBefore);
+    assert.ok(
+      findOne(container, (el) => el.getAttribute("data-inbox-card-diff-preview") === "prop-2"),
+    );
+
+    // Gate proposals.review and the following proposals.list to inspect in-flight + immediate post-approve frames.
+    reviewPending = new Promise<void>((resolve) => {
+      resolveReview = resolve;
+    });
+    holdNextList = true;
+
+    const approveBtn1 = findOne(
+      container,
+      (el) =>
+        el.getAttribute("data-action") === "direct-approve-proposal" &&
+        el.getAttribute("data-proposal-id") === "prop-1",
+    );
+    const approveBtn2 = findOne(
+      container,
+      (el) =>
+        el.getAttribute("data-action") === "direct-approve-proposal" &&
+        el.getAttribute("data-proposal-id") === "prop-2",
+    );
+    assert.ok(approveBtn1);
+    assert.ok(approveBtn2);
+
+    approveBtn1.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+    await flush(2);
+
+    // While prop-1 is submitting, ONLY prop-1 disables; unrelated prop-2 stays crisp (no whole-feed dim).
+    assert.equal(approveBtn1.getAttribute("disabled"), "");
+    assert.equal(approveBtn2.getAttribute("disabled"), null);
+
+    // Resolve proposals.review while proposals.list is STILL in flight!
+    resolveReview();
+    await flush(3);
+
+    // Optimistic removal, sidebar badge, Undo toast, and zero duplicate in-flow notice all settle immediately.
+    assert.equal(
+      findOne(container, (el) => el.getAttribute("data-inbox-proposal") === "prop-1"),
+      null,
+      "approved card must disappear immediately without waiting for proposals.list",
+    );
+    assert.equal(
+      findOne(container, (el) => el.getAttribute("data-inbox-notice") === "true"),
+      null,
+      "WikiWebShell must not render a duplicate layout-shifting in-flow notice alongside Undo toast",
+    );
+    assert.ok(
+      findOne(container, (el) => el.getAttribute("data-wikiwiz-undo-toast") === "true"),
+      "floating Undo toast must be visible",
+    );
+    const badgeMid = findOne(
+      container,
+      (el) => el.getAttribute("data-spine-catchup-badge") === "true",
+    );
+    assert.ok(badgeMid);
+    assert.equal(collectText(badgeMid).trim(), "1", "sidebar Inbox badge must decrement immediately");
+
+    // Sibling prop-2 kept its exact DOM node and expanded Preview panel (zero remount!).
+    assert.equal(
+      findOne(container, (el) => el.getAttribute("data-inbox-proposal") === "prop-2"),
+      prop2CardBtnBefore,
+      "sibling card DOM node must not remount on approval",
+    );
+    assert.ok(
+      findOne(container, (el) => el.getAttribute("data-inbox-card-diff-preview") === "prop-2"),
+      "sibling card Preview state must survive approval",
+    );
+
+    // Release the single background reconciliation proposals.list and verify zero duplicate reload storm.
+    assert.equal(listCalls, 2, "must trigger exactly one background proposals.list reconciliation, not two");
+    heldListBox.resolve?.();
+    await flush();
+    assert.equal(listCalls, 2, "settling reconciliation must not trigger a second reload");
+    assert.equal(
+      findOne(container, (el) => el.getAttribute("data-inbox-proposal") === "prop-2"),
+      prop2CardBtnBefore,
+    );
+    assert.ok(
+      findOne(container, (el) => el.getAttribute("data-inbox-card-diff-preview") === "prop-2"),
+    );
+  } finally {
+    root.unmount();
+    env.restore();
+  }
+});

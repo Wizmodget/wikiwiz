@@ -5,7 +5,7 @@
  *
  * Every target gets the same four things, expressed in that host's own vocabulary:
  *
- * 1. **A workspace-neutral MCP server** — `wikiwiz mcp --ui-apps --workspace-registry <registry>`
+ * 1. **A workspace-neutral MCP server** — `wikiwiz mcp [--ui-apps] --workspace-registry <registry>` (passing `--ui-apps` only when `layout.forceUiApps` is true)
  *    with **no** hardcoded `--workspace` pin, so a globally spawned server serves the active
  *    conversation's project instead of leaking one repository's Turn-1 map into every other one
  *    (`D012`; `D015` "Invalidates: pre-`D015` Antigravity global `--workspace` pinning"). The
@@ -40,6 +40,7 @@ import {
   isSupportedNodeSqliteVersion,
   parseWorkspaceManifest,
 } from "@wikiwiz/core";
+import { WIKIWIZ_MCP_SERVER_VERSION } from "@wikiwiz/mcp";
 import {
   CANONICAL_WIKIWIZ_SKILL_MD,
   DEFAULT_WIKIWIZ_HOME_DIRNAME,
@@ -54,7 +55,13 @@ import {
 import { CliUsageError, INSTALL_TARGETS, parseInstallArgs } from "../args.js";
 import type { InstallTarget } from "../args.js";
 import {
+  ANTIGRAVITY_MCP_CONFIG_SERVER_KEY,
+  CODEX_WIKIWIZ_MARKETPLACE_NAME,
+  CODEX_WIKIWIZ_PLUGIN_KEY,
+  CODEX_WIKIWIZ_PLUGIN_NAME,
+  WIKIWIZ_MCP_CONFIG_SERVER_KEY,
   buildHookCommandMatrix,
+  resolveCodexPluginPaths,
   resolveHarnessLayout,
 } from "../harness-targets.js";
 import type { CanonicalHookEvent, HarnessTargetLayout } from "../harness-targets.js";
@@ -67,15 +74,16 @@ SessionStart / PreToolUse / PostToolUse / Stop hooks, canonical SKILL.md, and va
 
 Harnesses — Full Experience (UI + MCP + hooks):
   antigravity   Google Antigravity 2.0 plugin (MCP Apps UI + 4 hooks + skill)
+  codex         ChatGPT / Codex Desktop & CLI plugin (MCP Apps UI + 5 hooks + skill; not chatgpt.com)
   vscode        VS Code user mcp.json (servers) + Copilot hooks/skill (~/.copilot); also install .vsix
   (DSH uses wikiwiz-dsh-plugin directly for native in-process sidebar UI.)
 
-Harnesses — Headless (MCP + hooks, no built-in UI):
-  claude-code   Claude Code CLI (~/.claude.json + ~/.claude/settings.json + skill; not Claude Desktop/claude.ai)
-  codex         Codex CLI & Desktop (~/.codex/config.toml + ~/.codex/hooks.json + skill; not ChatGPT)
-  cursor        Grok Build Desktop, formerly Cursor (~/.cursor/mcp.json + ~/.cursor/hooks.json + skill)
-  grok-build    Grok Build CLI/TUI (~/.grok/config.toml + ~/.grok/hooks/wikiwiz.json + skill)
-  kiro          AWS Kiro (~/.kiro/settings/mcp.json + hooks/wikiwiz.json + steering)
+Harnesses — Headless (MCP + hooks, or MCP + in-chat UI without sidebar pin):
+  claude-code     Claude Code CLI (~/.claude.json + ~/.claude/settings.json + skill)
+  claude-desktop  Claude Desktop Chat & Code (claude_desktop_config.json + in-chat MCP App UI; not claude.ai)
+  cursor          Grok Build Desktop, formerly Cursor (~/.cursor/mcp.json + ~/.cursor/hooks.json + skill)
+  grok-build      Grok Build CLI/TUI (~/.grok/config.toml + ~/.grok/hooks/wikiwiz.json + skill)
+  kiro            AWS Kiro (~/.kiro/settings/mcp.json + hooks/wikiwiz.json + steering)
 
 Harnesses — Deprecated legacy targets (unsupported, kept for backwards compatibility):
   windsurf      Devin, formerly Windsurf (~/.codeium/windsurf/mcp_config.json + hooks.json + skill)
@@ -259,6 +267,14 @@ const WIKIWIZ_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="128" he
 </svg>
 `;
 
+const WIKIWIZ_CODEX_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" role="img" aria-label="WikiWiz" fill="none">
+  <path d="M5.6 5.6L14.6 9.2M5.6 5.6L7.5 14.6M7.5 14.6L14.6 9.2" stroke="#3B82F6" stroke-width="1.75" stroke-linecap="round" />
+  <circle cx="5.6" cy="5.6" r="2.4" fill="#3B82F6" />
+  <circle cx="14.6" cy="9.2" r="2.4" fill="#3B82F6" />
+  <circle cx="7.5" cy="14.6" r="2.4" fill="#3B82F6" />
+</svg>
+`;
+
 const WIKIWIZ_ANTIGRAVITY_README_MD = `# WikiWiz for Google Antigravity 2.0
 
 Shared Git-backed context graph (\`wiki/\`), human **Inbox** proposal review, **Read | System flow** workspace, and pull-first lifecycle hooks.
@@ -267,7 +283,7 @@ Shared Git-backed context graph (\`wiki/\`), human **Inbox** proposal review, **
 
 - **Left Sidebar (\`global\`)**: Click **WikiWiz** in the left rail for the full-page reading, WYSIWYG, Inbox review, and System flow workspace.
 - **Side Pane (\`aux_pane\`)**: Open **WikiWiz** from the conversation \`+\` menu in compact \`<= 720px\` mode alongside your active chat.
-- **Agent Tools & Guardrails**: Publishes the 7 pull-first WikiWiz MCP tools, \`wikiwiz_open\`, the \`wikiwiz\` skill, the \`wikiwiz-sweeper\` background agent, \`/wikiwiz-onboard\` + \`/wikiwiz-sweep\` handoff skills, and the \`SessionStart\` / \`PreToolUse\` / \`PostToolUse\` / \`Stop\` lifecycle hooks.
+- **Agent Tools & Guardrails**: Publishes the 6 pull-first WikiWiz MCP tools, \`wikiwiz_open\`, the \`wikiwiz\` skill, the \`wikiwiz-sweeper\` background agent, \`/wikiwiz-onboard\` + \`/wikiwiz-sweep\` handoff skills, and the \`SessionStart\` / \`PreToolUse\` / \`PostToolUse\` / \`Stop\` lifecycle hooks.
 
 ## Hooks
 
@@ -357,6 +373,9 @@ export function resolveHarnessCompanionPaths(layout: HarnessTargetLayout): {
   readonly sweeperAgentPath?: string;
   readonly handoffSkillPaths: readonly string[];
 } {
+  if (layout.skillPath.length === 0) {
+    return { handoffSkillPaths: [] };
+  }
   const sweeperAgentPath =
     layout.harness === "antigravity"
       ? path.join(path.dirname(layout.mcpConfigPath), "agents", "wikiwiz-sweeper.md")
@@ -581,12 +600,14 @@ function buildHooksDocument(input: {
       if (command === undefined || nativeFor(event).length === 0) {
         continue;
       }
+      const matcher = layout.matchers[event];
       for (const nativeEvent of nativeFor(event)) {
         next[nativeEvent] = mergeHookEventList(next[nativeEvent], [
           {
             type: "command",
             command,
             timeoutSec: layout.timeouts[event] ?? 20,
+            ...(matcher !== undefined ? { matcher } : {}),
           },
         ]);
       }
@@ -657,16 +678,80 @@ function buildHooksDocument(input: {
   return { ...input.existing, hooks: next };
 }
 
+interface McpServerEntryMetadata {
+  readonly title?: string;
+  readonly description?: string;
+  readonly icons?: readonly {
+    readonly src: string;
+    readonly mimeType?: string;
+    readonly sizes?: readonly string[];
+  }[];
+}
+
+/** Removes any prior case-variant `"wikiwiz"` key (e.g. legacy `"wikiwiz"`) so upgrades never duplicate entries. */
+function omitOtherWikiwizServerKeys(
+  servers: Readonly<Record<string, unknown>>,
+  keepKey: string,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(servers)) {
+    if (key !== keepKey && key.toLowerCase() === "wikiwiz") {
+      continue;
+    }
+    next[key] = value;
+  }
+  return next;
+}
+
 /** Builds the MCP config document for standard `mcpServers` JSON harnesses. */
-function buildMcpDocument(existing: Record<string, unknown>, command: readonly string[]): Record<string, unknown> {
-  const servers = asRecord(existing["mcpServers"]);
+function buildMcpDocument(
+  existing: Record<string, unknown>,
+  command: readonly string[],
+  options: {
+    readonly serverKey?: string;
+    readonly metadata?: McpServerEntryMetadata;
+  } = {},
+): Record<string, unknown> {
+  const serverKey = options.serverKey ?? WIKIWIZ_MCP_CONFIG_SERVER_KEY;
+  const servers = omitOtherWikiwizServerKeys(asRecord(existing["mcpServers"]), serverKey);
+  const meta = options.metadata;
   return {
     ...existing,
     mcpServers: {
       ...servers,
-      wikiwiz: { command: command[0], args: command.slice(1) },
+      [serverKey]: {
+        ...(meta?.title !== undefined ? { title: meta.title } : {}),
+        ...(meta?.description !== undefined ? { description: meta.description } : {}),
+        ...(meta?.icons !== undefined ? { icons: meta.icons } : {}),
+        command: command[0],
+        args: command.slice(1),
+      },
     },
   };
+}
+
+/** Builds the Codex Desktop / CLI plugin `.mcp.json` document with explicit `title`, `description`, and `icons`. */
+function buildCodexPluginMcpDocument(command: readonly string[]): Record<string, unknown> {
+  return buildMcpDocument({}, command, {
+    serverKey: WIKIWIZ_MCP_CONFIG_SERVER_KEY,
+    metadata: {
+      title: "WikiWiz",
+      description:
+        "Shared Git-backed context graph (wiki/), human Inbox proposal review, Read | System flow workspace, and pull-first AI guardrails.",
+      icons: [
+        {
+          src: "./assets/icon.svg",
+          mimeType: "image/svg+xml",
+          sizes: ["20x20"],
+        },
+        {
+          src: "./assets/logo.svg",
+          mimeType: "image/svg+xml",
+          sizes: ["128x128"],
+        },
+      ],
+    },
+  });
 }
 
 /** Builds VS Code's official `mcp.json` document (`"servers"` + `"type": "stdio"`). */
@@ -674,12 +759,19 @@ function buildVsCodeMcpDocument(
   existing: Record<string, unknown>,
   command: readonly string[],
 ): Record<string, unknown> {
-  const servers = asRecord(existing["servers"]);
+  const servers = omitOtherWikiwizServerKeys(
+    asRecord(existing["servers"]),
+    WIKIWIZ_MCP_CONFIG_SERVER_KEY,
+  );
   return {
     ...existing,
     servers: {
       ...servers,
-      wikiwiz: { type: "stdio", command: command[0], args: command.slice(1) },
+      [WIKIWIZ_MCP_CONFIG_SERVER_KEY]: {
+        type: "stdio",
+        command: command[0],
+        args: command.slice(1),
+      },
     },
   };
 }
@@ -690,6 +782,14 @@ function tomlString(value: string): string {
 
 const TOML_MCP_BLOCK_END = "# <<< wikiwiz <<<";
 
+function isWikiwizManagedTomlTable(headerLine: string): boolean {
+  return (
+    /^\[mcp_servers\.wikiwiz(?:\.[^\]]+)?\]$/iu.test(headerLine) ||
+    /^\[marketplaces\.wikiwiz-local(?:\.[^\]]+)?\]$/u.test(headerLine) ||
+    /^\[plugins\."wikiwiz@wikiwiz-local"(?:\.[^\]]+)?\]$/u.test(headerLine)
+  );
+}
+
 /**
  * Extracts any foreign TOML tables (e.g. `[projects."..."]` appended by Codex's `toml_edit` before
  * trailing EOF comments) that landed inside a managed WikiWiz block so reinstalling never wipes
@@ -697,30 +797,39 @@ const TOML_MCP_BLOCK_END = "# <<< wikiwiz <<<";
  */
 function extractForeignTablesFromManagedTomlSpan(span: string): string {
   const lines = span.split(/\r?\n/u);
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
+  const foreignChunks: string[] = [];
+  let inForeignTable = false;
+  let currentChunk: string[] = [];
+
+  const flush = (): void => {
+    const text = currentChunk.join("\n").trim();
+    if (text.length > 0) {
+      foreignChunks.push(text);
+    }
+    currentChunk = [];
+  };
+
+  for (const line of lines) {
     const trimmed = line.trim();
-    if (/^\[/u.test(trimmed) && !/^\[mcp_servers\.wikiwiz(?:\.[^\]]+)?\]$/u.test(trimmed)) {
-      return lines.slice(index).join("\n").trim();
+    if (/^\[/u.test(trimmed)) {
+      if (inForeignTable) {
+        flush();
+      }
+      inForeignTable = !isWikiwizManagedTomlTable(trimmed);
+      if (inForeignTable) {
+        currentChunk.push(line);
+      }
+    } else if (inForeignTable) {
+      currentChunk.push(line);
     }
   }
-  return "";
+  if (inForeignTable) {
+    flush();
+  }
+  return foreignChunks.join("\n\n");
 }
 
-/** Appends (or replaces) the delimited `[mcp_servers.wikiwiz]` block of a Codex or Grok Build `config.toml`. */
-function buildTomlMcpConfig(
-  existing: string,
-  command: readonly string[],
-  harness: InstallTarget,
-): string {
-  const begin = `# >>> wikiwiz (managed by \`wikiwiz install ${harness}\`) >>>`;
-  const block = [
-    begin,
-    "[mcp_servers.wikiwiz]",
-    `command = ${tomlString(command[0] ?? "node")}`,
-    `args = [${command.slice(1).map(tomlString).join(", ")}]`,
-    TOML_MCP_BLOCK_END,
-  ].join("\n");
+function spliceManagedTomlBlock(existing: string, block: string): string {
   const beginMatch = /^# >>> wikiwiz \(managed by `wikiwiz install [^`]+`\) >>>$/mu.exec(existing);
   const beginIndex = beginMatch?.index ?? -1;
   const endIndex = existing.indexOf(TOML_MCP_BLOCK_END);
@@ -737,6 +846,111 @@ function buildTomlMcpConfig(
   }
   const trimmed = existing.replace(/\s+$/u, "");
   return trimmed.length === 0 ? `${block}\n` : `${trimmed}\n\n${block}\n`;
+}
+
+/** Appends (or replaces) the delimited `[mcp_servers.WikiWiz]` block of a Grok Build `config.toml`. */
+function buildTomlMcpConfig(
+  existing: string,
+  command: readonly string[],
+  harness: InstallTarget,
+): string {
+  const begin = `# >>> wikiwiz (managed by \`wikiwiz install ${harness}\`) >>>`;
+  const block = [
+    begin,
+    `[mcp_servers.${WIKIWIZ_MCP_CONFIG_SERVER_KEY}]`,
+    `command = ${tomlString(command[0] ?? "node")}`,
+    `args = [${command.slice(1).map(tomlString).join(", ")}]`,
+    TOML_MCP_BLOCK_END,
+  ].join("\n");
+  return spliceManagedTomlBlock(existing, block);
+}
+
+/**
+ * Appends (or replaces) the delimited local marketplace + plugin block in Codex's `config.toml`.
+ * Replacing a legacy `[mcp_servers.wikiwiz]` managed block migrates existing users cleanly to
+ * the Full Experience ChatGPT / Codex Desktop plugin without duplicating the MCP server
+ * (`RegistrationPrecedence::Config` would otherwise shadow `Plugin`).
+ */
+function buildCodexPluginTomlConfig(existing: string, marketplaceRoot: string): string {
+  const begin = "# >>> wikiwiz (managed by `wikiwiz install codex`) >>>";
+  const block = [
+    begin,
+    `[marketplaces.${CODEX_WIKIWIZ_MARKETPLACE_NAME}]`,
+    `source_type = "local"`,
+    `source = ${tomlString(marketplaceRoot)}`,
+    "",
+    `[plugins.${tomlString(CODEX_WIKIWIZ_PLUGIN_KEY)}]`,
+    "enabled = true",
+    TOML_MCP_BLOCK_END,
+  ].join("\n");
+  return spliceManagedTomlBlock(existing, block);
+}
+
+function buildCodexMarketplaceManifestJson(): string {
+  return `${JSON.stringify(
+    {
+      name: CODEX_WIKIWIZ_MARKETPLACE_NAME,
+      interface: {
+        displayName: "WikiWiz",
+      },
+      plugins: [
+        {
+          name: CODEX_WIKIWIZ_PLUGIN_NAME,
+          source: {
+            source: "local",
+            path: `./plugins/${CODEX_WIKIWIZ_PLUGIN_NAME}`,
+          },
+          policy: {
+            installation: "AVAILABLE",
+            authentication: "ON_INSTALL",
+          },
+          category: "Developer Tools",
+        },
+      ],
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+function buildCodexPluginManifestJson(version: string): string {
+  return `${JSON.stringify(
+    {
+      name: CODEX_WIKIWIZ_PLUGIN_NAME,
+      version,
+      description:
+        "Shared Git-backed context graph (wiki/), human Inbox proposal review, Read | System flow workspace, and pull-first AI guardrails.",
+      author: {
+        name: "Wizmodget",
+        url: "https://wizmodget.com/wikiwiz",
+      },
+      homepage: "https://wizmodget.com/wikiwiz",
+      repository: "https://github.com/Wizmodget/wikiwiz",
+      license: "Apache-2.0",
+      keywords: ["knowledge-base", "documentation", "context", "mcp-apps", "guardrails"],
+      mcpServers: "./.mcp.json",
+      interface: {
+        displayName: "WikiWiz",
+        shortDescription: "Shared project knowledge base, Inbox proposal review, and System flow.",
+        longDescription:
+          "Gives ChatGPT and Codex agents pull-first access to your project's Git-backed wiki/ knowledge graph, plus a full interactive WikiWiz workspace inside ChatGPT Desktop (More -> WikiWiz and thread Open -> WikiWiz).",
+        developerName: "Wizmodget",
+        category: "Developer Tools",
+        capabilities: ["Interactive", "Read", "Write"],
+        websiteURL: "https://wizmodget.com/wikiwiz",
+        composerIcon: "./assets/icon.svg",
+        logo: "./assets/logo.svg",
+        brandColor: "#2563EB",
+        defaultPrompt: [
+          "Open WikiWiz so I can review pending Inbox proposals",
+          "Search WikiWiz for decisions and guardrails governing this area",
+          "Capture our architectural decision in WikiWiz",
+        ],
+      },
+    },
+    null,
+    2,
+  )}\n`;
 }
 
 function buildClineHookScript(command: string): string {
@@ -820,7 +1034,7 @@ export async function runInstallCommand(
     nodeBin,
     cliEntry,
     "mcp",
-    "--ui-apps",
+    ...(layout.forceUiApps ? ["--ui-apps"] : []),
     "--workspace-registry",
     registryPath,
     ...(args.pinWorkspace && workspacePath !== null ? ["--workspace", workspacePath] : []),
@@ -834,7 +1048,7 @@ export async function runInstallCommand(
     const pluginJson = {
       name: "wikiwiz",
       displayName: "WikiWiz",
-      version: "1.1.1",
+      version: "1.2.0",
       description:
         "Shared organizational context graph, human Inbox proposal review, and pull-first AI guardrails.",
       logo: "assets/logo.svg",
@@ -847,7 +1061,11 @@ export async function runInstallCommand(
     planned.push({ path: path.join(pluginDir, "plugin.json"), content: `${JSON.stringify(pluginJson, null, 2)}\n` });
     planned.push({
       path: layout.mcpConfigPath,
-      content: `${JSON.stringify(buildMcpDocument({}, mcpCommand), null, 2)}\n`,
+      content: `${JSON.stringify(
+        buildMcpDocument({}, mcpCommand, { serverKey: ANTIGRAVITY_MCP_CONFIG_SERVER_KEY }),
+        null,
+        2,
+      )}\n`,
     });
     planned.push({
       path: layout.hooksConfigPath,
@@ -857,7 +1075,9 @@ export async function runInstallCommand(
     planned.push({ path: path.join(pluginDir, "README.md"), content: WIKIWIZ_ANTIGRAVITY_README_MD });
     planned.push({ path: layout.skillPath, content: CANONICAL_WIKIWIZ_SKILL_MD });
   } else {
-    if (layout.hooksConfigFormat === "cline-scripts") {
+    if (layout.hooksConfigFormat === "none") {
+      // MCP-only host (e.g. Claude Desktop): host does not expose local lifecycle hook files.
+    } else if (layout.hooksConfigFormat === "cline-scripts") {
       const hooksDir = path.dirname(layout.hooksConfigPath);
       for (const event of ["PreToolUse", "PostToolUse"] as const) {
         const command = hookCommands[event];
@@ -891,7 +1111,50 @@ export async function runInstallCommand(
       });
     }
 
-    if (layout.mcpConfigFormat === "toml") {
+    if (layout.codexPluginBundle) {
+      const codexPaths = resolveCodexPluginPaths(layout.configRoot);
+      const pluginVersion = WIKIWIZ_MCP_SERVER_VERSION;
+      const pluginManifestContent = buildCodexPluginManifestJson(pluginVersion);
+      const pluginMcpContent = `${JSON.stringify(buildCodexPluginMcpDocument(mcpCommand), null, 2)}\n`;
+      const marketplaceManifestContent = buildCodexMarketplaceManifestJson();
+
+      planned.push({
+        path: codexPaths.marketplaceManifestPath,
+        content: marketplaceManifestContent,
+      });
+      for (const rootDir of [
+        codexPaths.pluginSourceDir,
+        path.join(codexPaths.pluginCacheRoot, pluginVersion),
+      ]) {
+        planned.push({
+          path: path.join(rootDir, ".codex-plugin", "plugin.json"),
+          content: pluginManifestContent,
+        });
+        planned.push({
+          path: path.join(rootDir, ".mcp.json"),
+          content: pluginMcpContent,
+        });
+        planned.push({
+          path: path.join(rootDir, "assets", "icon.svg"),
+          content: WIKIWIZ_CODEX_ICON_SVG,
+        });
+        planned.push({
+          path: path.join(rootDir, "assets", "logo.svg"),
+          content: WIKIWIZ_LOGO_SVG,
+        });
+      }
+
+      let existingToml = "";
+      try {
+        existingToml = fs.readFileSync(layout.mcpConfigPath, "utf8");
+      } catch {
+        existingToml = "";
+      }
+      planned.push({
+        path: layout.mcpConfigPath,
+        content: buildCodexPluginTomlConfig(existingToml, codexPaths.marketplaceRoot),
+      });
+    } else if (layout.mcpConfigFormat === "toml") {
       let existingToml = "";
       try {
         existingToml = fs.readFileSync(layout.mcpConfigPath, "utf8");
@@ -919,7 +1182,9 @@ export async function runInstallCommand(
         content: `${JSON.stringify(mcpDoc, null, 2)}\n`,
       });
     }
-    planned.push({ path: layout.skillPath, content: CANONICAL_WIKIWIZ_SKILL_MD });
+    if (layout.skillPath.length > 0) {
+      planned.push({ path: layout.skillPath, content: CANONICAL_WIKIWIZ_SKILL_MD });
+    }
   }
 
   const companionPaths = resolveHarnessCompanionPaths(layout);
@@ -965,6 +1230,20 @@ export async function runInstallCommand(
       continue;
     }
     writeFileAtomically(file.path, file.content, file.mode);
+  }
+  if (!args.dryRun && layout.codexPluginBundle) {
+    // Prune stale cached plugin version directories so Codex's PluginStore always loads the
+    // freshly installed version (even if a prior `"local"` or older semver dir existed).
+    const codexPaths = resolveCodexPluginPaths(layout.configRoot);
+    try {
+      for (const entry of fs.readdirSync(codexPaths.pluginCacheRoot, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name !== WIKIWIZ_MCP_SERVER_VERSION) {
+          fs.rmSync(path.join(codexPaths.pluginCacheRoot, entry.name), { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // Best-effort stale cache cleanup.
+    }
   }
   const ephemeral = detectEphemeralCliEntry(cliEntry);
   const warnings: readonly string[] = [
@@ -1021,6 +1300,9 @@ export async function runInstallCommand(
       ...(report.customizationUri !== undefined
         ? [`  manage in Antigravity: ${report.customizationUri}`]
         : []),
+      ...(layout.codexPluginBundle
+        ? [`  Codex plugin: ${CODEX_WIKIWIZ_PLUGIN_KEY} (${resolveCodexPluginPaths(layout.configRoot).marketplaceRoot})`]
+        : []),
       `  MCP server: ${mcpCommand.join(" ")}`,
       `  workspace pin: ${
         report.pinnedWorkspace
@@ -1029,8 +1311,16 @@ export async function runInstallCommand(
       }`,
       `  workspace: ${workspacePath ?? "(none — will resolve via ~/.wikiwiz/registry.json or cwd)"}`,
       `  registry: ${registryPath}`,
-      `  hooks: ${Object.keys(hookCommands).join(", ") || "none"}`,
-      `  skill: ${layout.skillPath}`,
+      `  hooks: ${
+        layout.hooksConfigFormat === "none"
+          ? "none (not exposed by host)"
+          : Object.keys(hookCommands).join(", ") || "none"
+      }`,
+      `  skill: ${
+        layout.skillPath.length > 0
+          ? layout.skillPath
+          : "none (not exposed by host; uses MCP prompts & instructions)"
+      }`,
       `  files: ${files.length} (${changedFileCount} ${fileCountLabel})`,
       ...(layout.installNote !== undefined ? [`  note: ${layout.installNote}`] : []),
       ...warnings.map((warning) => `  warning: ${warning}`),

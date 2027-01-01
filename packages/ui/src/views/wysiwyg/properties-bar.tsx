@@ -435,6 +435,7 @@ export function WysiwygPropertiesBar({
           >
             <textarea
               className="ww-wy-source-textarea"
+              dir="ltr"
               data-atlas-editor-field="scopes"
               aria-label={wysiwygText(t, "propertiesScopes")}
               rows={3}

@@ -75,7 +75,8 @@ export type HarnessHooksConfigFormat =
   | "vscode-hooks"
   | "windsurf"
   | "kiro"
-  | "cline-scripts";
+  | "cline-scripts"
+  | "none";
 
 /** One harness's native wiring: path, format, native event names, and hook timeouts. */
 export interface HarnessTargetLayout {
@@ -99,12 +100,48 @@ export interface HarnessTargetLayout {
   readonly matchers: Readonly<Partial<Record<CanonicalHookEvent, string>>>;
   /** Per-event timeout in seconds. */
   readonly timeouts: Readonly<Partial<Record<CanonicalHookEvent, number>>>;
+  /** Whether `install` passes explicit `--ui-apps` (hosts whose startup discovery omits SEP-1865 capabilities). */
+  readonly forceUiApps: boolean;
   /** Whether `install` writes the Antigravity plugin bundle (manifest/logo/readme). */
   readonly pluginBundle: boolean;
+  /** Whether `install` writes the ChatGPT / Codex Desktop local marketplace + plugin bundle. */
+  readonly codexPluginBundle?: boolean;
   /** Non-empty deprecation message when a legacy CLI target is retained for backwards compatibility only. */
   readonly deprecationNotice?: string;
   /** Optional post-install scope/UI note printed in human-readable `wikiwiz install` output. */
   readonly installNote?: string;
+}
+
+/** User-visible MCP server key written into harness MCP configs (Claude, Codex, VS Code, Cursor, Grok Build, Kiro, etc.). */
+export const WIKIWIZ_MCP_CONFIG_SERVER_KEY = "WikiWiz" as const;
+/** Internal MCP server slug for Antigravity's plugin `mcp_config.json` (UI displays `plugin.json` `displayName: "WikiWiz"`). */
+export const ANTIGRAVITY_MCP_CONFIG_SERVER_KEY = "wikiwiz" as const;
+
+export const CODEX_WIKIWIZ_MARKETPLACE_NAME = "wikiwiz-local" as const;
+export const CODEX_WIKIWIZ_PLUGIN_NAME = "wikiwiz" as const;
+export const CODEX_WIKIWIZ_PLUGIN_KEY = "wikiwiz@wikiwiz-local" as const;
+
+export interface CodexPluginPaths {
+  readonly marketplaceRoot: string;
+  readonly marketplaceManifestPath: string;
+  readonly pluginSourceDir: string;
+  readonly pluginCacheRoot: string;
+}
+
+export function resolveCodexPluginPaths(configRoot: string): CodexPluginPaths {
+  const marketplaceRoot = path.join(configRoot, "plugins", "wikiwiz-marketplace");
+  return {
+    marketplaceRoot,
+    marketplaceManifestPath: path.join(marketplaceRoot, ".agents", "plugins", "marketplace.json"),
+    pluginSourceDir: path.join(marketplaceRoot, "plugins", CODEX_WIKIWIZ_PLUGIN_NAME),
+    pluginCacheRoot: path.join(
+      configRoot,
+      "plugins",
+      "cache",
+      CODEX_WIKIWIZ_MARKETPLACE_NAME,
+      CODEX_WIKIWIZ_PLUGIN_NAME,
+    ),
+  };
 }
 
 /** Options resolved before a layout is materialized (tests pin `homeDir`). */
@@ -136,7 +173,26 @@ function resolveVsCodeUserDir(
   return path.join(home, ".config", "Code", "User");
 }
 
+function resolveClaudeDesktopConfigDir(
+  home: string,
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === "darwin") {
+    return path.join(home, "Library", "Application Support", "Claude");
+  }
+  if (platform === "win32") {
+    const appData =
+      typeof env?.["APPDATA"] === "string" && env["APPDATA"].trim().length > 0
+        ? env["APPDATA"].trim()
+        : path.join(home, "AppData", "Roaming");
+    return path.join(appData, "Claude");
+  }
+  return path.join(home, ".config", "Claude");
+}
+
 export const ANTIGRAVITY_CONFIG_DIR_ENV_VAR = "ANTIGRAVITY_CONFIG_DIR" as const;
+export const CLAUDE_DESKTOP_CONFIG_DIR_ENV_VAR = "CLAUDE_DESKTOP_CONFIG_DIR" as const;
 
 function readEnvPath(
   env: Readonly<Record<string, string | undefined>> | undefined,
@@ -187,6 +243,7 @@ export function resolveHarnessLayout(
         PostToolUse: EDIT_TOOL_MATCHER_ANTIGRAVITY,
       },
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20 },
+      forceUiApps: true,
       pluginBundle: true,
     };
   }
@@ -217,9 +274,40 @@ export function resolveHarnessLayout(
         PostToolUse: EDIT_TOOL_MATCHER_CLAUDE,
       },
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20, SessionEnd: 60 },
+      forceUiApps: false,
       pluginBundle: false,
       installNote:
-        "Headless CLI target (no built-in UI). Restart `claude` to load. Does not configure Claude Desktop or claude.ai (unsupported in v1.0.x).",
+        "Headless CLI target (MCP + hooks + skill; no built-in UI). Restart `claude` to load. Does not configure Claude Desktop or claude.ai (use `wikiwiz install claude-desktop` for Claude Desktop Chat & Code).",
+    };
+  }
+
+  if (harness === "claude-desktop") {
+    const configRoot =
+      options.configRoot ??
+      readEnvPath(options.env, CLAUDE_DESKTOP_CONFIG_DIR_ENV_VAR) ??
+      resolveClaudeDesktopConfigDir(home, options.env, platform);
+    return {
+      harness,
+      displayName: "Claude Desktop (Chat & Code)",
+      configRoot,
+      mcpConfigPath: path.join(configRoot, "claude_desktop_config.json"),
+      mcpConfigFormat: "json",
+      hooksConfigPath: "",
+      hooksConfigFormat: "none",
+      skillPath: "",
+      nativeEvents: {
+        SessionStart: [],
+        PreToolUse: [],
+        PostToolUse: [],
+        Stop: [],
+        SessionEnd: [],
+      },
+      matchers: {},
+      timeouts: {},
+      forceUiApps: true,
+      pluginBundle: false,
+      installNote:
+        'Quit and reopen Claude Desktop (Cmd+Q on macOS) to load WikiWiz. Best shortcut: ask Claude to "Open WikiWiz", then pin that chat (··· → Pin) so WikiWiz stays 1-click away at the top of Claude\'s left sidebar (expand the card for side-panel or fullscreen view; you can also reopen it in any chat by asking "Open WikiWiz" or via + → Plugins → Open WikiWiz). WikiWiz runs automatically in the background as you work — no manual commands or draft types needed. For lifecycle hooks and transcript distillation in Claude Code, also run `wikiwiz install claude-code`. Does not configure claude.ai web.',
     };
   }
 
@@ -250,6 +338,7 @@ export function resolveHarnessLayout(
         PreToolUse: EDIT_TOOL_MATCHER_CURSOR,
       },
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20, SessionEnd: 60 },
+      forceUiApps: false,
       pluginBundle: false,
       installNote:
         "Headless target for Grok Build Desktop / legacy Cursor (`~/.cursor`). For the `grok` terminal UI (`~/.grok`), use `wikiwiz install grok-build`. Restart Grok Build to load.",
@@ -263,7 +352,7 @@ export function resolveHarnessLayout(
       path.join(home, ".codex");
     return {
       harness: "codex",
-      displayName: "Codex (CLI & Desktop)",
+      displayName: "ChatGPT / Codex (Desktop & CLI)",
       transcriptHarnessId: "codex",
       configRoot,
       mcpConfigPath: path.join(configRoot, "config.toml"),
@@ -283,10 +372,12 @@ export function resolveHarnessLayout(
         PreToolUse: EDIT_TOOL_MATCHER_CODEX,
         PostToolUse: EDIT_TOOL_MATCHER_CODEX,
       },
-      timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20, SessionEnd: 3 },
+      timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20, SessionEnd: 60 },
+      forceUiApps: true,
       pluginBundle: false,
+      codexPluginBundle: true,
       installNote:
-        "Headless target (no built-in UI). Restart Codex to load. Does not configure ChatGPT web or desktop (unsupported in v1.0.x).",
+        "Full Experience for ChatGPT / Codex Desktop (plus headless MCP + hooks in Codex CLI). Quit and reopen the desktop app (Cmd+Q on macOS) to load. Find WikiWiz under More → WikiWiz, then click More → Customize sidebar to pin it to your left sidebar (or open it from any thread's Open tab). ChatGPT web (chatgpt.com) is not supported.",
     };
   }
 
@@ -313,6 +404,7 @@ export function resolveHarnessLayout(
         PostToolUse: EDIT_TOOL_MATCHER_GROK_BUILD,
       },
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10 },
+      forceUiApps: false,
       pluginBundle: false,
       installNote:
         "Headless target for the Grok Build terminal UI (`~/.grok`). For Grok Build Desktop (`~/.cursor`), use `wikiwiz install cursor`.",
@@ -349,9 +441,10 @@ export function resolveHarnessLayout(
         PostToolUse: EDIT_TOOL_MATCHER_VSCODE,
       },
       timeouts: { SessionStart: 20, PreToolUse: 15, PostToolUse: 10, Stop: 20 },
+      forceUiApps: false,
       pluginBundle: false,
       installNote:
-        "Also install the `wizmodget.wikiwiz-vscode` extension (`.vsix`) for the VS Code sidebar and full-tab workspace, then reload VS Code. (If the first session says MCP server \"wikiwiz\" is blocked by a managed policy, reload the window and start a new session.)",
+        'Also install the `wizmodget.wikiwiz-vscode` extension (`.vsix`) for the VS Code sidebar and full-tab workspace, then reload VS Code. (If the first session says MCP server "WikiWiz" is blocked by a managed policy, reload the window and start a new session.)',
     };
   }
 
@@ -375,6 +468,7 @@ export function resolveHarnessLayout(
       },
       matchers: {},
       timeouts: { PreToolUse: 15, PostToolUse: 10 },
+      forceUiApps: false,
       pluginBundle: false,
       deprecationNotice:
         "Target `windsurf` is deprecated and unsupported: Windsurf was rebranded to Devin Desktop. This legacy target still writes `~/.codeium/windsurf/` for backwards compatibility only and is not verified against Devin Desktop's native local agent.",
@@ -404,6 +498,7 @@ export function resolveHarnessLayout(
         PostToolUse: EDIT_TOOL_MATCHER_KIRO,
       },
       timeouts: { PreToolUse: 15, PostToolUse: 10, Stop: 20 },
+      forceUiApps: false,
       pluginBundle: false,
       installNote: "Headless target (MCP + hooks, no verified built-in UI in v1.0.x). Restart Kiro to load.",
     };
@@ -443,19 +538,21 @@ export function resolveHarnessLayout(
     },
     matchers: {},
     timeouts: { PreToolUse: 15, PostToolUse: 10 },
+    forceUiApps: false,
     pluginBundle: false,
     deprecationNotice:
       "Target `cline` is deprecated and unsupported: Replit acquired Cline in Dec 2026 and closed hosted sign-ups/credits. This legacy target still writes Cline's BYOK config for backwards compatibility only and does not configure Replit's hosted Agent.",
   };
 }
 
-/** All nine CLI layouts, in the stable `INSTALL_TARGETS` order. */
+/** All ten CLI layouts, in the stable `INSTALL_TARGETS` order. */
 export function resolveAllHarnessLayouts(
   options: HarnessLayoutOptions,
 ): readonly HarnessTargetLayout[] {
   return [
     resolveHarnessLayout("antigravity", options),
     resolveHarnessLayout("claude-code", options),
+    resolveHarnessLayout("claude-desktop", options),
     resolveHarnessLayout("cursor", options),
     resolveHarnessLayout("codex", options),
     resolveHarnessLayout("grok-build", options),

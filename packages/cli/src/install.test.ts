@@ -462,10 +462,63 @@ describe("wikiwiz install claude-code / cursor / codex", () => {
 
       if (harness === "codex") {
         const toml = fs.readFileSync(path.join(configRoot, "config.toml"), "utf8");
-        assert.match(toml, /\[mcp_servers\.wikiwiz\]/u);
-        assert.match(toml, /"mcp"/u);
-        assert.doesNotMatch(toml, /"--workspace"/u);
-        // A second install must not duplicate the managed block.
+        assert.match(toml, /\[marketplaces\.wikiwiz-local\]/u);
+        assert.match(toml, /\[plugins\."wikiwiz@wikiwiz-local"\]/u);
+        assert.match(toml, /enabled = true/u);
+        assert.doesNotMatch(toml, /\[mcp_servers\.wikiwiz\]/u);
+
+        const marketplaceManifest = JSON.parse(
+          fs.readFileSync(
+            path.join(configRoot, "plugins", "wikiwiz-marketplace", ".agents", "plugins", "marketplace.json"),
+            "utf8",
+          ),
+        ) as { name: string; plugins: Array<{ name: string }> };
+        assert.equal(marketplaceManifest.name, "wikiwiz-local");
+        assert.equal(marketplaceManifest.plugins[0]?.name, "wikiwiz");
+
+        const sourcePluginDir = path.join(configRoot, "plugins", "wikiwiz-marketplace", "plugins", "wikiwiz");
+        const pluginManifest = JSON.parse(
+          fs.readFileSync(path.join(sourcePluginDir, ".codex-plugin", "plugin.json"), "utf8"),
+        ) as { name: string; version: string; mcpServers: string };
+        assert.equal(pluginManifest.name, "wikiwiz");
+        assert.equal(pluginManifest.mcpServers, "./.mcp.json");
+
+        for (const rootDir of [
+          sourcePluginDir,
+          path.join(configRoot, "plugins", "cache", "wikiwiz-local", "wikiwiz", pluginManifest.version),
+        ]) {
+          const mcp = JSON.parse(fs.readFileSync(path.join(rootDir, ".mcp.json"), "utf8")) as {
+            mcpServers: Record<
+              string,
+              {
+                title?: string;
+                description?: string;
+                icons?: Array<{ src: string; mimeType?: string; sizes?: string[] }>;
+                command: string;
+                args: string[];
+              }
+            >;
+          };
+          assert.equal(mcp.mcpServers["wikiwiz"], undefined, "Codex .mcp.json must use capitalized WikiWiz key");
+          const server = mcp.mcpServers["WikiWiz"];
+          assert.ok(server, "Codex .mcp.json must define mcpServers.WikiWiz");
+          assert.equal(server.title, "WikiWiz");
+          assert.equal(typeof server.description, "string");
+          assert.ok((server.description ?? "").length > 0);
+          assert.deepEqual(
+            server.icons?.map((icon) => icon.src),
+            ["./assets/icon.svg", "./assets/logo.svg"],
+          );
+          assert.equal(server.args.includes("mcp"), true);
+          assert.equal(server.args.includes("--ui-apps"), true);
+          assert.equal(server.args.includes("--workspace"), false);
+          assert.equal(fs.existsSync(path.join(rootDir, "assets", "icon.svg")), true);
+          assert.equal(fs.existsSync(path.join(rootDir, "assets", "logo.svg")), true);
+        }
+
+        // Seed a stale cache version dir and confirm a second install prunes it and does not duplicate config.toml.
+        const staleCacheDir = path.join(configRoot, "plugins", "cache", "wikiwiz-local", "wikiwiz", "0.9.0-old");
+        fs.mkdirSync(staleCacheDir, { recursive: true });
         assert.equal(runInstall([
           "codex",
           "--workspace",
@@ -479,18 +532,22 @@ describe("wikiwiz install claude-code / cursor / codex", () => {
           "--json",
         ]).status, 0);
         const twice = fs.readFileSync(path.join(configRoot, "config.toml"), "utf8");
-        assert.equal(twice.split("[mcp_servers.wikiwiz]").length - 1, 1);
+        assert.equal(twice.split('[plugins."wikiwiz@wikiwiz-local"]').length - 1, 1);
+        assert.equal(fs.existsSync(staleCacheDir), false, "stale Codex plugin cache version must be pruned");
       } else {
         const mcpPath =
           harness === "claude-code"
             ? path.join(path.dirname(configRoot), ".claude.json")
             : path.join(configRoot, "mcp.json");
         const mcp = JSON.parse(fs.readFileSync(mcpPath, "utf8")) as {
-          mcpServers: { wikiwiz: { command: string; args: string[] } };
+          mcpServers: Record<string, { command: string; args: string[] }>;
         };
-        assert.equal(mcp.mcpServers.wikiwiz.args.includes("mcp"), true);
-        assert.equal(mcp.mcpServers.wikiwiz.args.includes("--ui-apps"), true);
-        assert.equal(mcp.mcpServers.wikiwiz.args.includes("--workspace"), false);
+        assert.equal(mcp.mcpServers["wikiwiz"], undefined, `${harness} must use capitalized WikiWiz key`);
+        const server = mcp.mcpServers["WikiWiz"];
+        assert.ok(server, `${harness} must define mcpServers.WikiWiz`);
+        assert.equal(server.args.includes("mcp"), true);
+        assert.equal(server.args.includes("--ui-apps"), false, `${harness} must omit --ui-apps`);
+        assert.equal(server.args.includes("--workspace"), false);
       }
     }
   });
@@ -703,7 +760,8 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
 
       if (harness === "grok-build") {
         const toml = fs.readFileSync(path.join(configRoot, "config.toml"), "utf8");
-        assert.match(toml, /\[mcp_servers\.wikiwiz\]/u);
+        assert.match(toml, /\[mcp_servers\.WikiWiz\]/u);
+        assert.doesNotMatch(toml, /\[mcp_servers\.wikiwiz\]/u);
         assert.doesNotMatch(toml, /"--workspace"/u);
         const hooks = JSON.parse(
           fs.readFileSync(path.join(configRoot, "hooks", "wikiwiz.json"), "utf8"),
@@ -713,11 +771,14 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
         assert.ok(hooks.hooks.PostToolUse);
       } else if (harness === "vscode") {
         const mcp = JSON.parse(fs.readFileSync(path.join(configRoot, "mcp.json"), "utf8")) as {
-          servers: { wikiwiz: { type: string; command: string; args: string[] } };
+          servers: Record<string, { type: string; command: string; args: string[] }>;
         };
-        assert.equal(mcp.servers.wikiwiz.type, "stdio");
-        assert.equal(mcp.servers.wikiwiz.args.includes("mcp"), true);
-        assert.equal(mcp.servers.wikiwiz.args.includes("--workspace"), false);
+        assert.equal(mcp.servers["wikiwiz"], undefined);
+        const server = mcp.servers["WikiWiz"];
+        assert.ok(server);
+        assert.equal(server.type, "stdio");
+        assert.equal(server.args.includes("mcp"), true);
+        assert.equal(server.args.includes("--workspace"), false);
         const hooks = JSON.parse(
           fs.readFileSync(path.join(configRoot, "copilot", "hooks", "wikiwiz.json"), "utf8"),
         ) as { version: number; hooks: Record<string, unknown> };
@@ -726,8 +787,9 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
       } else if (harness === "windsurf") {
         const mcp = JSON.parse(
           fs.readFileSync(path.join(configRoot, "mcp_config.json"), "utf8"),
-        ) as { mcpServers: { wikiwiz: { args: string[] } } };
-        assert.equal(mcp.mcpServers.wikiwiz.args.includes("mcp"), true);
+        ) as { mcpServers: Record<string, { args: string[] }> };
+        assert.equal(mcp.mcpServers["wikiwiz"], undefined);
+        assert.equal(mcp.mcpServers["WikiWiz"]?.args.includes("mcp"), true);
         const hooks = JSON.parse(
           fs.readFileSync(path.join(configRoot, "hooks.json"), "utf8"),
         ) as { hooks: Record<string, unknown> };
@@ -738,8 +800,9 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
       } else if (harness === "kiro") {
         const mcp = JSON.parse(
           fs.readFileSync(path.join(configRoot, "settings", "mcp.json"), "utf8"),
-        ) as { mcpServers: { wikiwiz: { args: string[] } } };
-        assert.equal(mcp.mcpServers.wikiwiz.args.includes("mcp"), true);
+        ) as { mcpServers: Record<string, { args: string[] }> };
+        assert.equal(mcp.mcpServers["wikiwiz"], undefined);
+        assert.equal(mcp.mcpServers["WikiWiz"]?.args.includes("mcp"), true);
         const hooks = JSON.parse(
           fs.readFileSync(path.join(configRoot, "hooks", "wikiwiz.json"), "utf8"),
         ) as { version: string; hooks: Array<{ trigger: string; action: { command: string } }> };
@@ -752,8 +815,9 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
             path.join(configRoot, "data", "settings", "cline_mcp_settings.json"),
             "utf8",
           ),
-        ) as { mcpServers: { wikiwiz: { args: string[] } } };
-        assert.equal(mcp.mcpServers.wikiwiz.args.includes("mcp"), true);
+        ) as { mcpServers: Record<string, { args: string[] }> };
+        assert.equal(mcp.mcpServers["wikiwiz"], undefined);
+        assert.equal(mcp.mcpServers["WikiWiz"]?.args.includes("mcp"), true);
         const preScript = path.join(configRoot, "hooks", "PreToolUse");
         const postScript = path.join(configRoot, "hooks", "PostToolUse");
         assert.equal((fs.statSync(preScript).mode & 0o111) !== 0, true, "Cline PreToolUse must be executable");
@@ -785,13 +849,34 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
     }
   });
 
-  it("WOS-120: preserves foreign TOML tables inserted by Codex toml_edit before # <<< wikiwiz <<<", (t) => {
+  it("WOS-120: migrates legacy [mcp_servers.wikiwiz] and preserves foreign TOML tables inserted by Codex toml_edit before # <<< wikiwiz <<<", (t) => {
     const vaultDir = seedVault(t);
     const scratch = seedScratch(t, "wos120-codex-toml-");
     const configRoot = path.join(scratch, "codex");
     const registryPath = path.join(scratch, "registry.json");
+    const configPath = path.join(configRoot, "config.toml");
 
-    // 1. Initial install writes the delimited [mcp_servers.wikiwiz] block at EOF.
+    // 1. Seed a legacy headless [mcp_servers.wikiwiz] block with a Codex-inserted [projects.*] table inside it.
+    fs.mkdirSync(configRoot, { recursive: true });
+    fs.writeFileSync(
+      configPath,
+      [
+        'model = "gpt-5.4"',
+        "",
+        "# >>> wikiwiz (managed by `wikiwiz install codex`) >>>",
+        "[mcp_servers.wikiwiz]",
+        'command = "/usr/local/bin/node"',
+        'args = ["/old/cli.js", "mcp"]',
+        "",
+        `[projects."${vaultDir}"]`,
+        'trust_level = "trusted"',
+        "# <<< wikiwiz <<<",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 2. Running `wikiwiz install codex` must migrate to the Codex plugin block AND preserve `[projects.*]` outside.
     const first = runInstall([
       "codex",
       "--workspace",
@@ -805,22 +890,31 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
       "--json",
     ]);
     assert.equal(first.status, 0, first.stderr);
+    const migrated = fs.readFileSync(configPath, "utf8");
+    assert.match(migrated, /^model = "gpt-5\.4"/mu);
+    assert.doesNotMatch(migrated, /\[mcp_servers\.wikiwiz\]/u);
+    assert.match(migrated, /\[marketplaces\.wikiwiz-local\]/u);
+    assert.match(migrated, /\[plugins\."wikiwiz@wikiwiz-local"\]/u);
+    assert.match(migrated, /trust_level = "trusted"/u);
+    const migratedEndIdx = migrated.indexOf("# <<< wikiwiz <<<");
+    const migratedProjIdx = migrated.indexOf(`[projects."${vaultDir}"]`);
+    assert.ok(
+      migratedEndIdx !== -1 && migratedProjIdx > migratedEndIdx,
+      `expected [projects.*] after # <<< wikiwiz <<<, got:\n${migrated}`,
+    );
 
-    // 2. Simulate Codex 0.146+'s `toml_edit` inserting `[projects."..."]` before trailing EOF comments.
-    const configPath = path.join(configRoot, "config.toml");
-    const original = fs.readFileSync(configPath, "utf8");
-    const mutatedByCodex = original.replace(
+    // 3. Simulate Codex `toml_edit` inserting a second `[projects."..."]` before `# <<< wikiwiz <<<`.
+    const mutatedByCodex = migrated.replace(
       "# <<< wikiwiz <<<",
       [
         "",
-        `[projects."${vaultDir}"]`,
+        '[projects."/tmp/second-project"]',
         'trust_level = "trusted"',
         "# <<< wikiwiz <<<",
       ].join("\n"),
     );
     fs.writeFileSync(configPath, mutatedByCodex, "utf8");
 
-    // 3. Re-running `wikiwiz install codex` must preserve `[projects.*]` outside the managed block.
     const second = runInstall([
       "codex",
       "--workspace",
@@ -835,10 +929,10 @@ describe("WOS-109: wikiwiz install grok-build / vscode / windsurf / kiro / cline
     ]);
     assert.equal(second.status, 0, second.stderr);
     const repaired = fs.readFileSync(configPath, "utf8");
-    assert.match(repaired, /\[mcp_servers\.wikiwiz\]/u);
-    assert.match(repaired, /trust_level = "trusted"/u);
+    assert.match(repaired, /\[plugins\."wikiwiz@wikiwiz-local"\]/u);
+    assert.match(repaired, /\[projects\."\/tmp\/second-project"\]/u);
     const endMarkerIdx = repaired.indexOf("# <<< wikiwiz <<<");
-    const projectIdx = repaired.indexOf(`[projects."${vaultDir}"]`);
+    const projectIdx = repaired.indexOf('[projects."/tmp/second-project"]');
     assert.ok(endMarkerIdx !== -1 && projectIdx > endMarkerIdx, `expected [projects.*] after # <<< wikiwiz <<<, got:\n${repaired}`);
 
     // 4. Subsequent re-run is idempotent.
@@ -1067,9 +1161,9 @@ describe("Node.js >= 22.16.0 / FTS5 preflight", () => {
     const mcpPath = installReport.files.find((file) => file.path.endsWith(".claude.json"))?.path;
     assert.ok(mcpPath !== undefined, `expected .claude.json in ${JSON.stringify(installReport.files)}`);
     const mcpJson = JSON.parse(fs.readFileSync(mcpPath, "utf8")) as {
-      mcpServers: { wikiwiz: { command: string } };
+      mcpServers: { WikiWiz: { command: string } };
     };
-    mcpJson.mcpServers.wikiwiz.command = fakeNode;
+    mcpJson.mcpServers.WikiWiz.command = fakeNode;
     fs.writeFileSync(mcpPath, `${JSON.stringify(mcpJson, null, 2)}\n`, "utf8");
 
     const doctorRun = spawnSync(
@@ -1341,5 +1435,389 @@ describe("WOS-173: hook-ownership detection independent of checkout directory na
       assert.match(template, /D019/u);
       assert.match(template, /ratified-decision/u);
     }
+  });
+});
+
+describe("wikiwiz install claude-desktop", () => {
+  it("merges mcpServers.WikiWiz conservatively, migrates legacy lowercase wikiwiz without duplication, preserves preferences & foreign servers, and runs live MCP handshake with UI prompts", (t) => {
+    const vaultDir = seedVault(t);
+    const scratch = seedScratch(t, "claude-desktop-install-");
+    const configRoot = path.join(scratch, "Claude");
+    const configPath = path.join(configRoot, "claude_desktop_config.json");
+    const registryPath = path.join(scratch, "registry.json");
+
+    fs.mkdirSync(configRoot, { recursive: true });
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        {
+          coworkUserFilesPath: "/Users/example/Documents",
+          preferences: { chromeExtensionEnabled: true, coworkScheduledTasksEnabled: false },
+          mcpServers: {
+            otherTool: { command: "/usr/local/bin/other", args: ["--serve"] },
+            wikiwiz: { command: "/old/node", args: ["/old/index.js", "mcp"] },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const dry = runInstall([
+      "claude-desktop",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      configRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--dry-run",
+      "--json",
+    ]);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryReport = JSON.parse(dry.stdout) as InstallReport;
+    assert.equal(dryReport.harness, "claude-desktop");
+    assert.equal(dryReport.dryRun, true);
+    assert.equal(dryReport.pinnedWorkspace, false);
+    assert.equal(dryReport.skillPath, "");
+    assert.deepEqual(dryReport.hooks, {});
+    assert.equal(dryReport.files.length, 1);
+    assert.equal(dryReport.files[0]?.path, configPath);
+
+    const live = runInstall([
+      "claude-desktop",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      configRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(live.status, 0, live.stderr);
+    const liveReport = JSON.parse(live.stdout) as InstallReport;
+    assert.equal(liveReport.files.length, 1);
+    assert.equal(liveReport.files[0]?.action, "update");
+    assert.equal(liveReport.registeredWorkspace, true);
+
+    const written = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
+      coworkUserFilesPath?: string;
+      preferences?: Record<string, unknown>;
+      mcpServers?: Record<string, { command: string; args: string[] }>;
+    };
+    assert.equal(written.coworkUserFilesPath, "/Users/example/Documents");
+    assert.deepEqual(written.preferences, {
+      chromeExtensionEnabled: true,
+      coworkScheduledTasksEnabled: false,
+    });
+    assert.deepEqual(written.mcpServers?.["otherTool"], {
+      command: "/usr/local/bin/other",
+      args: ["--serve"],
+    });
+    assert.equal(written.mcpServers?.["wikiwiz"], undefined, "legacy lowercase wikiwiz entry must be migrated away");
+    const wikiwizServer = written.mcpServers?.["WikiWiz"];
+    assert.ok(wikiwizServer);
+    assert.equal(wikiwizServer.args.includes("mcp"), true);
+    assert.equal(wikiwizServer.args.includes("--ui-apps"), true);
+    assert.equal(wikiwizServer.args.includes("--workspace"), false);
+    assert.equal(wikiwizServer.args.includes("--workspace-registry"), true);
+
+    // Second run is idempotent.
+    const second = runInstall([
+      "claude-desktop",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      configRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(second.status, 0, second.stderr);
+    const secondReport = JSON.parse(second.stdout) as InstallReport;
+    assert.equal(secondReport.files[0]?.action, "unchanged");
+
+    // Live spawned stdio MCP check simulating Claude Desktop (`claude-ai`, cwd `/`, SEP-1865 UI).
+    const mcpRun = spawnSync(wikiwizServer.command, wikiwizServer.args, {
+      cwd: scratch,
+      encoding: "utf8",
+      input: [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            clientInfo: { name: "claude-ai", version: "0.1.0" },
+            capabilities: {
+              extensions: {
+                "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+              },
+            },
+          },
+        }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "prompts/list", params: {} }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+        "",
+      ].join("\n"),
+    });
+    assert.equal(mcpRun.status, 0, mcpRun.stderr);
+    const frames = mcpRun.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { id: number; result: Record<string, unknown> });
+    const prompts = (frames.find((f) => f.id === 2)?.result as { prompts: Array<{ name: string; title?: string }> }).prompts;
+    assert.deepEqual(
+      prompts.map((p) => p.name),
+      ["open-wikiwiz", "review-inbox", "wikiwiz-tripwire", "wikiwiz-protocol"],
+    );
+    assert.equal(prompts[0]?.title, "Open WikiWiz");
+    assert.equal(prompts[1]?.title, "Review WikiWiz Inbox");
+    const tools = (frames.find((f) => f.id === 3)?.result as { tools: Array<{ name: string }> }).tools;
+    assert.equal(tools.some((tool) => tool.name === "wikiwiz_open"), true);
+
+    // Invalid JSON is refused without clobbering.
+    fs.writeFileSync(configPath, "{ invalid json", "utf8");
+    const invalid = runInstall([
+      "claude-desktop",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      configRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+    ]);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /not valid JSON/u);
+    assert.equal(fs.readFileSync(configPath, "utf8"), "{ invalid json");
+  });
+
+  it("migrates legacy lowercase wikiwiz keys to WikiWiz across VS Code servers and Grok Build TOML without duplicating", (t) => {
+    const vaultDir = seedVault(t);
+    const scratch = seedScratch(t, "migrate-capitalization-");
+    const registryPath = path.join(scratch, "registry.json");
+
+    // 1. VS Code `mcp.json`: legacy `servers.wikiwiz` migrates to `servers.WikiWiz` while preserving other servers.
+    const vscodeRoot = path.join(scratch, "vscode");
+    fs.mkdirSync(vscodeRoot, { recursive: true });
+    const vscodeMcpPath = path.join(vscodeRoot, "mcp.json");
+    fs.writeFileSync(
+      vscodeMcpPath,
+      `${JSON.stringify(
+        {
+          servers: {
+            other: { type: "stdio", command: "/bin/other", args: [] },
+            wikiwiz: { type: "stdio", command: "/old/node", args: ["/old/index.js", "mcp"] },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const vscodeRun = runInstall([
+      "vscode",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      vscodeRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(vscodeRun.status, 0, vscodeRun.stderr);
+    const vscodeMcp = JSON.parse(fs.readFileSync(vscodeMcpPath, "utf8")) as {
+      servers: Record<string, { type: string; command: string; args: string[] }>;
+    };
+    assert.equal(vscodeMcp.servers["wikiwiz"], undefined);
+    assert.ok(vscodeMcp.servers["WikiWiz"]);
+    assert.deepEqual(vscodeMcp.servers["other"], { type: "stdio", command: "/bin/other", args: [] });
+
+    // 2. Grok Build `config.toml`: legacy managed `[mcp_servers.wikiwiz]` migrates to `[mcp_servers.WikiWiz]`.
+    const grokRoot = path.join(scratch, "grok");
+    fs.mkdirSync(grokRoot, { recursive: true });
+    const grokTomlPath = path.join(grokRoot, "config.toml");
+    fs.writeFileSync(
+      grokTomlPath,
+      [
+        'model = "grok-code"',
+        "",
+        "# >>> wikiwiz (managed by `wikiwiz install grok-build`) >>>",
+        "[mcp_servers.wikiwiz]",
+        'command = "/old/node"',
+        'args = ["/old/index.js", "mcp"]',
+        "# <<< wikiwiz <<<",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const grokRun = runInstall([
+      "grok-build",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      grokRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(grokRun.status, 0, grokRun.stderr);
+    const grokToml = fs.readFileSync(grokTomlPath, "utf8");
+    assert.match(grokToml, /^model = "grok-code"/mu);
+    assert.doesNotMatch(grokToml, /\[mcp_servers\.wikiwiz\]/u);
+    assert.match(grokToml, /\[mcp_servers\.WikiWiz\]/u);
+  });
+
+  it("scopes --ui-apps strictly to antigravity, codex, and claude-desktop, sets codex SessionEnd=60, wires vscode matchers, and fixes help strings (WOS-223)", (t) => {
+    const vaultDir = seedVault(t);
+    const scratch = seedScratch(t, "wos223-");
+    const registryPath = path.join(scratch, "registry.json");
+
+    const forceUiTargets = ["antigravity", "codex", "claude-desktop"] as const;
+    const autoNegotiateTargets = [
+      "vscode",
+      "claude-code",
+      "cursor",
+      "grok-build",
+      "kiro",
+      "windsurf",
+      "cline",
+    ] as const;
+
+    for (const target of forceUiTargets) {
+      const configRoot = path.join(scratch, target);
+      const res = runInstall([
+        target,
+        "--workspace",
+        vaultDir,
+        "--config-root",
+        configRoot,
+        "--registry",
+        registryPath,
+        "--cli-entry",
+        CLI_PATH,
+        "--dry-run",
+        "--json",
+      ]);
+      assert.equal(res.status, 0, `${target}: ${res.stderr}`);
+      const report = JSON.parse(res.stdout) as InstallReport;
+      assert.equal(report.mcpCommand.includes("--ui-apps"), true, `${target} must pass --ui-apps`);
+      if (target === "antigravity") {
+        const readme = report.files.find((f) => f.path.endsWith("README.md"));
+        assert.ok(readme, "antigravity install must emit README.md");
+      }
+    }
+
+    for (const target of autoNegotiateTargets) {
+      const configRoot = path.join(scratch, target);
+      const res = runInstall([
+        target,
+        "--workspace",
+        vaultDir,
+        "--config-root",
+        configRoot,
+        "--registry",
+        registryPath,
+        "--cli-entry",
+        CLI_PATH,
+        "--dry-run",
+        "--json",
+      ]);
+      assert.equal(res.status, 0, `${target}: ${res.stderr}`);
+      const report = JSON.parse(res.stdout) as InstallReport;
+      assert.equal(report.mcpCommand.includes("--ui-apps"), false, `${target} must omit --ui-apps`);
+    }
+
+    // Antigravity README reports 6 pull-first tools (not 7).
+    const agRoot = path.join(scratch, "antigravity-live");
+    const agRes = runInstall([
+      "antigravity",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      agRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(agRes.status, 0, agRes.stderr);
+    const agReadme = fs.readFileSync(path.join(agRoot, "plugins", "wikiwiz", "README.md"), "utf8");
+    assert.match(agReadme, /6 pull-first WikiWiz MCP tools/u);
+    assert.equal(agReadme.includes("7 pull-first"), false);
+
+    // Codex SessionEnd hook timeout is 60s (not 3s).
+    const codexRoot = path.join(scratch, "codex-live");
+    const codexRes = runInstall([
+      "codex",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      codexRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(codexRes.status, 0, codexRes.stderr);
+    const codexHooks = JSON.parse(
+      fs.readFileSync(path.join(codexRoot, "hooks.json"), "utf8"),
+    ) as { hooks: { SessionEnd?: Array<{ hooks?: Array<{ timeout?: number }> }> } };
+    const sessionEndTimeout = codexHooks.hooks.SessionEnd?.[0]?.hooks?.[0]?.timeout;
+    assert.equal(sessionEndTimeout, 60, "Codex SessionEnd timeout must be 60s");
+
+    // VS Code hooks include layout.matchers on PreToolUse/PostToolUse without breaking flat schema.
+    const vscodeRoot = path.join(scratch, "vscode-live");
+    const vscodeRes = runInstall([
+      "vscode",
+      "--workspace",
+      vaultDir,
+      "--config-root",
+      vscodeRoot,
+      "--registry",
+      registryPath,
+      "--cli-entry",
+      CLI_PATH,
+      "--json",
+    ]);
+    assert.equal(vscodeRes.status, 0, vscodeRes.stderr);
+    const vscodeHooks = JSON.parse(
+      fs.readFileSync(path.join(vscodeRoot, "copilot", "hooks", "wikiwiz.json"), "utf8"),
+    ) as {
+      version: number;
+      hooks: Record<string, Array<{ type: string; command: string; timeoutSec: number; matcher?: string }>>;
+    };
+    assert.equal(vscodeHooks.version, 1);
+    assert.ok(vscodeHooks.hooks.PreToolUse?.[0]?.matcher, "VS Code PreToolUse hook must include matcher");
+    assert.ok(vscodeHooks.hooks.PostToolUse?.[0]?.matcher, "VS Code PostToolUse hook must include matcher");
+    assert.equal(vscodeHooks.hooks.SessionStart?.[0]?.matcher, undefined);
+    assert.equal(vscodeHooks.hooks.Stop?.[0]?.matcher, undefined);
+
+    // CLI help strings: 4h cache + --apply, and 6-tool surface.
+    const topHelp = spawnSync(process.execPath, [CLI_PATH, "--help"], { encoding: "utf8" });
+    assert.equal(topHelp.status, 0);
+    assert.match(topHelp.stdout, /4h local cache/u);
+    assert.match(topHelp.stdout, /--apply/u);
+    assert.equal(topHelp.stdout.includes("24h local cache"), false);
+
+    const mcpHelp = spawnSync(process.execPath, [CLI_PATH, "mcp", "--help"], { encoding: "utf8" });
+    assert.equal(mcpHelp.status, 0);
+    assert.match(mcpHelp.stdout, /6-tool surface/u);
+    assert.equal(mcpHelp.stdout.includes("7-tool surface"), false);
   });
 });

@@ -29,8 +29,10 @@ import type { Readable, Writable } from "node:stream";
 
 import {
   WikiWizHostError,
+  createAutoSweepCoordinator,
   createByokLlmAdapter,
   createDefaultHostToolDependencies,
+  createGlobalAiSettingsStore,
   createHostAgentCliAdapter,
   createNoopLlmAdapter,
   createWikiWizHostService,
@@ -44,6 +46,7 @@ import {
   readWorkspaceRegistry,
 } from "@wikiwiz/runtime";
 import type {
+  AutoSweepCoordinator,
   HostToolDependencies,
   SessionGuardrailLedger,
   WikiWizHostServiceHandle,
@@ -60,7 +63,9 @@ import {
   MCP_ROOTS_LIST_CHANGED_NOTIFICATION,
   MCP_ROOTS_LIST_METHOD,
   MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  WIKIWIZ_MCP_MONOCHROME_ICONS,
   WIKIWIZ_MCP_OPEN_TOOL_NAME,
+  WIKIWIZ_MCP_SERVER_DESCRIPTION,
   WIKIWIZ_MCP_SERVER_NAME,
   WIKIWIZ_MCP_SERVER_TITLE,
   WIKIWIZ_MCP_SERVER_VERSION,
@@ -218,14 +223,24 @@ function describeError(error: unknown): string {
 function resolveClientIdentity(
   clientInfo: McpImplementationInfo | undefined,
   uiAppsActive: boolean,
-): { readonly harness: PreToolUseHarness; readonly hostLabel: string } {
+): {
+  readonly harness: PreToolUseHarness;
+  readonly hostLabel: string;
+  readonly isClaudeDesktop: boolean;
+} {
   const rawName = typeof clientInfo?.name === "string" ? clientInfo.name.trim() : "";
   const lower = rawName.toLowerCase();
+
+  const isClaudeDesktop =
+    lower === "claude-ai" ||
+    lower.startsWith("local-agent-mode") ||
+    lower.includes("claude-desktop") ||
+    lower.includes("claude desktop");
 
   let harness: PreToolUseHarness;
   if (lower.includes("antigravity")) {
     harness = "antigravity";
-  } else if (lower.includes("claude")) {
+  } else if (isClaudeDesktop || lower.includes("claude")) {
     harness = "claude-code";
   } else if (lower.includes("cursor")) {
     harness = "cursor";
@@ -254,11 +269,15 @@ function resolveClientIdentity(
   const hostLabel =
     harness === "antigravity"
       ? "Antigravity"
-      : rawName.length > 0
-        ? rawName
-        : "MCP App Host";
+      : harness === "codex"
+        ? "Codex"
+        : isClaudeDesktop
+          ? "Claude Desktop"
+          : rawName.length > 0
+            ? rawName
+            : "MCP App Host";
 
-  return { harness, hostLabel };
+  return { harness, hostLabel, isClaudeDesktop };
 }
 
 /**
@@ -390,7 +409,7 @@ export function createWikiWizMcpServer(
   const hostAgentAdapter: WikiWizLlmAdapter | (() => WikiWizLlmAdapter | undefined) =
     options.hostAgentAdapter ??
     (() => {
-      const spec = detectAvailableHostAgentCli({ env });
+      const spec = detectAvailableHostAgentCli({ env, includeStandardGuiBins: true });
       if (spec === null) {
         return undefined;
       }
@@ -407,6 +426,7 @@ export function createWikiWizMcpServer(
   const initialIdentity = resolveClientIdentity(undefined, uiAppsActive);
   let resolvedHarness: PreToolUseHarness = initialIdentity.harness;
   let resolvedHostLabel = initialIdentity.hostLabel;
+  let isClaudeDesktopClient = initialIdentity.isClaudeDesktop;
   let clientSupportsRoots = false;
   let cachedMcpRoots: readonly McpRootDescriptor[] | null = null;
   const recentWorkspacePaths: string[] = [];
@@ -509,6 +529,7 @@ export function createWikiWizMcpServer(
     const registryPath = options.workspaceRegistryPath;
     uiHostService = createWikiWizHostService({
       defaultWorkspacePath,
+      env,
       ...(registryPath !== undefined
         ? {
             workspaceRegistryPath: registryPath,
@@ -549,16 +570,81 @@ export function createWikiWizMcpServer(
         ? { matchedBackupSlugResolver: options.matchedBackupSlugResolver }
         : {}),
       updateCheck: {
-        defaultHostChannel: uiAppsActive ? "antigravity" : "cli",
+        defaultHostChannel: uiAppsActive && resolvedHarness === "antigravity" ? "antigravity" : "cli",
+      },
+      ...(options.autoSweep !== undefined ? { autoSweep: options.autoSweep } : {}),
+    });
+    if (agentAutoSweep !== null && !insideAgentAutoSweepRun) {
+      agentAutoSweep.close();
+      agentAutoSweep = null;
+    }
+    return uiHostService;
+  }
+
+  // Layer A MCP-session auto-sweep (`D023` §6): ensures hookless MCP clients (e.g., Claude
+  // Desktop, Grok Build CLI) and sessions that never open the MCP App UI still trigger debounced
+  // idle & on-open automatic sweeps when `autoReviewFinishedChats === true`.
+  let agentAutoSweep: AutoSweepCoordinator | null = null;
+  let insideAgentAutoSweepRun = false;
+  if (options.autoSweep?.enabled === true) {
+    const mcpHomeDir =
+      options.workspaceRegistryPath !== undefined
+        ? path.dirname(path.resolve(options.workspaceRegistryPath))
+        : undefined;
+    const globalAiStore = createGlobalAiSettingsStore({
+      ...(mcpHomeDir !== undefined ? { homeDir: mcpHomeDir } : {}),
+      env,
+    });
+    agentAutoSweep = createAutoSweepCoordinator({
+      options: options.autoSweep,
+      env,
+      ...(mcpHomeDir !== undefined ? { homeDir: mcpHomeDir } : {}),
+      ...(options.workspaceRegistryPath !== undefined
+        ? { registryPath: options.workspaceRegistryPath }
+        : {}),
+      isAutoReviewEnabled: () => globalAiStore.isAutoReviewEnabled(),
+      runSweep: async (targetWorkspacePath, sweepSignal) => {
+        insideAgentAutoSweepRun = true;
+        try {
+          await getUiHostService().service["metabolism.runNow"](
+            { workspacePath: targetWorkspacePath },
+            { signal: sweepSignal },
+          );
+        } finally {
+          insideAgentAutoSweepRun = false;
+          if (uiHostService !== null && agentAutoSweep !== null) {
+            agentAutoSweep.close();
+            agentAutoSweep = null;
+          }
+        }
       },
     });
-    return uiHostService;
+    if (workspace.workspacePath !== null) {
+      agentAutoSweep.scheduleOnOpen(workspace.workspacePath);
+    }
+  }
+
+  function notifyMcpSweepActivity(candidateWorkspace: unknown): void {
+    const target =
+      typeof candidateWorkspace === "string" && candidateWorkspace.trim().length > 0
+        ? candidateWorkspace.trim()
+        : (agentWorkspacePath ?? workspace.workspacePath);
+    if (target === null || target.length === 0) {
+      return;
+    }
+    if (uiHostService !== null) {
+      uiHostService.notifySweepActivity?.(target);
+      return;
+    }
+    agentAutoSweep?.notifyActivity(target);
   }
 
   const serverInfo: McpImplementationInfo = {
     name: options.serverName ?? WIKIWIZ_MCP_SERVER_NAME,
     title: options.serverTitle ?? WIKIWIZ_MCP_SERVER_TITLE,
+    description: options.serverDescription ?? WIKIWIZ_MCP_SERVER_DESCRIPTION,
     version: options.serverVersion ?? WIKIWIZ_MCP_SERVER_VERSION,
+    icons: WIKIWIZ_MCP_MONOCHROME_ICONS,
   };
   const capabilities: McpServerCapabilities = { tools: {}, prompts: {}, resources: {} };
 
@@ -598,7 +684,13 @@ export function createWikiWizMcpServer(
    */
   function provideInstructions(): string {
     const map = provideTripwire();
-    return map !== null ? map.text : GLOBAL_MCP_INSTRUCTIONS;
+    if (map !== null) {
+      return map.text;
+    }
+    if (isClaudeDesktopClient && uiAppsActive) {
+      return `${GLOBAL_MCP_INSTRUCTIONS}\n\nClaude Desktop UI: \`wikiwiz_open\` (\`{}\`, \`{ "target": "home" }\`, or \`{ "target": "inbox" }\`, no \`workspace_path\` required) opens the interactive WikiWiz UI right in the conversation, which is the clearest way to help a user browse docs, review Inbox drafts, or explore what WikiWiz can do during a walkthrough/tour (and right after staging pending Inbox drafts via \`proposals_submit\` / \`wikiwiz_capture\`). Because Claude Desktop does not give local MCP apps a permanent left-sidebar icon, pinning a dedicated WikiWiz chat (\`··· → Pin\`) is the most practical way for users to keep WikiWiz 1-click away in their sidebar (alongside expanding the card for side-panel/fullscreen view and reopening it anytime via "Open WikiWiz" or \`+ → Plugins → Open WikiWiz\`). WikiWiz is designed to fit into ordinary conversation rather than manual tool commands: Claude can call search, check, capture, and proposal tools proactively during normal work (while Claude Code and IDE hosts also attach lifecycle hooks), so users rarely need to name specific tools or draft types.`;
+    }
+    return GLOBAL_MCP_INSTRUCTIONS;
   }
 
   /** `D012` gate applied to every agent-tool `workspace_path` override. */
@@ -647,6 +739,7 @@ export function createWikiWizMcpServer(
     const identity = resolveClientIdentity(init.clientInfo, uiAppsActive);
     resolvedHarness = identity.harness;
     resolvedHostLabel = identity.hostLabel;
+    isClaudeDesktopClient = identity.isClaudeDesktop;
     if (uiHostService !== null) {
       try {
         uiHostService.close();
@@ -720,6 +813,7 @@ export function createWikiWizMcpServer(
                   }
                 : undefined,
             signal,
+            claudeDesktopOrientation: isClaudeDesktopClient && uiAppsActive,
           });
           if (argsRecord !== null) {
             if (requestedName === WIKIWIZ_MCP_OPEN_TOOL_NAME) {
@@ -745,14 +839,17 @@ export function createWikiWizMcpServer(
         }
         const result = await callMcpTool(catalog, params, buildContext(meta, signal), {
           authorizeWorkspacePath,
+          proactiveInboxHint: isClaudeDesktopClient && uiAppsActive,
+          uiAppsActive,
         });
         if (argsRecord !== null) {
           recordRecentWorkspacePath(argsRecord["workspace_path"]);
         }
+        notifyMcpSweepActivity(argsRecord?.["workspace_path"]);
         return result;
       }
       case "prompts/list":
-        return { prompts: [...listMcpPrompts()] };
+        return { prompts: [...listMcpPrompts({ includeUiApps: uiAppsActive })] };
       case "prompts/get":
         return getMcpPrompt(params["name"], provideTripwire);
       case "resources/list":
@@ -1049,6 +1146,11 @@ export function createWikiWizMcpServer(
     }
     for (const connection of [...connections]) {
       await connection.close();
+    }
+    try {
+      agentAutoSweep?.close();
+    } catch (error) {
+      log("warn", `failed to close MCP auto-sweep coordinator: ${describeError(error)}`);
     }
     try {
       uiHostService?.close();

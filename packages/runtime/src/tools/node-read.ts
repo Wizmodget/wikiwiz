@@ -11,6 +11,9 @@
  * `{ found: false }` result, never an exception (agents probe IDs while exploring lineage).
  */
 
+import { openIndexStoreInMemory } from "@wikiwiz/core";
+import { resolveDirectionalVaultSnapshot } from "@wikiwiz/core/compiler/compiler.js";
+
 import { defineWikiWizTool } from "./define-tool.js";
 import type { WikiWizToolCallContext } from "../contracts.js";
 import {
@@ -247,83 +250,104 @@ export function createNodeReadTool(deps: HostToolDependencies) {
       const runtime = deps.openRuntime(workspacePath);
       try {
         const prepared = runtime.prepare(context.signal);
-        const node = prepared.snapshot.nodes.find((candidate) => candidate.id === nodeId);
+        assertNotAborted(context.signal);
+        const directional = resolveDirectionalVaultSnapshot({
+          snapshot: prepared.snapshot,
+          includeInherited: true,
+          mode: runtime.mode,
+          overlayDirtyPrimaryWorktree: runtime.overlayDirtyPrimaryWorktree,
+        });
+        const node = directional.snapshot.nodes.find((candidate) => candidate.id === nodeId);
         if (node === undefined) {
           return { found: false, nodeId, resolution };
         }
         assertNotAborted(context.signal);
 
-        const digest = prepared.indexStore.getDigest(nodeId, node.provenance.contentSha256);
-        const outboundEdges = prepared.indexStore.getOutboundEdges(nodeId);
-        const inboundEdges = prepared.indexStore.getInboundEdges(nodeId);
-        const edgeSummary = summarizeNodeEdges(outboundEdges, inboundEdges);
-        const sectionHeadings =
-          resolution === "L1" && digest?.sectionHeadings && digest.sectionHeadings.length > 0
-            ? digest.sectionHeadings
-            : undefined;
-        const { content: fullContent, tokens } = resolveContent(
-          resolution,
-          nodeId,
-          node.body,
-          digest,
-        );
+        const needsEphemeralIndex = directional.changed;
+        const activeIndexStore = needsEphemeralIndex
+          ? openIndexStoreInMemory()
+          : prepared.indexStore;
+        try {
+          if (needsEphemeralIndex) {
+            activeIndexStore.rebuildFromSnapshot(directional.snapshot);
+          }
 
-        const baseOutput: NodeReadToolOutput = {
-          found: true,
-          nodeId,
-          resolution,
-          title: node.title,
-          type: node.type,
-          status: node.status,
-          ...(node.delivery !== undefined ? { delivery: node.delivery } : {}),
-          governanceZone: getGovernanceZone(node.type, node.status),
-          scopes: node.scopes,
-          invariants: node.invariants,
-          outboundEdges,
-          inboundEdges,
-          edgeSummary,
-          ...(sectionHeadings !== undefined ? { sectionHeadings } : {}),
-          tokens,
-        };
-
-        let pageContent: string;
-        let nextOffset: number | null = null;
-        const totalChars = fullContent.length;
-
-        if (resolution === "L2") {
-          const footerReserve = `\n\n${continuationFooter(nodeId, totalChars, totalChars)}`.length;
-          const headerOverhead =
-            buildMetadataHeader(baseOutput).length +
-            `\n\n## L2 content\n`.length +
-            footerReserve;
-          const pageBudget = Math.min(
-            NODE_READ_L2_MAX_CHARS,
-            Math.max(200, WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS - headerOverhead),
+          const digest = activeIndexStore.getDigest(nodeId, node.provenance.contentSha256);
+          const outboundEdges = activeIndexStore.getOutboundEdges(nodeId);
+          const inboundEdges = activeIndexStore.getInboundEdges(nodeId);
+          const edgeSummary = summarizeNodeEdges(outboundEdges, inboundEdges);
+          const sectionHeadings =
+            resolution === "L1" && digest?.sectionHeadings && digest.sectionHeadings.length > 0
+              ? digest.sectionHeadings
+              : undefined;
+          const { content: fullContent, tokens } = resolveContent(
+            resolution,
+            nodeId,
+            node.body,
+            digest,
           );
-          const start = Math.min(requestedOffset, totalChars);
-          pageContent = surrogateSafeSlice(fullContent, start, pageBudget);
-          const end = start + pageContent.length;
-          nextOffset = end < totalChars ? end : null;
-        } else {
-          pageContent = truncateForPruner(
-            fullContent,
-            WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
-          ).text;
+
+          const baseOutput: NodeReadToolOutput = {
+            found: true,
+            nodeId,
+            resolution,
+            title: node.title,
+            type: node.type,
+            status: node.status,
+            ...(node.delivery !== undefined ? { delivery: node.delivery } : {}),
+            governanceZone: getGovernanceZone(node.type, node.status),
+            scopes: node.scopes,
+            invariants: node.invariants,
+            outboundEdges,
+            inboundEdges,
+            edgeSummary,
+            ...(sectionHeadings !== undefined ? { sectionHeadings } : {}),
+            tokens,
+          };
+
+          let pageContent: string;
+          let nextOffset: number | null = null;
+          const totalChars = fullContent.length;
+
+          if (resolution === "L2") {
+            const footerReserve = `\n\n${continuationFooter(nodeId, totalChars, totalChars)}`.length;
+            const headerOverhead =
+              buildMetadataHeader(baseOutput).length +
+              `\n\n## L2 content\n`.length +
+              footerReserve;
+            const pageBudget = Math.min(
+              NODE_READ_L2_MAX_CHARS,
+              Math.max(200, WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS - headerOverhead),
+            );
+            const start = Math.min(requestedOffset, totalChars);
+            pageContent = surrogateSafeSlice(fullContent, start, pageBudget);
+            const end = start + pageContent.length;
+            nextOffset = end < totalChars ? end : null;
+          } else {
+            pageContent = truncateForPruner(
+              fullContent,
+              WIKIWIZ_DEFAULT_TOOL_RENDER_MAX_CHARS,
+            ).text;
+          }
+
+          // `D008` / `WOS-54`: reading a guardrail node covers it for this session, so an agent that
+          // pulls one `landmine` body directly never gets blocked again for that same guardrail.
+          const ledger =
+            deps.resolveLedger?.(workspacePath) ??
+            deps.ledger ??
+            getDefaultSessionGuardrailLedger();
+          ledger.recordInspectedNode(sessionKeyForContext(context), node.id);
+
+          return {
+            ...baseOutput,
+            content: pageContent,
+            ...(resolution === "L2" ? { nextOffset, totalChars } : {}),
+          };
+        } finally {
+          if (needsEphemeralIndex) {
+            activeIndexStore.close();
+          }
         }
-
-        // `D008` / `WOS-54`: reading a guardrail node covers it for this session, so an agent that
-        // pulls one `landmine` body directly never gets blocked again for that same guardrail.
-        const ledger =
-          deps.resolveLedger?.(workspacePath) ??
-          deps.ledger ??
-          getDefaultSessionGuardrailLedger();
-        ledger.recordInspectedNode(sessionKeyForContext(context), node.id);
-
-        return {
-          ...baseOutput,
-          content: pageContent,
-          ...(resolution === "L2" ? { nextOffset, totalChars } : {}),
-        };
       } finally {
         runtime.close();
       }

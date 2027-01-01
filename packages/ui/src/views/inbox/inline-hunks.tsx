@@ -1082,7 +1082,12 @@ export function InlineHunkCard({
  * renders one calm inline hunk per proposal, each certifiable in place with `⌘↵` and undoable
  * with `⌘Z`.
  */
-export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Element | null {
+export interface InlineDocumentProposalsProps extends InlineProposalSlotProps {
+  /** Optional `✦ Draft combined` handoff callback for stale/conflicting proposals (`WOS-226`). */
+  readonly onDraftCombined?: (item: InboxProposalItem) => void;
+}
+
+export function InlineDocumentProposals(props: InlineDocumentProposalsProps): JSX.Element | null {
   const {
     rpc,
     scope,
@@ -1100,6 +1105,7 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
     onProposalMutated,
     onSelectNode,
     onEditAgainstCurrentDoc,
+    onDraftCombined,
   } = props;
 
   const tr = useMemo(() => createInboxTranslate(t, locale), [t, locale]);
@@ -1602,6 +1608,9 @@ export function InlineDocumentProposals(props: InlineProposalSlotProps): JSX.Ele
             {...(navigation !== undefined ? { navigation } : {})}
             {...(onSelectNode !== undefined ? { onSelectNode } : {})}
             {...(onEditAgainstCurrentDoc !== undefined ? { onEditAgainstCurrentDoc } : {})}
+            {...(onDraftCombined !== undefined
+              ? { onDraftCombined: () => onDraftCombined(item) }
+              : {})}
             cardRef={registerCardElement}
             focused={focusedProposalId === proposalId}
             submitting={submittingId === proposalId}

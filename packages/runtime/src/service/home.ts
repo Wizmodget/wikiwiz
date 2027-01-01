@@ -179,7 +179,9 @@ export function fitHomeMarkdownToWordBudget(markdown: string, maxWords: number):
       break;
     }
     const block = blocks[target]!;
-    const sentences = block.split(/(?<=[.!?])\s+/u).filter((sentence) => sentence.length > 0);
+    const sentences = block
+      .split(/(?<=[.!?।॥؟])\s+|(?<=[。！？])\s*/u)
+      .filter((sentence) => sentence.length > 0);
     if (sentences.length > 1) {
       sentences.pop();
       blocks[target] = sentences.join(" ");

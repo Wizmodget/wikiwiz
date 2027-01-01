@@ -146,6 +146,10 @@ export interface HostNeutralDistillerOptions {
   readonly maxItems?: number;
   /** Optional canonical primary-vault resolver (`D008`). */
   readonly resolveCanonicalVaultRoot?: CanonicalVaultRootResolver;
+  /** Optional `$WIKIWIZ_HOME` override for resolving `managed-separate` bindings (`D018`). */
+  readonly homeDir?: string;
+  /** Optional `registry.json` path override for resolving `managed-separate` bindings (`D018`). */
+  readonly registryPath?: string;
   /** Optional `ai.settings` gate (`D010` `Auto-capture from chats`). */
   readonly aiSettings?: HostNeutralDistillerAiSettings;
   /** Optional diagnostic sink; never throws. */
@@ -479,6 +483,8 @@ export function createHostNeutralSessionDistiller(
       ...(options.resolveCanonicalVaultRoot !== undefined
         ? { resolveCanonicalVaultRoot: options.resolveCanonicalVaultRoot }
         : {}),
+      ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      ...(options.registryPath !== undefined ? { registryPath: options.registryPath } : {}),
     });
     if (workspacePath === null) {
       return {
